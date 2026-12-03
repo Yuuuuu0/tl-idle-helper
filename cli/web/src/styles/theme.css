@@ -49,6 +49,14 @@
   box-sizing: border-box;
 }
 
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
 html,
 body,
 #app {
@@ -167,7 +175,7 @@ body,
   }
 }
 
-/* Ant Design Vue 暗黑鎏金精细调优 */
+/* Ant Design Vue 暗黑鎏金高对比度按钮与选中控件规范 */
 .ant-btn {
   display: inline-flex;
   align-items: center;
@@ -176,14 +184,122 @@ body,
   transition: all 0.18s var(--ease-out-expo);
 }
 
-.ant-btn-primary:not(:disabled) {
-  color: #1c1504 !important;
-  font-weight: 600;
-  box-shadow: 0 2px 12px rgba(226, 189, 107, 0.18);
+/* 默认按钮：深灰底 + 高清亮白字 */
+.ant-btn-default:not(.ant-btn-dangerous):not(:disabled) {
+  background: #1c1f28;
+  border-color: rgba(255, 255, 255, 0.15);
+  color: #ece9e1;
 }
 
-.ant-btn-primary:not(:disabled):hover {
-  box-shadow: 0 4px 18px rgba(226, 189, 107, 0.3);
+.ant-btn-default:not(.ant-btn-dangerous):not(:disabled):hover {
+  background: #252935;
+  border-color: rgba(226, 189, 107, 0.58);
+  color: #fff4d6;
+}
+
+/* 实心鎏金主按钮（非 ghost、非 danger）：亮金渐变底 + 浓黑字（对比度 > 11:1） */
+.ant-btn-primary:not(.ant-btn-background-ghost):not(.ant-btn-dangerous):not(:disabled) {
+  background: linear-gradient(180deg, #edd085 0%, #dcaf55 100%) !important;
+  border-color: #e6c473 !important;
+  color: #161104 !important;
+  font-weight: 600;
+  box-shadow: 0 2px 12px rgba(226, 189, 107, 0.22);
+}
+
+.ant-btn-primary:not(.ant-btn-background-ghost):not(.ant-btn-dangerous):not(:disabled):hover {
+  background: linear-gradient(180deg, #f5da93 0%, #e5bc66 100%) !important;
+  border-color: #f0d287 !important;
+  color: #120d02 !important;
+  box-shadow: 0 4px 18px rgba(226, 189, 107, 0.34);
+}
+
+/* 幽灵 / 预设已选中态主按钮（ghost primary）：暗金微光底 + 亮金描边 + 暖白亮金字（对比度 > 13:1） */
+.ant-btn-primary.ant-btn-background-ghost:not(.ant-btn-dangerous):not(:disabled) {
+  background: rgba(226, 189, 107, 0.2) !important;
+  border-color: #e8c675 !important;
+  color: #fff4d6 !important;
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px rgba(226, 189, 107, 0.18);
+}
+
+.ant-btn-primary.ant-btn-background-ghost:not(.ant-btn-dangerous):not(:disabled):hover {
+  background: rgba(226, 189, 107, 0.3) !important;
+  border-color: #f3d68e !important;
+  color: #ffffff !important;
+}
+
+/* 实心危险主按钮：朱砂红底 + 纯白粗体字 */
+.ant-btn-primary.ant-btn-dangerous:not(.ant-btn-background-ghost):not(:disabled) {
+  background: #e04f5f !important;
+  border-color: #eb6372 !important;
+  color: #ffffff !important;
+  font-weight: 600;
+}
+
+.ant-btn-primary.ant-btn-dangerous:not(.ant-btn-background-ghost):not(:disabled):hover {
+  background: #ec5f6f !important;
+  border-color: #f57987 !important;
+  color: #ffffff !important;
+}
+
+/* 描边/幽灵危险按钮：暗红微光底 + 明亮浅红字 */
+.ant-btn-default.ant-btn-dangerous:not(:disabled),
+.ant-btn-primary.ant-btn-dangerous.ant-btn-background-ghost:not(:disabled) {
+  background: rgba(255, 107, 122, 0.14) !important;
+  border-color: rgba(255, 125, 138, 0.55) !important;
+  color: #ffc8ce !important;
+}
+
+/* Radio.Button 按钮组选中态高对比度保障 */
+.ant-radio-button-wrapper {
+  background: #151820 !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  color: #c8c4bb !important;
+}
+
+.ant-radio-button-wrapper:hover {
+  color: #fff4d6 !important;
+}
+
+.ant-radio-group-solid .ant-radio-button-wrapper-checked:not(.ant-radio-button-wrapper-disabled) {
+  background: linear-gradient(180deg, #edd085 0%, #dcaf55 100%) !important;
+  border-color: #e8c675 !important;
+  color: #161104 !important;
+  font-weight: 600;
+}
+
+.ant-radio-group-solid .ant-radio-button-wrapper-checked:not(.ant-radio-button-wrapper-disabled) span,
+.ant-radio-group-solid .ant-radio-button-wrapper-checked:not(.ant-radio-button-wrapper-disabled) svg {
+  color: #161104 !important;
+}
+
+.ant-radio-button-wrapper-checked:not(.ant-radio-button-wrapper-disabled)::before {
+  background-color: #e8c675 !important;
+}
+
+/* Checkbox 与 Switch 选中态清晰度加固 */
+.ant-checkbox-checked .ant-checkbox-inner {
+  background-color: #e6c473 !important;
+  border-color: #e6c473 !important;
+}
+
+.ant-checkbox-checked .ant-checkbox-inner::after {
+  border-color: #161104 !important;
+}
+
+.ant-switch.ant-switch-checked {
+  background: #e2bd6b !important;
+}
+
+.ant-switch.ant-switch-checked .ant-switch-handle::before {
+  background-color: #161104 !important;
+}
+
+/* Select 下拉框选中项高对比度加固 */
+.ant-select-dropdown .ant-select-item-option-selected:not(.ant-select-item-option-disabled) {
+  background-color: rgba(226, 189, 107, 0.22) !important;
+  color: #fff4d6 !important;
+  font-weight: 600;
 }
 
 .ant-modal .ant-modal-content {
@@ -211,15 +327,31 @@ body,
   margin-top: 18px;
 }
 
+/* Segmented 分段控制器选中态高对比度加固 */
 .ant-segmented {
-  background: rgba(13, 14, 17, 0.8) !important;
-  border: 1px solid var(--border-subtle);
+  background: #0f1116 !important;
+  border: 1px solid var(--border-default);
   padding: 2px;
 }
 
+.ant-segmented .ant-segmented-item {
+  color: #b5b1a7;
+}
+
+.ant-segmented .ant-segmented-item:hover:not(.ant-segmented-item-selected):not(.ant-segmented-item-disabled) {
+  color: #f4f2ec;
+}
+
+.ant-segmented .ant-segmented-thumb,
 .ant-segmented .ant-segmented-item-selected {
-  background: rgba(226, 189, 107, 0.16) !important;
-  color: var(--gold-bright) !important;
+  background: rgba(226, 189, 107, 0.24) !important;
+  color: #fff4d6 !important;
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px rgba(226, 189, 107, 0.48) !important;
+}
+
+.ant-segmented .ant-segmented-item-selected .ant-segmented-item-label {
+  color: #fff4d6 !important;
 }
 
 .ant-popover .ant-popover-inner {

@@ -446,3 +446,127 @@ test('OAuth sessionJson 支持二次序列化解析，且字段齐全微调后�
     'not-json',
   );
 });
+
+test('RemoteControllerProxy 同区服切号复用共享静态表缓存并支持 dynamicStatePatch 增量合入', () => {
+  const proxy = new RemoteControllerProxy();
+  const sharedKey = '["https://tl2.jayczee.top:11212",500,100,12,20,4]';
+  const templates = new Map([[1001, { name: '霜影剑' }]]);
+
+  proxy.setAccount('acc_1', { id: 'acc_1', serverUrl: 'https://tl2.jayczee.top:11212', connectionState: 'online' });
+  proxy.applyInit({
+    accountId: 'acc_1',
+    seq: 1,
+    serverUrl: 'https://tl2.jayczee.top:11212',
+    sharedStaticKey: sharedKey,
+    sharedStaticCached: false,
+    staticState: {
+      allEquipTemplates: templates,
+      shopItems: [{ id: 1, name: '金创药' }],
+      characterSkills: [{ id: 10, name: '溪山行旅' }],
+    },
+    dynamicState: {
+      role: { id: 101, nickname: '大号', level: 56, money: 50000 },
+      bagItems: [{ itemId: 1, count: 10 }],
+    },
+    status: { enabled: true, connected: true, ready: true },
+  });
+  assert.equal(proxy.bridge.state().allEquipTemplates.get(1001).name, '霜影剑');
+
+  // 切换到同区服小号：服务端仅下发 characterSkills + sharedStaticCached=true
+  proxy.setAccount('acc_2', { id: 'acc_2', serverUrl: 'https://tl2.jayczee.top:11212', connectionState: 'online' });
+  proxy.applyInit({
+    accountId: 'acc_2',
+    seq: 2,
+    serverUrl: 'https://tl2.jayczee.top:11212',
+    sharedStaticKey: sharedKey,
+    sharedStaticCached: true,
+    staticState: {
+      characterSkills: [{ id: 20, name: '炎龙无双' }],
+    },
+    dynamicState: {
+      role: { id: 102, nickname: '小号1', level: 56, money: 10000 },
+      bagItems: [{ itemId: 2, count: 5 }],
+    },
+    status: { enabled: true, connected: true, ready: true },
+  });
+
+  const merged2 = proxy.bridge.state();
+  assert.equal(merged2.allEquipTemplates.get(1001).name, '霜影剑');
+  assert.equal(merged2.shopItems[0].name, '金创药');
+  assert.equal(merged2.characterSkills[0].name, '炎龙无双');
+
+  // 增量 dynamicStatePatch 仅更新 role，保留 bagItems
+  proxy.applyTick({
+    accountId: 'acc_2',
+    seq: 3,
+    status: { enabled: true, connected: true, ready: true },
+    dynamicStatePatch: {
+      role: { id: 102, nickname: '小号1', level: 56, money: 22222 },
+    },
+  });
+  assert.equal(proxy.bridge.state().role.money, 22222);
+  assert.equal(proxy.bridge.state().bagItems[0].count, 5);
+});
+
+test('pause() 飞行期间与滞后 seq 的旧 TICK 不会将托管状态回弹为运行中，且 syncSummary 即时同步内嵌面板', async () => {
+  let resolvePause;
+  const pauseDeferred = new Promise((resolve) => {
+    resolvePause = resolve;
+  });
+
+  const proxy = new RemoteControllerProxy({
+    api: {
+      sendAccountAction: () => pauseDeferred,
+      saveAccountConfig: async () => ({ ok: true }),
+      exportAccountData: async () => ({}),
+      importAccountData: async () => ({ ok: true }),
+    },
+  });
+
+  proxy.setAccount('acc_pause', { id: 'acc_pause', connectionState: 'online', autopilotEnabled: true });
+  proxy.applyInit({
+    accountId: 'acc_pause',
+    seq: 10,
+    status: { enabled: true, connected: true, ready: true, reason: '战斗中' },
+    dynamicState: { role: { id: 742, nickname: '馒头', level: 56 } },
+  });
+  assert.equal(proxy.enabled, true);
+
+  // 点击暂停托管（HTTP 仍在飞行中）
+  const pausePromise = proxy.pause('已暂停托管', true);
+  assert.equal(proxy.enabled, false);
+  assert.equal(proxy.status().enabled, false);
+
+  // 飞行期间收到旧 WS TICK (enabled=true)，不得回弹
+  proxy.applyTick({
+    accountId: 'acc_pause',
+    seq: 10,
+    status: { enabled: true, connected: true, ready: true, reason: '旧帧战斗中' },
+  });
+  assert.equal(proxy.enabled, false);
+  assert.equal(proxy.status().enabled, false);
+
+  // HTTP 响应返回 seq=11, autopilotEnabled=false
+  resolvePause({
+    ok: true,
+    seq: 11,
+    account: { id: 'acc_pause', connectionState: 'online', autopilotEnabled: false, reason: '已暂停托管' },
+  });
+  await pausePromise;
+  assert.equal(proxy.enabled, false);
+  assert.equal(proxy.status().enabled, false);
+
+  // 之后又收到积压的旧 seq=10 TICK，直接忽略
+  proxy.applyTick({
+    accountId: 'acc_pause',
+    seq: 10,
+    status: { enabled: true, connected: true, ready: true, reason: '滞后旧帧' },
+  });
+  assert.equal(proxy.enabled, false);
+  assert.equal(proxy.status().enabled, false);
+
+  // 从 Vue 顶栏/批量操作触发 syncSummary(seq=12, autopilotEnabled=true) 应立即同步到 _status.enabled
+  proxy.syncSummary({ id: 'acc_pause', autopilotEnabled: true, reason: '批量启动' }, 12);
+  assert.equal(proxy.enabled, true);
+  assert.equal(proxy.status().enabled, true);
+});

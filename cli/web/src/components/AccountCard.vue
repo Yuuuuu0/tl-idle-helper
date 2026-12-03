@@ -46,6 +46,10 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  compact: {
+    type: Boolean,
+    default: false,
+  },
   busy: {
     type: Boolean,
     default: false,
@@ -118,6 +122,7 @@ function handleConfirmDelete() {
     class="account-card"
     :class="{
       'account-card--selected': selected,
+      'account-card--compact': compact,
       'account-card--yielded': isYielded,
       'account-card--auth-failed': isAuthFailed,
     }"
@@ -246,8 +251,8 @@ function handleConfirmDelete() {
       </a-tooltip>
     </div>
 
-    <!-- 资产与单号每小时收益摘要 -->
-    <div class="metrics-grid tabular-nums">
+    <!-- 资产与单号每小时收益摘要（标准视图展示） -->
+    <div v-if="!compact" class="metrics-grid tabular-nums">
       <div class="metric-box">
         <span class="metric-key">金币 / 元宝</span>
         <span class="metric-val" :title="account.role ? formatCoins(account.role.money) : '—'">
@@ -376,6 +381,7 @@ function handleConfirmDelete() {
   position: relative;
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   gap: 9px;
   padding: 12px 13px;
   border-radius: var(--radius-md);
@@ -388,6 +394,20 @@ function handleConfirmDelete() {
     background 0.2s var(--ease-out-expo),
     box-shadow 0.2s var(--ease-out-expo),
     transform 0.2s var(--ease-out-expo);
+}
+
+.account-card--compact {
+  gap: 6px;
+  padding: 9px 11px;
+}
+
+.account-card--compact .role-meta {
+  padding: 5px 8px;
+  gap: 2px;
+}
+
+.account-card--compact .card-footer {
+  padding-top: 6px;
 }
 
 .account-card:hover {

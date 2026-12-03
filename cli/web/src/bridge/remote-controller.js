@@ -314,6 +314,9 @@ export class RemoteControllerProxy {
     this._dynamicState = null;
     this._mergedState = null;
     this._stateDirty = true;
+    /** 同区服共享静态模板缓存（跨账号切换直接复用，避免重传 1.5MB+ 模板表） */
+    this._sharedStaticByKey = new Map();
+    this._sharedStaticByServer = new Map();
 
     this._status = null;
     this._logUsage = { count: 0, bytes: 0 };
@@ -325,6 +328,8 @@ export class RemoteControllerProxy {
     this._closedDialogVersion = null;
     this._pendingConfigSave = Promise.resolve();
     this._savingConfigCount = 0;
+    this._pendingActionCount = 0;
+    this._lastStatusSeq = 0;
     this._accountEpoch = 0;
     this._paintRaf = null;
 
@@ -468,6 +473,8 @@ export class RemoteControllerProxy {
     this.accountSummary = summary ? { ...summary } : null;
     this._accountEpoch += 1;
     this._savingConfigCount = 0;
+    this._pendingActionCount = 0;
+    this._lastStatusSeq = 0;
 
     this.prefs = normalizePrefs(null, this._getPolicy());
     this.enabled = Boolean(summary?.autopilotEnabled);
@@ -506,15 +513,73 @@ export class RemoteControllerProxy {
   }
 
   /**
-   * 同步最新的账号列表摘要（用于在 WS INIT 到达前或断线态下更新面板状态文案）。
-   * @param {object} summary AccountSummary
+   * 合并并缓存同区服共享静态模板与单账号静态表。
+   * @param {object} packet 包含 staticState / sharedStaticKey / sharedStaticCached / serverUrl 的 WS 消息
+   * @returns {object|null} 还原后的完整静态状态对象
    */
-  syncSummary(summary) {
+  _resolveStaticState(packet) {
+    const incoming = packet.staticState;
+    const serverKey = packet.serverUrl || this.accountSummary?.serverUrl || '';
+    const sharedKey = packet.sharedStaticKey || '';
+    const SHARED_KEYS = ['allEquipTemplates', 'levelTmpls', 'equipSets', 'shopItems', 'artifactSkills'];
+
+    if (!incoming) {
+      return null;
+    }
+
+    if (packet.sharedStaticCached) {
+      const cached =
+        (sharedKey && this._sharedStaticByKey.get(sharedKey)) ||
+        (serverKey && this._sharedStaticByServer.get(serverKey)) ||
+        null;
+      return cached ? { ...cached, ...incoming } : { ...incoming };
+    }
+
+    const sharedPart = {};
+    let hasShared = false;
+    for (const k of SHARED_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(incoming, k) && incoming[k] !== undefined) {
+        sharedPart[k] = incoming[k];
+        hasShared = true;
+      }
+    }
+    if (hasShared) {
+      if (sharedKey) this._sharedStaticByKey.set(sharedKey, sharedPart);
+      if (serverKey) this._sharedStaticByServer.set(serverKey, sharedPart);
+    }
+    return incoming;
+  }
+
+  /**
+   * 同步最新的账号列表摘要（实时同步托管启停状态与断线态文案至内嵌 TLPanel）。
+   * @param {object} summary AccountSummary
+   * @param {number} [seq] 可选服务端状态序列号
+   */
+  syncSummary(summary, seq) {
     if (!summary || summary.id !== this.accountId) return;
+    if (typeof seq === 'number') {
+      if (seq < this._lastStatusSeq) return;
+      this._lastStatusSeq = seq;
+    }
     this.accountSummary = { ...summary };
-    if (!this._status) {
-      this.enabled = Boolean(summary.autopilotEnabled);
-      this.paint();
+    if (this._pendingActionCount === 0) {
+      const nextEnabled = Boolean(summary.autopilotEnabled);
+      const changed =
+        !this._status ||
+        this.enabled !== nextEnabled ||
+        this._status.enabled !== nextEnabled ||
+        (summary.reason && this._status.reason !== summary.reason);
+      this.enabled = nextEnabled;
+      if (this._status) {
+        this._status = {
+          ...this._status,
+          enabled: nextEnabled,
+          ...(summary.reason ? { reason: summary.reason } : {}),
+        };
+      }
+      if (changed) {
+        this.paint();
+      }
     }
   }
 
@@ -524,11 +589,16 @@ export class RemoteControllerProxy {
    */
   applyInit(packet) {
     if (!packet || packet.accountId !== this.accountId) return;
+    if (typeof packet.seq === 'number') {
+      this._lastStatusSeq = Math.max(this._lastStatusSeq, packet.seq);
+    }
     if (packet.prefs) {
       this.prefs = normalizePrefs(packet.prefs, this._getPolicy());
     }
     if (packet.status !== undefined) this._status = packet.status;
-    if (packet.staticState !== undefined) this._staticState = packet.staticState;
+    if (packet.staticState !== undefined) {
+      this._staticState = this._resolveStaticState(packet);
+    }
     if (packet.dynamicState !== undefined) this._dynamicState = packet.dynamicState;
     this._stateDirty = true;
 
@@ -543,7 +613,9 @@ export class RemoteControllerProxy {
     if (packet.smartDecision !== undefined) this.smartDecision = packet.smartDecision;
     if (packet.ledger !== undefined) this.ledger = packet.ledger;
 
-    this.enabled = Boolean(this._status?.enabled ?? this.accountSummary?.autopilotEnabled);
+    if (this._pendingActionCount === 0) {
+      this.enabled = Boolean(this._status?.enabled ?? this.accountSummary?.autopilotEnabled);
+    }
 
     if (this.panel) {
       const P = this._getPolicy();
@@ -567,7 +639,7 @@ export class RemoteControllerProxy {
     if (!packet || packet.accountId !== this.accountId) return;
     let changed = false;
     if (packet.staticState !== undefined) {
-      this._staticState = packet.staticState;
+      this._staticState = this._resolveStaticState(packet);
       this._stateDirty = true;
       changed = true;
     }
@@ -584,18 +656,36 @@ export class RemoteControllerProxy {
   }
 
   /**
-   * 处理服务端每秒推送的 ACCOUNT_PANEL_TICK 增量状态包。
+   * 处理服务端推送的 ACCOUNT_PANEL_TICK 增量状态包（屏蔽过期 seq 与飞行动作期间的回弹）。
    * @param {object} packet WS 消息对象
    */
   applyTick(packet) {
     if (!packet || packet.accountId !== this.accountId) return;
+    if (typeof packet.seq === 'number') {
+      if (packet.seq < this._lastStatusSeq) return;
+      this._lastStatusSeq = packet.seq;
+    }
     if (packet.prefs && this._savingConfigCount === 0) {
       this.prefs = normalizePrefs(packet.prefs, this._getPolicy());
     }
-    if (packet.status !== undefined) this._status = packet.status;
-    if (packet.staticState !== undefined) this._staticState = packet.staticState;
+    if (packet.status !== undefined) {
+      this._status =
+        this._pendingActionCount > 0
+          ? { ...packet.status, enabled: this.enabled }
+          : packet.status;
+    }
+    if (packet.staticState !== undefined) {
+      this._staticState = this._resolveStaticState(packet);
+      this._stateDirty = true;
+    }
     if (packet.dynamicState !== undefined) {
       this._dynamicState = packet.dynamicState;
+      this._stateDirty = true;
+    } else if (packet.dynamicStatePatch && typeof packet.dynamicStatePatch === 'object') {
+      this._dynamicState = {
+        ...(this._dynamicState || {}),
+        ...packet.dynamicStatePatch,
+      };
       this._stateDirty = true;
     }
     if (Array.isArray(packet.logs)) this.logs = packet.logs;
@@ -609,7 +699,7 @@ export class RemoteControllerProxy {
     if (packet.smartDecision !== undefined) this.smartDecision = packet.smartDecision;
     if (packet.ledger !== undefined) this.ledger = packet.ledger;
 
-    if (this._status && typeof this._status.enabled === 'boolean') {
+    if (this._pendingActionCount === 0 && this._status && typeof this._status.enabled === 'boolean') {
       this.enabled = this._status.enabled;
     }
     this.paint();
@@ -810,25 +900,33 @@ export class RemoteControllerProxy {
   }
 
   /**
-   * 启动当前账号托管。
+   * 启动当前账号托管（请求飞行期间锁定乐观状态，避免旧 WS Tick 回弹）。
    * @returns {Promise<void>}
    */
   start() {
     this.enabled = true;
+    if (this._status) {
+      this._status = { ...this._status, enabled: true };
+    }
     this.paint(true);
-    return this._dispatchAction('startAutopilot', {}, '已开启托管');
+    return this._dispatchAction('startAutopilot', {}, '已开启托管', { trackPending: true });
   }
 
   /**
-   * 暂停当前账号托管。
+   * 暂停当前账号托管（请求飞行期间锁定乐观状态，避免旧 WS Tick 回弹）。
    * @param {string} [reason] 暂停原因
    * @param {boolean} [byUser=true] 是否由用户手动触发
    * @returns {Promise<void>}
    */
   pause(reason, byUser = true) {
     this.enabled = false;
+    if (this._status) {
+      this._status = { ...this._status, enabled: false };
+    }
     this.paint(true);
-    return this._dispatchAction('pauseAutopilot', { reason, byUser }, '已暂停托管');
+    return this._dispatchAction('pauseAutopilot', { reason, byUser }, '已暂停托管', {
+      trackPending: true,
+    });
   }
 
   /**
@@ -857,6 +955,9 @@ export class RemoteControllerProxy {
       const savePromise = this._api
         .saveAccountConfig(targetId, normalized, Boolean(options.preserveData))
         .then((res) => {
+          if (typeof res?.seq === 'number' && targetId === this.accountId && epoch === this._accountEpoch) {
+            this._lastStatusSeq = Math.max(this._lastStatusSeq, res.seq);
+          }
           if (
             targetId === this.accountId &&
             epoch === this._accountEpoch &&
@@ -1151,15 +1252,27 @@ export class RemoteControllerProxy {
    * @param {{ rethrow?: boolean }} [options] 异常处理选项
    * @returns {Promise<object|null>}
    */
-  async _dispatchAction(action, payload = {}, successToast = '', { rethrow = false } = {}) {
+  async _dispatchAction(
+    action,
+    payload = {},
+    successToast = '',
+    { rethrow = false, trackPending = false } = {},
+  ) {
     const targetId = this.accountId;
     if (!targetId) return null;
+    const epoch = this._accountEpoch;
+    if (trackPending) {
+      this._pendingActionCount += 1;
+    }
     try {
       const res = await this._api.sendAccountAction(targetId, action, payload);
+      if (trackPending && epoch === this._accountEpoch) {
+        this._pendingActionCount = Math.max(0, this._pendingActionCount - 1);
+      }
       if (res?.account) {
-        this._onAccountUpdated(res.account);
-        if (res.account.id === this.accountId) {
-          this.syncSummary(res.account);
+        this._onAccountUpdated(res.account, res.seq);
+        if (res.account.id === this.accountId && epoch === this._accountEpoch) {
+          this.syncSummary(res.account, res.seq);
         }
       }
       if (successToast) {
@@ -1167,6 +1280,9 @@ export class RemoteControllerProxy {
       }
       return res;
     } catch (err) {
+      if (trackPending && epoch === this._accountEpoch) {
+        this._pendingActionCount = Math.max(0, this._pendingActionCount - 1);
+      }
       this._notify('error', `操作失败：${err.message}`);
       if (rethrow) throw err;
       return null;

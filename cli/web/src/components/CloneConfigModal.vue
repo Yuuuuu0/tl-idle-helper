@@ -485,7 +485,20 @@ async function handleOk() {
 
 .scope-radio-group :deep(.ant-radio-button-wrapper) {
   flex: 1;
-  text-align: center;
+  min-width: 0;
+  padding-inline: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.scope-radio-group :deep(.ant-radio-button-wrapper > span:last-child) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
 }
 
 .radio-inline {
@@ -493,6 +506,8 @@ async function handleOk() {
   align-items: center;
   justify-content: center;
   gap: 6px;
+  white-space: nowrap;
+  line-height: 1;
 }
 
 .all-scope-notice {
@@ -521,6 +536,10 @@ async function handleOk() {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.module-group {
+  flex-shrink: 0;
 }
 
 .module-group-title {

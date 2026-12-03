@@ -149,3 +149,38 @@ export function importAccountData(id, payload) {
     body: JSON.stringify(payload),
   });
 }
+
+/**
+ * 对全矩阵或指定账号集合执行批量动作（startAutopilot/pauseAutopilot/connect/resume/yield/disconnect）。
+ * @param {{ action: string, accountIds?: string[], staggerMs?: number, payload?: object }} payload 批量动作参数
+ * @returns {Promise<{ ok: boolean, action: string, affectedIds: string[], skippedIds: string[], accounts: Array<object> }>}
+ */
+export function batchAccountAction(payload) {
+  return request('/api/accounts/batch-action', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * 导出全矩阵编队与各账号策略备份包。
+ * @param {boolean} [includeCredentials=false] 是否包含密码与 SessionToken
+ * @returns {Promise<{ data: object }>}
+ */
+export function exportMatrixBundle(includeCredentials = false) {
+  const qs = includeCredentials ? '?includeCredentials=1' : '';
+  return request(`/api/matrix/export${qs}`);
+}
+
+/**
+ * 导入全矩阵备份包（合并更新现有账号或新建缺失账号）。
+ * @param {object} bundle tl-cli-matrix 格式备份对象
+ * @param {'merge'|'create_only'} [mode='merge'] 导入模式
+ * @returns {Promise<{ ok: boolean, createdCount: number, updatedCount: number, skippedCount: number, skippedWithoutCredentials: string[], accounts: Array<object> }>}
+ */
+export function importMatrixBundle(bundle, mode = 'merge') {
+  return request('/api/matrix/import', {
+    method: 'POST',
+    body: JSON.stringify({ bundle, mode }),
+  });
+}

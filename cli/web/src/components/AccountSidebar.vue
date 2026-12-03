@@ -6,10 +6,16 @@
 import { computed, ref, watch } from 'vue';
 import {
   Filter,
+  LayoutList,
+  Pause,
+  Play,
   Plus,
+  Power,
   RefreshCw,
+  Rows3,
   Search,
   Users,
+  WifiOff,
 } from 'lucide-vue-next';
 import AccountCard from './AccountCard.vue';
 
@@ -30,6 +36,10 @@ const props = defineProps({
     type: Object,
     default: () => ({}),
   },
+  batchBusy: {
+    type: Boolean,
+    default: false,
+  },
   nowTick: {
     type: Number,
     required: true,
@@ -43,6 +53,7 @@ const props = defineProps({
 const emit = defineEmits([
   'select',
   'action',
+  'batch-action',
   'edit',
   'delete',
   'refresh',
@@ -50,8 +61,25 @@ const emit = defineEmits([
   'update:externalFilter',
 ]);
 
+const COMPACT_STORAGE_KEY = 'tl-matrix:sidebar-compact';
 const searchQuery = ref('');
 const activeFilter = ref(props.externalFilter || 'all');
+const compactMode = ref(false);
+
+try {
+  compactMode.value = localStorage.getItem(COMPACT_STORAGE_KEY) === '1';
+} catch {
+  // 忽略隐私模式读取异常
+}
+
+function toggleCompactMode() {
+  compactMode.value = !compactMode.value;
+  try {
+    localStorage.setItem(COMPACT_STORAGE_KEY, compactMode.value ? '1' : '0');
+  } catch {
+    // 忽略存储写入异常
+  }
+}
 
 watch(
   () => props.externalFilter,
@@ -71,6 +99,22 @@ const attentionCount = computed(() => {
   return props.accounts.filter(
     (acc) => acc.connectionState === 'yielded' || acc.connectionState === 'auth_failed',
   ).length;
+});
+
+/** 统计全矩阵可执行的批量动作目标数量 */
+const batchCounts = computed(() => {
+  let connectable = 0;
+  let startable = 0;
+  let pausable = 0;
+  let disconnectable = 0;
+  for (const acc of props.accounts) {
+    const st = acc.connectionState;
+    if (st !== 'online' && st !== 'connecting' && st !== 'auth_failed') connectable += 1;
+    if (st === 'online' && !acc.autopilotEnabled) startable += 1;
+    if (acc.autopilotEnabled) pausable += 1;
+    if (st !== 'disconnected') disconnectable += 1;
+  }
+  return { connectable, startable, pausable, disconnectable };
 });
 
 const filterOptions = computed(() => [
@@ -145,25 +189,99 @@ const filteredAccounts = computed(() => {
         @change="handleFilterChange"
       />
 
+      <!-- 全矩阵一键批量控制栏 -->
+      <div v-if="accounts.length > 0" class="batch-bar">
+        <a-tooltip :title="batchCounts.startable > 0 ? `启动 ${batchCounts.startable} 个已在线账号的自动托管` : '暂无待启动托管的在线账号'">
+          <a-button
+            size="small"
+            type="primary"
+            ghost
+            class="batch-btn"
+            :disabled="batchCounts.startable === 0 || batchBusy"
+            :loading="batchBusy"
+            @click="emit('batch-action', 'startAutopilot')"
+          >
+            <Play :size="12" />
+            <span>全部启动</span>
+          </a-button>
+        </a-tooltip>
+
+        <a-tooltip :title="batchCounts.pausable > 0 ? `暂停 ${batchCounts.pausable} 个正在托管的账号` : '当前无正在托管的账号'">
+          <a-button
+            size="small"
+            class="batch-btn"
+            :disabled="batchCounts.pausable === 0 || batchBusy"
+            @click="emit('batch-action', 'pauseAutopilot')"
+          >
+            <Pause :size="12" />
+            <span>全部暂停</span>
+          </a-button>
+        </a-tooltip>
+
+        <a-tooltip :title="batchCounts.connectable > 0 ? `错峰连接 ${batchCounts.connectable} 个未连接/让位账号` : '全部有效账号均已连接'">
+          <a-button
+            size="small"
+            class="batch-btn"
+            :disabled="batchCounts.connectable === 0 || batchBusy"
+            @click="emit('batch-action', 'connect')"
+          >
+            <Power :size="12" />
+            <span>全部连接</span>
+          </a-button>
+        </a-tooltip>
+
+        <a-popconfirm
+          placement="bottomRight"
+          title="确认断开当前全部在线账号连接？"
+          ok-text="全部断开"
+          cancel-text="取消"
+          :ok-button-props="{ danger: true }"
+          :disabled="batchCounts.disconnectable === 0 || batchBusy"
+          @confirm="emit('batch-action', 'disconnect')"
+        >
+          <a-tooltip title="断开全部在线账号连接">
+            <a-button
+              size="small"
+              class="batch-icon-btn"
+              :disabled="batchCounts.disconnectable === 0 || batchBusy"
+            >
+              <WifiOff :size="12" />
+            </a-button>
+          </a-tooltip>
+        </a-popconfirm>
+      </div>
+
       <div class="roster-meta">
         <span class="roster-meta-label">
           <Users :size="12" />
           <span>矩阵编队</span>
+          <span class="roster-meta-count tabular-nums">
+            ({{ filteredAccounts.length }}/{{ accounts.length }})
+          </span>
         </span>
-        <span class="roster-meta-count tabular-nums">
-          显示 {{ filteredAccounts.length }} / {{ accounts.length }}
-        </span>
+        <button
+          type="button"
+          class="density-toggle"
+          :class="{ 'density-toggle--active': compactMode }"
+          :title="compactMode ? '切换为标准卡片视图（展示资产与单号时薪）' : '切换为紧凑列表视图（一屏展示更多账号）'"
+          @click="toggleCompactMode"
+        >
+          <Rows3 v-if="compactMode" :size="12" />
+          <LayoutList v-else :size="12" />
+          <span>{{ compactMode ? '紧凑视图' : '标准视图' }}</span>
+        </button>
       </div>
     </div>
 
     <!-- 账号卡片滚动列表 -->
-    <div class="sidebar-list">
+    <div class="sidebar-list" :class="{ 'sidebar-list--compact': compactMode }">
       <template v-if="filteredAccounts.length > 0">
         <AccountCard
           v-for="acc in filteredAccounts"
           :key="acc.id"
           :account="acc"
           :selected="acc.id === selectedAccountId"
+          :compact="compactMode"
           :busy="Boolean(busyMap[acc.id])"
           :now-tick="nowTick"
           @select="emit('select', $event)"
@@ -247,6 +365,25 @@ const filteredAccounts = computed(() => {
   padding: 0 2px;
 }
 
+.batch-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.batch-btn {
+  flex: 1;
+  min-width: 0;
+  padding-inline: 6px !important;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.batch-icon-btn {
+  flex-shrink: 0;
+  padding-inline: 8px !important;
+}
+
 .roster-meta-label {
   display: inline-flex;
   align-items: center;
@@ -255,14 +392,46 @@ const filteredAccounts = computed(() => {
   letter-spacing: 0.04em;
 }
 
+.density-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  transition: all 0.16s ease;
+}
+
+.density-toggle:hover {
+  border-color: rgba(226, 189, 107, 0.45);
+  color: #fff4d6;
+}
+
+.density-toggle--active {
+  background: rgba(226, 189, 107, 0.18);
+  border-color: rgba(226, 189, 107, 0.5);
+  color: #fff4d6;
+  font-weight: 600;
+}
+
 .sidebar-list {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 12px 12px 20px;
+  overscroll-behavior: contain;
+  padding: 12px 12px 24px;
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.sidebar-list--compact {
+  gap: 7px;
+  padding: 10px 12px 20px;
 }
 
 .sidebar-empty {

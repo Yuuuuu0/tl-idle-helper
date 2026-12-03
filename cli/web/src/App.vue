@@ -3,7 +3,7 @@
  * 根组件：配置 Ant Design Vue 暗黑鎏金主题算法，编排顶部矩阵总览、
  * 左侧多账号列表栏、右侧原版 TLPanel 内嵌工作台以及账号/策略克隆弹窗。
  */
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import { message, theme } from 'ant-design-vue';
 import zhCN from 'ant-design-vue/es/locale/zh_CN';
 import { useMatrixStore } from './composables/useMatrixStore.js';
@@ -12,8 +12,9 @@ import AccountSidebar from './components/AccountSidebar.vue';
 import TlPanelStage from './components/TlPanelStage.vue';
 import AccountFormModal from './components/AccountFormModal.vue';
 import CloneConfigModal from './components/CloneConfigModal.vue';
+import MatrixBackupModal from './components/MatrixBackupModal.vue';
 
-/** Ant Design Vue 暗黑鎏金主题配置（严格遵循设计规范 token） */
+/** Ant Design Vue 暗黑鎏金主题配置（显式指定亮金实心底深色文字与深底选中亮金文字，确保高对比度） */
 const antdTheme = {
   algorithm: theme.darkAlgorithm,
   token: {
@@ -22,14 +23,39 @@ const antdTheme = {
     colorSuccess: '#6ccb5f',
     colorWarning: '#ffb454',
     colorError: '#ff8c98',
+    colorTextLightSolid: '#161104',
     colorBgBase: '#121318',
-    colorBgContainer: '#1f1f1f',
-    colorBgElevated: '#262626',
-    colorBorder: 'rgba(255, 255, 255, 0.12)',
-    colorBorderSecondary: 'rgba(255, 255, 255, 0.07)',
-    colorTextBase: '#f2f0ea',
+    colorBgContainer: '#1b1d24',
+    colorBgElevated: '#242731',
+    colorBorder: 'rgba(255, 255, 255, 0.14)',
+    colorBorderSecondary: 'rgba(255, 255, 255, 0.08)',
+    colorTextBase: '#f4f2ec',
+    controlItemBgActive: 'rgba(226, 189, 107, 0.22)',
+    controlItemBgHover: 'rgba(255, 255, 255, 0.07)',
     borderRadius: 6,
     fontSize: 13,
+  },
+  components: {
+    Radio: {
+      buttonSolidCheckedColor: '#161104',
+      buttonSolidCheckedBg: '#e6c473',
+      buttonSolidCheckedHoverBg: '#f0d287',
+      buttonSolidCheckedActiveBg: '#d8b25c',
+      buttonBg: '#161820',
+      buttonColor: '#ccc8be',
+    },
+    Segmented: {
+      itemColor: '#b5b1a7',
+      itemHoverColor: '#f4f2ec',
+      itemSelectedBg: 'rgba(226, 189, 107, 0.24)',
+      itemSelectedColor: '#fff4d6',
+      trackBg: '#0f1116',
+    },
+    Select: {
+      optionSelectedBg: 'rgba(226, 189, 107, 0.22)',
+      optionSelectedColor: '#fff4d6',
+      optionActiveBg: 'rgba(255, 255, 255, 0.08)',
+    },
   },
 };
 
@@ -41,6 +67,7 @@ const {
   wsStatus,
   nowTick,
   busyMap,
+  batchBusy,
   matrixMetrics,
   controllerProxy,
   selectAccount,
@@ -49,15 +76,25 @@ const {
   handleUpdateAccount,
   handleDeleteAccount,
   handleAccountAction,
+  handleBatchAction,
   handleCloneConfig,
+  handleExportSingleAccount,
+  handleImportSingleAccountFile,
+  handleExportMatrix,
+  handleImportMatrix,
 } = useMatrixStore();
 
 const sidebarFilter = ref('all');
+const backupModalOpen = ref(false);
 
-// 新增 / 编辑账号弹窗状态
+// 新增 / 编辑账号弹窗状态（按 ID 实时关联最新账号摘要，防止回填陈旧快照）
 const accountModalOpen = ref(false);
 const accountModalSubmitting = ref(false);
-const editingAccount = ref(null);
+const editingAccountId = ref(null);
+const editingAccount = computed(() => {
+  if (!editingAccountId.value) return null;
+  return accounts.value.find((item) => item.id === editingAccountId.value) || null;
+});
 const focusCredentials = ref(false);
 
 // 策略批量克隆弹窗状态
@@ -66,13 +103,13 @@ const cloneModalSubmitting = ref(false);
 const cloneInitialSourceId = ref(null);
 
 function openCreateModal() {
-  editingAccount.value = null;
+  editingAccountId.value = null;
   focusCredentials.value = false;
   accountModalOpen.value = true;
 }
 
 function openEditModal(account, opts = {}) {
-  editingAccount.value = account;
+  editingAccountId.value = account?.id || null;
   focusCredentials.value = Boolean(opts.focusCredentials);
   accountModalOpen.value = true;
 }
@@ -120,6 +157,7 @@ async function handleCloneSubmit(payload) {
         :account-count="accounts.length"
         @open-create="openCreateModal"
         @open-clone="openCloneModal()"
+        @open-backup="backupModalOpen = true"
         @quick-filter="sidebarFilter = $event"
       />
 
@@ -130,9 +168,11 @@ async function handleCloneSubmit(payload) {
           :selected-account-id="selectedAccountId"
           :loading="loadingAccounts"
           :busy-map="busyMap"
+          :batch-busy="batchBusy"
           :now-tick="nowTick"
           @select="selectAccount"
           @action="handleAccountAction"
+          @batch-action="handleBatchAction"
           @edit="openEditModal"
           @delete="handleDeleteAccount"
           @refresh="refreshAccounts()"
@@ -149,6 +189,8 @@ async function handleCloneSubmit(payload) {
           @edit="openEditModal"
           @open-create="openCreateModal"
           @open-clone="openCloneModal"
+          @export-account="handleExportSingleAccount"
+          @import-account-file="handleImportSingleAccountFile"
         />
       </div>
 
@@ -166,6 +208,13 @@ async function handleCloneSubmit(payload) {
         :initial-source-id="cloneInitialSourceId"
         :submitting="cloneModalSubmitting"
         @submit="handleCloneSubmit"
+      />
+
+      <MatrixBackupModal
+        v-model:open="backupModalOpen"
+        :account-count="accounts.length"
+        @export-matrix="handleExportMatrix"
+        @import-matrix="({ bundle, mode }) => handleImportMatrix(bundle, mode)"
       />
     </div>
   </a-config-provider>

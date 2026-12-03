@@ -5,10 +5,15 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { message } from 'ant-design-vue';
 import {
+  batchAccountAction,
   cloneAccountConfig,
   createAccount,
   deleteAccount,
+  exportAccountData,
+  exportMatrixBundle,
   fetchAccounts,
+  importAccountData,
+  importMatrixBundle,
   sendAccountAction,
   updateAccount,
 } from '../services/api.js';
@@ -28,6 +33,38 @@ export function useMatrixStore() {
   const wsStatus = ref('connecting');
   const nowTick = ref(Date.now());
   const busyMap = ref({});
+  const batchBusy = ref(false);
+  /** 服务端状态单调版本号，用于丢弃慢速隧道上滞后到达的旧 ACCOUNTS_SNAPSHOT */
+  let lastAccountsSeq = 0;
+
+  /**
+   * 推进已知服务端状态版本号。
+   * @param {number|undefined} seq 响应或推送中携带的序列号
+   */
+  function advanceAccountsSeq(seq) {
+    if (typeof seq === 'number' && seq > lastAccountsSeq) {
+      lastAccountsSeq = seq;
+    }
+  }
+
+  /**
+   * 触发浏览器下载 JSON 文件。
+   * @param {string} filename 文件名
+   * @param {object} payload JSON 对象
+   */
+  function triggerJsonDownload(filename, payload) {
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
 
   /**
    * 标记某个账号的按钮正在执行异步操作。
@@ -126,7 +163,7 @@ export function useMatrixStore() {
     },
     onMessage(msg) {
       if (msg.type === 'ACCOUNTS_SNAPSHOT' && Array.isArray(msg.accounts)) {
-        applyAccountsSnapshot(msg.accounts);
+        applyAccountsSnapshot(msg.accounts, msg.seq);
       } else if (msg.type === 'ACCOUNT_PANEL_INIT') {
         controllerProxy.applyInit(msg);
       } else if (msg.type === 'ACCOUNT_PANEL_STATIC') {
@@ -147,7 +184,8 @@ export function useMatrixStore() {
         message[type](text);
       }
     },
-    onAccountUpdated(account) {
+    onAccountUpdated(account, seq) {
+      advanceAccountsSeq(seq);
       upsertAccountSummary(account);
     },
   });
@@ -174,16 +212,21 @@ export function useMatrixStore() {
   }
 
   /**
-   * 应用最新的全量账号摘要快照并维护当前选中态。
+   * 应用最新的全量账号摘要快照并维护当前选中态（自动忽略序号早于最新写回执的滞后快照）。
    * @param {Array<object>} list 最新账号列表
+   * @param {number} [seq] 服务端状态版本号
    */
-  function applyAccountsSnapshot(list) {
+  function applyAccountsSnapshot(list, seq) {
+    if (typeof seq === 'number') {
+      if (seq < lastAccountsSeq) return;
+      lastAccountsSeq = seq;
+    }
     accounts.value = list;
     const currentId = selectedAccountId.value;
     if (currentId) {
       const match = list.find((item) => item.id === currentId);
       if (match) {
-        controllerProxy.syncSummary(match);
+        controllerProxy.syncSummary(match, seq);
         return;
       }
     }
@@ -212,7 +255,7 @@ export function useMatrixStore() {
     loadingAccounts.value = true;
     try {
       const res = await fetchAccounts();
-      applyAccountsSnapshot(Array.isArray(res?.accounts) ? res.accounts : []);
+      applyAccountsSnapshot(Array.isArray(res?.accounts) ? res.accounts : [], res?.seq);
     } catch (err) {
       if (!options.silent) {
         message.error(`拉取账号列表失败：${err.message}`);
@@ -229,6 +272,7 @@ export function useMatrixStore() {
    */
   async function handleCreateAccount(payload) {
     const res = await createAccount(payload);
+    advanceAccountsSeq(res?.seq);
     if (res?.account) {
       upsertAccountSummary(res.account);
       selectAccount(res.account.id);
@@ -247,10 +291,11 @@ export function useMatrixStore() {
    */
   async function handleUpdateAccount(id, payload) {
     const res = await updateAccount(id, payload);
+    advanceAccountsSeq(res?.seq);
     if (res?.account) {
       upsertAccountSummary(res.account);
       if (selectedAccountId.value === id) {
-        controllerProxy.syncSummary(res.account);
+        controllerProxy.syncSummary(res.account, res.seq);
       }
       message.success(`已更新账号「${res.account.label}」`);
       return res.account;
@@ -268,9 +313,10 @@ export function useMatrixStore() {
   async function handleDeleteAccount(id, keepData = false) {
     setAccountBusy(id, true);
     try {
-      await deleteAccount(id, { keepData });
+      const res = await deleteAccount(id, { keepData });
+      advanceAccountsSeq(res?.seq);
       const remaining = accounts.value.filter((item) => item.id !== id);
-      applyAccountsSnapshot(remaining);
+      applyAccountsSnapshot(remaining, res?.seq);
       message.success(keepData ? '账号已移除（历史数据已保留）' : '账号已删除');
     } catch (err) {
       message.error(`删除账号失败：${err.message}`);
@@ -299,10 +345,11 @@ export function useMatrixStore() {
     };
     try {
       const res = await sendAccountAction(id, action, payload);
+      advanceAccountsSeq(res?.seq);
       if (res?.account) {
         upsertAccountSummary(res.account);
         if (selectedAccountId.value === id) {
-          controllerProxy.syncSummary(res.account);
+          controllerProxy.syncSummary(res.account, res.seq);
         }
       }
       if (toastLabels[action]) {
@@ -322,10 +369,173 @@ export function useMatrixStore() {
    */
   async function handleCloneConfig(payload) {
     const res = await cloneAccountConfig(payload);
+    advanceAccountsSeq(res?.seq);
     const count = res?.updatedIds?.length ?? payload.targetAccountIds.length;
     message.success(`策略已成功同步至 ${count} 个账号`);
     if (selectedAccountId.value && payload.targetAccountIds.includes(selectedAccountId.value)) {
       wsClient.subscribeAccount(selectedAccountId.value);
+    }
+    return res;
+  }
+
+  /**
+   * 对全矩阵或筛选子集执行批量控制（全部启动托管、全部暂停托管、全部连接、全部让位、全部断开）。
+   * @param {string} action 批量动作名
+   * @param {{ accountIds?: string[], staggerMs?: number }} [options] 附加控制项
+   * @returns {Promise<object|null>}
+   */
+  async function handleBatchAction(action, options = {}) {
+    batchBusy.value = true;
+    const actionNames = {
+      startAutopilot: '启动托管',
+      pauseAutopilot: '暂停托管',
+      connect: '发起连接',
+      resume: '恢复接管',
+      yield: '主动让位',
+      disconnect: '断开连接',
+    };
+    try {
+      const res = await batchAccountAction({ action, ...options });
+      advanceAccountsSeq(res?.seq);
+      if (Array.isArray(res?.accounts)) {
+        applyAccountsSnapshot(res.accounts, res.seq);
+      }
+      const count = res?.affectedIds?.length ?? 0;
+      const label = actionNames[action] || action;
+      if (count > 0) {
+        message.success(`已对 ${count} 个账号执行「${label}」`);
+      } else {
+        message.info(`当前没有需要执行「${label}」的账号`);
+      }
+      return res;
+    } catch (err) {
+      message.error(`批量操作失败：${err.message}`);
+      return null;
+    } finally {
+      batchBusy.value = false;
+    }
+  }
+
+  /**
+   * 快捷导出单个账号的纯策略配置 JSON（不含历史统计与日志），与原版油猴配置 100% 互通。
+   * @param {string} accountId 账号 ID
+   * @returns {Promise<void>}
+   */
+  async function handleExportSingleAccount(accountId) {
+    const target = accounts.value.find((a) => a.id === accountId);
+    if (!target) return;
+    setAccountBusy(accountId, true);
+    try {
+      const res = await exportAccountData(accountId, 'config');
+      const dateTag = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+      const safeName = String(target.label || target.username || accountId).replace(/[\\/:*?"<>|]+/g, '_');
+      triggerJsonDownload(`tl-autopilot-config-${safeName}-${dateTag}.json`, res?.data || {});
+      message.success(`已导出「${target.label}」的策略配置`);
+    } catch (err) {
+      message.error(`导出配置失败：${err.message}`);
+    } finally {
+      setAccountBusy(accountId, false);
+    }
+  }
+
+  /**
+   * 从本地 JSON 文本快捷导入策略至单个账号（仅导入策略配置，不覆盖历史统计与日志）。
+   * @param {string} accountId 目标账号 ID
+   * @param {string} rawText JSON 文件文本内容
+   * @returns {Promise<boolean>}
+   */
+  async function handleImportSingleAccountFile(accountId, rawText) {
+    const target = accounts.value.find((a) => a.id === accountId);
+    if (!target) return false;
+    let parsed;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (err) {
+      message.error(`配置文件 JSON 解析失败：${err.message}`);
+      return false;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      message.error('无效的配置文件格式');
+      return false;
+    }
+    if (parsed.format === 'tl-cli-matrix') {
+      message.warning('检测到全矩阵备份文件，请使用右上角「矩阵备份」入口进行批量恢复');
+      return false;
+    }
+
+    setAccountBusy(accountId, true);
+    try {
+      const rawConfig =
+        parsed.format === 'tl-autopilot-full'
+          ? parsed.config || parsed.data?.config || {}
+          : parsed;
+      const cleanConfig = globalThis.TLPolicy?.config ? globalThis.TLPolicy.config(rawConfig) : rawConfig;
+      const res = await importAccountData(accountId, {
+        config: cleanConfig,
+        preserveData: true,
+      });
+      advanceAccountsSeq(res?.seq);
+      if (selectedAccountId.value === accountId) {
+        wsClient.subscribeAccount(accountId);
+      }
+      await refreshAccounts({ silent: true });
+      message.success(`已成功将策略配置导入至「${target.label}」`);
+      return true;
+    } catch (err) {
+      message.error(`导入策略配置失败：${err.message}`);
+      return false;
+    } finally {
+      setAccountBusy(accountId, false);
+    }
+  }
+
+  /**
+   * 导出全矩阵备份文件（包含全部账号元数据与各自策略配置，可选是否含密码/SessionToken）。
+   * @param {boolean} [includeCredentials=false] 是否包含敏感登录凭证
+   * @returns {Promise<boolean>}
+   */
+  async function handleExportMatrix(includeCredentials = false) {
+    try {
+      const res = await exportMatrixBundle(includeCredentials);
+      const bundle = res?.data;
+      if (!bundle) throw new Error('服务端未返回有效的备份数据');
+      const dateTag = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+      const suffix = includeCredentials ? 'with-auth' : 'safe';
+      triggerJsonDownload(`tl-matrix-backup-${suffix}-${dateTag}.json`, bundle);
+      message.success(`已导出全矩阵备份（共 ${bundle.accounts?.length || 0} 个账号）`);
+      return true;
+    } catch (err) {
+      message.error(`导出矩阵备份失败：${err.message}`);
+      return false;
+    }
+  }
+
+  /**
+   * 导入全矩阵备份包并刷新全部状态。
+   * @param {object} bundle tl-cli-matrix 备份对象
+   * @param {'merge'|'create_only'} [mode='merge'] 导入合并策略
+   * @returns {Promise<object>}
+   */
+  async function handleImportMatrix(bundle, mode = 'merge') {
+    const res = await importMatrixBundle(bundle, mode);
+    advanceAccountsSeq(res?.seq);
+    if (Array.isArray(res?.accounts)) {
+      applyAccountsSnapshot(res.accounts, res.seq);
+    }
+    if (selectedAccountId.value) {
+      wsClient.subscribeAccount(selectedAccountId.value);
+    }
+    const parts = [];
+    if (res.createdCount > 0) parts.push(`新建 ${res.createdCount} 个账号`);
+    if (res.updatedCount > 0) parts.push(`更新 ${res.updatedCount} 个账号`);
+    if (res.skippedCount > 0) parts.push(`跳过 ${res.skippedCount} 个已有账号`);
+    const summaryText = parts.length > 0 ? parts.join('，') : '无变更项';
+    if (res.skippedWithoutCredentials?.length > 0) {
+      message.warning(
+        `矩阵导入完成（${summaryText}）；另有 ${res.skippedWithoutCredentials.length} 个新账号因脱敏备份不含密码未自动创建`,
+      );
+    } else {
+      message.success(`矩阵导入完成：${summaryText}`);
     }
     return res;
   }
@@ -354,6 +564,7 @@ export function useMatrixStore() {
     wsStatus,
     nowTick,
     busyMap,
+    batchBusy,
     matrixMetrics,
     wsClient,
     controllerProxy,
@@ -363,6 +574,11 @@ export function useMatrixStore() {
     handleUpdateAccount,
     handleDeleteAccount,
     handleAccountAction,
+    handleBatchAction,
     handleCloneConfig,
+    handleExportSingleAccount,
+    handleImportSingleAccountFile,
+    handleExportMatrix,
+    handleImportMatrix,
   };
 }

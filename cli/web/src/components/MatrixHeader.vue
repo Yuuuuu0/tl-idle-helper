@@ -9,6 +9,7 @@ import {
   ArrowRightLeft,
   Coins,
   Copy,
+  FolderArchive,
   Gem,
   Layers,
   Loader2,
@@ -39,7 +40,7 @@ const props = defineProps({
   },
 });
 
-const emit = defineEmits(['open-create', 'open-clone', 'quick-filter']);
+const emit = defineEmits(['open-create', 'open-clone', 'open-backup', 'quick-filter']);
 
 const wsMeta = computed(() => {
   if (props.wsStatus === 'connected') {
@@ -171,6 +172,12 @@ const netGoldTooltip = computed(() => {
 
     <!-- 右侧矩阵级主操作按钮 -->
     <div class="header-actions">
+      <a-tooltip title="导出全矩阵编队与策略备份，或从备份文件批量恢复">
+        <a-button @click="emit('open-backup')">
+          <FolderArchive :size="14" />
+          <span>矩阵导入/导出</span>
+        </a-button>
+      </a-tooltip>
       <a-tooltip :title="accountCount < 2 ? '至少需要 2 个账号才能批量克隆策略' : '将源账号策略批量同步至其他账号'">
         <a-button
           :disabled="accountCount < 2"

@@ -11,6 +11,7 @@ import {
   Clock,
   Copy,
   Crown,
+  Download,
   KeyRound,
   Layers,
   Loader2,
@@ -24,6 +25,7 @@ import {
   ShieldAlert,
   SlidersHorizontal,
   Terminal,
+  Upload,
   Users,
   WifiOff,
 } from 'lucide-vue-next';
@@ -57,9 +59,29 @@ const props = defineProps({
   },
 });
 
-const emit = defineEmits(['action', 'edit', 'open-create', 'open-clone']);
+const emit = defineEmits([
+  'action',
+  'edit',
+  'open-create',
+  'open-clone',
+  'export-account',
+  'import-account-file',
+]);
 
+const singleFileInputRef = ref(null);
 const mountHostRef = ref(null);
+
+function triggerSingleImportPick() {
+  singleFileInputRef.value?.click();
+}
+
+async function onSingleFilePicked(event) {
+  const file = event.target?.files?.[0];
+  if (event.target) event.target.value = '';
+  if (!file || !props.account?.id) return;
+  const text = await file.text();
+  emit('import-account-file', props.account.id, text);
+}
 const vendorState = ref('loading'); // 'loading' | 'ready' | 'error'
 const vendorError = ref('');
 let panelInstance = null;
@@ -325,6 +347,28 @@ onBeforeUnmount(() => {
           >
             <Copy :size="13" />
             <span>克隆此号策略</span>
+          </a-button>
+        </a-tooltip>
+
+        <input
+          ref="singleFileInputRef"
+          type="file"
+          accept=".json,application/json"
+          style="display: none"
+          @change="onSingleFilePicked"
+        />
+
+        <a-tooltip title="从本地 JSON 文件导入策略配置（仅覆盖策略，保留历史统计与日志）">
+          <a-button size="small" :disabled="busy" @click="triggerSingleImportPick">
+            <Upload :size="13" />
+            <span>导入配置</span>
+          </a-button>
+        </a-tooltip>
+
+        <a-tooltip title="导出当前账号的策略配置（.json，不含历史统计与日志）">
+          <a-button size="small" :disabled="busy" @click="emit('export-account', account.id)">
+            <Download :size="13" />
+            <span>导出配置</span>
           </a-button>
         </a-tooltip>
 

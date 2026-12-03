@@ -7,26 +7,26 @@ export const TL_PANEL_EMBED_CSS = `
 :host([data-theme="dark"]),
 :host([data-theme="light"]) {
   --bg: #141519;
-  --surface: #1b1d23;
-  --surface-alt: #111216;
-  --control: #22252e;
-  --stroke: rgba(255, 255, 255, 0.085);
-  --stroke-strong: rgba(255, 255, 255, 0.22);
-  --divider: rgba(255, 255, 255, 0.06);
-  --text: #f0eee9;
+  --surface: #1c1f26;
+  --surface-alt: #111318;
+  --control: #242833;
+  --stroke: rgba(255, 255, 255, 0.12);
+  --stroke-strong: rgba(255, 255, 255, 0.28);
+  --divider: rgba(255, 255, 255, 0.075);
+  --text: #f4f2ec;
   --text-strong: #ffffff;
-  --text-2: #a5a198;
-  --text-3: #736f67;
-  --accent: #e2bd6b;
-  --accent-hover: #f0cf84;
-  --on-accent: #1d1604;
-  --accent-text: #edd08c;
-  --accent-soft: rgba(226, 189, 107, 0.14);
+  --text-2: #bdb9af;
+  --text-3: #8c887e;
+  --accent: #e6c473;
+  --accent-hover: #f2d48a;
+  --on-accent: #161104;
+  --accent-text: #fff4d6;
+  --accent-soft: rgba(230, 196, 115, 0.22);
   --ok: #6ccb5f;
   --warn: #ffb454;
   --err: #ff8c98;
-  --hover: rgba(255, 255, 255, 0.055);
-  --pressed: rgba(255, 255, 255, 0.03);
+  --hover: rgba(255, 255, 255, 0.075);
+  --pressed: rgba(255, 255, 255, 0.04);
   --shadow: 0 18px 48px rgba(0, 0, 0, 0.52);
   color-scheme: dark;
   display: block !important;
@@ -35,10 +35,11 @@ export const TL_PANEL_EMBED_CSS = `
   font-family: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif !important;
 }
 
-/* 隐藏悬浮胶囊、关闭按钮和浅色主题切换按钮 */
+/* 隐藏悬浮胶囊、关闭按钮、浅色主题切换按钮与含统计日志的全量导出按钮 */
 .hud,
 .head [data-action="close"],
-.head [data-action="theme"] {
+.head [data-action="theme"],
+[data-action="exportFull"] {
   display: none !important;
 }
 
@@ -112,23 +113,90 @@ export const TL_PANEL_EMBED_CSS = `
   padding: 0 10px 0 12px !important;
   border-radius: 6px !important;
   font-size: 13px !important;
+  color: var(--text-2) !important;
 }
 
-.page-tabs button:hover {
+.page-tabs button:hover:not(.active) {
   background: var(--hover) !important;
   color: var(--text) !important;
 }
 
-.page-tabs button.active {
-  background: linear-gradient(90deg, rgba(226, 189, 107, 0.14), rgba(226, 189, 107, 0.04)) !important;
-  color: var(--accent-text) !important;
+.page-tabs button.active,
+.page-tabs button.active:hover {
+  background: linear-gradient(90deg, rgba(230, 196, 115, 0.24), rgba(230, 196, 115, 0.08)) !important;
+  color: #fff4d6 !important;
+  font-weight: 600 !important;
 }
 
 .page-tabs button.active::before {
   top: 6px !important;
   bottom: 6px !important;
-  width: 2.5px !important;
+  width: 3px !important;
   background: var(--accent) !important;
+}
+
+/* 顶部/商会 Tab 与商会规则选中按钮高对比度增强 */
+.tabs button {
+  color: var(--text-2) !important;
+}
+
+.tabs button:hover:not(.active) {
+  color: var(--text) !important;
+  background: var(--hover) !important;
+}
+
+.tabs button.active,
+.trade-tabs button.active,
+.tabs button.active:hover,
+.trade-tabs button.active:hover {
+  background: rgba(230, 196, 115, 0.22) !important;
+  color: #fff4d6 !important;
+  font-weight: 600 !important;
+  box-shadow: inset 0 0 0 1px rgba(230, 196, 115, 0.48) !important;
+}
+
+.trade-rule-tabs button {
+  color: var(--text) !important;
+  border: 1px solid transparent !important;
+  border-radius: 6px !important;
+}
+
+.trade-rule-tabs button.active,
+.trade-rule-tabs button.active:hover {
+  background: rgba(230, 196, 115, 0.18) !important;
+  border-color: rgba(230, 196, 115, 0.48) !important;
+  color: #fff4d6 !important;
+}
+
+.trade-rule-tabs button.active .trade-rule-name {
+  color: #fff4d6 !important;
+  font-weight: 600 !important;
+}
+
+.trade-rule-tabs button.active .trade-rule-summary {
+  color: #e4dfd2 !important;
+}
+
+/* 分段切换按钮（统计时间范围、评分方案等）高对比度增强 */
+.segmented button {
+  background: #20242e !important;
+  border-color: rgba(255, 255, 255, 0.14) !important;
+  color: #cbc7bd !important;
+  border-radius: 6px !important;
+}
+
+.segmented button:hover:not([aria-pressed="true"]) {
+  background: #292e3b !important;
+  color: #f4f2ec !important;
+}
+
+.segmented button[aria-pressed="true"],
+.segmented button[aria-pressed="true"]:hover {
+  background: rgba(230, 196, 115, 0.24) !important;
+  border-color: #e8c675 !important;
+  color: #fff4d6 !important;
+  font-weight: 600 !important;
+  box-shadow: inset 0 0 0 1px rgba(230, 196, 115, 0.22) !important;
 }
 
 .page-header {
@@ -181,11 +249,63 @@ export const TL_PANEL_EMBED_CSS = `
 
 .btn {
   border-radius: 6px !important;
+  background: #222631 !important;
+  border-color: rgba(255, 255, 255, 0.16) !important;
+  color: #f2f0ea !important;
+}
+
+.btn:hover:not(:disabled):not(.primary) {
+  background: #2b303e !important;
+  border-color: rgba(230, 196, 115, 0.52) !important;
+  color: #fff4d6 !important;
+}
+
+.btn.primary:not(:disabled) {
+  background: linear-gradient(180deg, #edd085 0%, #dcaf55 100%) !important;
+  border-color: #e8c675 !important;
+  color: #161104 !important;
+  font-weight: 600 !important;
+}
+
+.btn.primary:hover:not(:disabled) {
+  background: linear-gradient(180deg, #f5da93 0%, #e5bc66 100%) !important;
+  color: #120d02 !important;
+}
+
+.btn.primary:disabled {
+  background: rgba(255, 255, 255, 0.09) !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+  color: rgba(244, 242, 236, 0.5) !important;
+  opacity: 1 !important;
+}
+
+.btn.subtle,
+.text-button,
+.icon-button {
+  background: transparent !important;
+  border-color: transparent !important;
+  color: #f0d287 !important;
 }
 
 .control-input,
 .control-select {
   border-radius: 6px !important;
+  color: #f4f2ec !important;
+  background: #20242f !important;
+}
+
+.control-select option {
+  background: #1b1e27;
+  color: #f4f2ec;
+}
+
+input[role="switch"]:checked {
+  background: #e6c473 !important;
+  border-color: #e6c473 !important;
+}
+
+input[role="switch"]:checked::before {
+  background: #161104 !important;
 }
 
 /* 优雅细滚动条 */

@@ -8,9 +8,11 @@ import {
   Checkbox,
   ConfigProvider,
   Divider,
+  Dropdown,
   Form,
   Input,
   InputNumber,
+  Menu,
   Modal,
   Popconfirm,
   Radio,
@@ -41,6 +43,8 @@ for (const plugin of [
   Switch,
   Divider,
   Select,
+  Dropdown,
+  Menu,
 ]) {
   app.use(plugin);
 }

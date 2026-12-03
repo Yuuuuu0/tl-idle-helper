@@ -45,6 +45,8 @@ const copiedCmd = ref(false);
 const parsedSessionInfo = ref(null);
 const sessionParseError = ref('');
 
+const DEFAULT_YIELD_RESUME_MINUTES = 15;
+
 const form = reactive({
   label: '',
   roleTag: 'alt',
@@ -56,7 +58,7 @@ const form = reactive({
   sessionJson: '',
   autoConnect: true,
   autopilotEnabled: false,
-  yieldAutoResumeMinutes: 0,
+  yieldAutoResumeMinutes: DEFAULT_YIELD_RESUME_MINUTES,
   reconnectNow: true,
 });
 
@@ -101,7 +103,10 @@ function hydrateForm() {
     form.sessionJson = '';
     form.autoConnect = acc.autoConnect !== false;
     form.autopilotEnabled = Boolean(acc.autopilotEnabled);
-    form.yieldAutoResumeMinutes = Number(acc.yieldAutoResumeMinutes) || 0;
+    const parsedMinutes = Number(acc.yieldAutoResumeMinutes);
+    form.yieldAutoResumeMinutes = Number.isFinite(parsedMinutes)
+      ? Math.max(0, parsedMinutes)
+      : DEFAULT_YIELD_RESUME_MINUTES;
     form.reconnectNow =
       props.focusCredentials ||
       acc.connectionState === 'auth_failed' ||
@@ -117,14 +122,14 @@ function hydrateForm() {
     form.sessionJson = '';
     form.autoConnect = true;
     form.autopilotEnabled = false;
-    form.yieldAutoResumeMinutes = 0;
+    form.yieldAutoResumeMinutes = DEFAULT_YIELD_RESUME_MINUTES;
     form.reconnectNow = true;
   }
 }
 
 watch(
-  () => props.open,
-  (visible) => {
+  () => [props.open, props.editingAccount?.id],
+  ([visible]) => {
     if (visible) hydrateForm();
   },
 );
@@ -286,13 +291,13 @@ async function handleOk() {
             <a-radio-button value="main">
               <span class="radio-inline">
                 <Crown :size="13" />
-                <span>主号大号 (MAIN)</span>
+                <span>主号大号</span>
               </span>
             </a-radio-button>
             <a-radio-button value="alt">
               <span class="radio-inline">
                 <Users :size="13" />
-                <span>供养小号 (ALT)</span>
+                <span>供养小号</span>
               </span>
             </a-radio-button>
           </a-radio-group>
@@ -465,8 +470,8 @@ async function handleOk() {
                 v-for="item in yieldPresets"
                 :key="item.value"
                 size="small"
-                :type="form.yieldAutoResumeMinutes === item.value ? 'primary' : 'default'"
-                :ghost="form.yieldAutoResumeMinutes === item.value"
+                :type="Number(form.yieldAutoResumeMinutes) === item.value ? 'primary' : 'default'"
+                :ghost="Number(form.yieldAutoResumeMinutes) === item.value"
                 @click="form.yieldAutoResumeMinutes = item.value"
               >
                 {{ item.label }}
@@ -497,7 +502,20 @@ async function handleOk() {
 
 .full-radio-group :deep(.ant-radio-button-wrapper) {
   flex: 1;
-  text-align: center;
+  min-width: 0;
+  padding-inline: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.full-radio-group :deep(.ant-radio-button-wrapper > span:last-child) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
 }
 
 .radio-inline {
@@ -505,6 +523,8 @@ async function handleOk() {
   align-items: center;
   justify-content: center;
   gap: 5px;
+  white-space: nowrap;
+  line-height: 1;
 }
 
 .preset-row {
