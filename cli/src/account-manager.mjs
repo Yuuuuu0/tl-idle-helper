@@ -1,0 +1,495 @@
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
+import { AccountSession } from './account-session.mjs';
+import { atomicWriteFileSync } from './storage.mjs';
+
+const DEFAULT_SERVER_URL = 'https://tl2.jayczee.top:11212';
+
+/** 允许在大小号之间按分组克隆的配置模块键集合 */
+export const CLONEABLE_SECTIONS = new Set([
+  'battle',
+  'activities',
+  'welfare',
+  'pets',
+  'arena',
+  'rings',
+  'invasion',
+  'hidden',
+  'potions',
+  'growth',
+  'gear',
+  'sell',
+  'warehouse',
+  'shop',
+  'trade',
+  'gems',
+  'smithy',
+  'craft',
+  'budget',
+  'reconnect',
+]);
+
+/**
+ * 创建带 HTTP 状态码的业务错误对象。
+ *
+ * @param {number} statusCode HTTP 状态码
+ * @param {string} message 中文错误提示
+ * @returns {Error} 附带 statusCode 的错误对象
+ */
+function createHttpError(statusCode, message) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+}
+
+/**
+ * 解析浏览器 `sessionStorage.getItem('game_session')` 粘贴的 JSON 字符串。
+ *
+ * @param {string} rawSessionJson 原始 sessionJson 字符串
+ * @returns {{ username: string, sessionToken: string } | null} 解析结果，空字符串返回 null
+ */
+export function parseSessionJson(rawSessionJson) {
+  if (rawSessionJson == null) return null;
+  const trimmed = String(rawSessionJson).trim();
+  if (!trimmed) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+    if (typeof parsed === 'string') {
+      parsed = JSON.parse(parsed);
+    }
+  } catch {
+    throw createHttpError(400, 'sessionJson 不是合法的 JSON 格式');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw createHttpError(400, 'sessionJson 必须为 JSON 对象');
+  }
+  const sessionToken = typeof parsed.sessionToken === 'string' ? parsed.sessionToken.trim() : '';
+  if (!sessionToken) {
+    throw createHttpError(400, 'sessionJson 缺少有效的 sessionToken 字段');
+  }
+  const username = typeof parsed.username === 'string' ? parsed.username.trim() : '';
+  return { username, sessionToken };
+}
+
+/**
+ * 校验并规范化游戏服务端地址（仅允许 http / https）。
+ *
+ * @param {string} [rawUrl] 原始服务端地址
+ * @returns {string} 规范化后的服务端 URL
+ */
+export function normalizeServerUrl(rawUrl) {
+  const value = String(rawUrl || DEFAULT_SERVER_URL).trim() || DEFAULT_SERVER_URL;
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw createHttpError(400, '游戏服务端地址 serverUrl 格式无效');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw createHttpError(400, '游戏服务端地址仅支持 http 或 https 协议');
+  }
+  return parsed.origin;
+}
+
+/**
+ * 多账号托管管理器：负责账号增删改查、配置持久化、连接生命周期调度与多小号策略克隆。
+ */
+export class AccountManager extends EventEmitter {
+  /**
+   * 创建多账号管理器实例并加载已有 accounts.json。
+   *
+   * @param {object} options 管理器配置
+   * @param {string} options.dataDir CLI 数据持久化根目录
+   * @param {object} [options.clientOptions] 透传给每个 AccountSession GameClient 的额外参数
+   * @param {string} [options.scriptPath] 可选原版脚本路径
+   */
+  constructor({ dataDir, clientOptions = {}, scriptPath } = {}) {
+    super();
+    if (!dataDir) {
+      throw new Error('AccountManager 必须指定 dataDir');
+    }
+    this.dataDir = path.resolve(dataDir);
+    this.accountsFile = path.join(this.dataDir, 'accounts.json');
+    this.accountsRootDir = path.join(this.dataDir, 'accounts');
+    this.clientOptions = clientOptions;
+    this.scriptPath = scriptPath;
+    this.sessions = new Map();
+
+    fs.mkdirSync(this.accountsRootDir, { recursive: true });
+    this._loadPersistedAccounts();
+  }
+
+  /**
+   * 从磁盘 accounts.json 恢复全部已配置的账号会话实例。
+   */
+  _loadPersistedAccounts() {
+    if (!fs.existsSync(this.accountsFile)) return;
+    try {
+      const raw = fs.readFileSync(this.accountsFile, 'utf8');
+      const parsed = JSON.parse(raw);
+      const list = Array.isArray(parsed?.accounts) ? parsed.accounts : [];
+      for (const record of list) {
+        if (!record || typeof record.id !== 'string' || !record.id) continue;
+        this._mountSession(record);
+      }
+    } catch {
+      // 配置文件损坏时保持空集合，避免阻断服务启动
+    }
+  }
+
+  /**
+   * 实例化并挂载单个 AccountSession，绑定其状态与凭证变更事件。
+   *
+   * @param {object} record 账号配置记录
+   * @param {boolean} [initialAutopilotEnabled] 初始托管开关
+   * @returns {AccountSession} 会话实例
+   */
+  _mountSession(record, initialAutopilotEnabled) {
+    const accountDir = path.join(this.accountsRootDir, record.id);
+    const session = new AccountSession({
+      config: record,
+      accountDir,
+      initialAutopilotEnabled,
+      clientOptions: this.clientOptions,
+      scriptPath: this.scriptPath,
+    });
+
+    session.on('change', (accountId) => {
+      this.emit('accountsChanged', accountId);
+    });
+    session.on('panelUpdate', (accountId) => {
+      this.emit('accountPanelUpdate', accountId);
+    });
+    session.on('staticUpdate', (accountId) => {
+      this.emit('accountStaticUpdate', accountId);
+    });
+    session.on('credentialsUpdated', () => {
+      this.saveAccountsSync();
+      this.emit('accountsChanged', record.id);
+    });
+
+    this.sessions.set(record.id, session);
+    return session;
+  }
+
+  /**
+   * 同步原子写入全部账号元数据至 accounts.json（限制为 0600 仅属主可读写）。
+   */
+  saveAccountsSync() {
+    const payload = {
+      version: 1,
+      accounts: Array.from(this.sessions.values(), (session) => session.toPersistedRecord()),
+    };
+    atomicWriteFileSync(this.accountsFile, JSON.stringify(payload, null, 2), { mode: 0o600 });
+  }
+
+  /**
+   * 返回全部账号的摘要列表（严格对齐 AccountSummary 契约）。
+   *
+   * @returns {Array<object>} AccountSummary 数组
+   */
+  listSummaries() {
+    return Array.from(this.sessions.values(), (session) => session.getSummary());
+  }
+
+  /**
+   * 按 ID 获取指定账号会话；不存在时抛出 404 错误。
+   *
+   * @param {string} id 账号 ID
+   * @returns {AccountSession} 对应会话实例
+   */
+  requireSession(id) {
+    const session = this.sessions.get(id);
+    if (!session) {
+      throw createHttpError(404, `未找到账号：${id}`);
+    }
+    return session;
+  }
+
+  /**
+   * 按 ID 获取指定账号会话，不存在返回 null。
+   *
+   * @param {string} id 账号 ID
+   * @returns {AccountSession | null} 会话实例或 null
+   */
+  getSession(id) {
+    return this.sessions.get(id) || null;
+  }
+
+  /**
+   * 新增一个托管账号实例并持久化。支持通过 sessionJson 自动解析 username 与 sessionToken。
+   *
+   * @param {object} input 新增请求参数
+   * @returns {object} 新账号的 AccountSummary
+   */
+  createAccount(input = {}) {
+    if (!input || typeof input !== 'object') {
+      throw createHttpError(400, '请求体不能为空');
+    }
+
+    const parsedSession = parseSessionJson(input.sessionJson);
+    const authType = parsedSession
+      ? 'session'
+      : input.authType === 'session'
+        ? 'session'
+        : 'password';
+    const username = String(
+      (parsedSession && parsedSession.username) || input.username || '',
+    ).trim();
+    const password = authType === 'password' ? String(input.password || '') : String(input.password || '');
+    const sessionToken = parsedSession
+      ? parsedSession.sessionToken
+      : String(input.sessionToken || '').trim();
+
+    if (!username) {
+      throw createHttpError(400, '请填写游戏登录账号名 username');
+    }
+    if (authType === 'password' && !password) {
+      throw createHttpError(400, '账密登录模式下必须提供密码 password');
+    }
+    if (authType === 'session' && !sessionToken) {
+      throw createHttpError(400, 'Session 登录模式下必须提供 sessionToken 或 sessionJson');
+    }
+
+    const serverUrl = normalizeServerUrl(input.serverUrl);
+    const roleTag = input.roleTag === 'main' ? 'main' : 'alt';
+    const label = String(input.label || '').trim() || username;
+    const autoConnect = Boolean(input.autoConnect);
+    const yieldAutoResumeMinutes = Number(input.yieldAutoResumeMinutes);
+    if (
+      input.yieldAutoResumeMinutes !== undefined &&
+      (!Number.isFinite(yieldAutoResumeMinutes) || yieldAutoResumeMinutes < 0)
+    ) {
+      throw createHttpError(400, 'yieldAutoResumeMinutes 必须为非负数字');
+    }
+
+    const id = `acc_${crypto.randomBytes(6).toString('hex')}`;
+    const record = {
+      id,
+      label,
+      roleTag,
+      serverUrl,
+      authType,
+      username,
+      password,
+      sessionToken,
+      autoConnect,
+      yieldAutoResumeMinutes: Number.isFinite(yieldAutoResumeMinutes)
+        ? Math.max(0, yieldAutoResumeMinutes)
+        : 0,
+    };
+
+    const session = this._mountSession(record, input.autopilotEnabled === true);
+    this.saveAccountsSync();
+    this.emit('accountsChanged', id);
+    return session.getSummary();
+  }
+
+  /**
+   * 更新账号元数据、登录凭证或让位定时策略；可选传 reconnectNow 立即触发重连。
+   *
+   * @param {string} id 目标账号 ID
+   * @param {object} patch 更新字段子集
+   * @returns {object} 更新后的 AccountSummary
+   */
+  updateAccount(id, patch = {}) {
+    const session = this.requireSession(id);
+    if (!patch || typeof patch !== 'object') {
+      throw createHttpError(400, '请求体不能为空');
+    }
+
+    const parsedSession = parseSessionJson(patch.sessionJson);
+    const nextPatch = {};
+
+    if (patch.label !== undefined) {
+      nextPatch.label = String(patch.label).trim() || session.config.username;
+    }
+    if (patch.roleTag !== undefined) {
+      if (patch.roleTag !== 'main' && patch.roleTag !== 'alt') {
+        throw createHttpError(400, 'roleTag 仅支持 main 或 alt');
+      }
+      nextPatch.roleTag = patch.roleTag;
+    }
+    if (patch.serverUrl !== undefined) {
+      nextPatch.serverUrl = normalizeServerUrl(patch.serverUrl);
+    }
+    if (patch.autoConnect !== undefined) {
+      nextPatch.autoConnect = Boolean(patch.autoConnect);
+    }
+    if (patch.yieldAutoResumeMinutes !== undefined) {
+      const minutes = Number(patch.yieldAutoResumeMinutes);
+      if (!Number.isFinite(minutes) || minutes < 0) {
+        throw createHttpError(400, 'yieldAutoResumeMinutes 必须为非负数字');
+      }
+      nextPatch.yieldAutoResumeMinutes = minutes;
+    }
+
+    if (parsedSession) {
+      nextPatch.authType = 'session';
+      nextPatch.sessionToken = parsedSession.sessionToken;
+      if (parsedSession.username) {
+        nextPatch.username = parsedSession.username;
+      }
+    } else {
+      if (patch.authType !== undefined) {
+        if (patch.authType !== 'password' && patch.authType !== 'session') {
+          throw createHttpError(400, 'authType 仅支持 password 或 session');
+        }
+        nextPatch.authType = patch.authType;
+      }
+      if (patch.username !== undefined) {
+        const nextUser = String(patch.username).trim();
+        if (!nextUser) throw createHttpError(400, 'username 不能为空');
+        nextPatch.username = nextUser;
+      }
+      if (typeof patch.password === 'string' && patch.password.length > 0) {
+        nextPatch.password = patch.password;
+      }
+      if (typeof patch.sessionToken === 'string' && patch.sessionToken.trim().length > 0) {
+        nextPatch.sessionToken = patch.sessionToken.trim();
+      }
+    }
+
+    const mergedAuthType = nextPatch.authType ?? session.config.authType;
+    const mergedPassword = nextPatch.password ?? session.config.password;
+    const mergedToken = nextPatch.sessionToken ?? session.config.sessionToken;
+    if (mergedAuthType === 'password' && !mergedPassword) {
+      throw createHttpError(400, '账密登录模式下必须配置密码');
+    }
+    if (mergedAuthType === 'session' && !mergedToken) {
+      throw createHttpError(400, 'Session 登录模式下必须配置 sessionToken 或 sessionJson');
+    }
+
+    session.updateAccountConfig(nextPatch);
+    this.saveAccountsSync();
+
+    if (patch.reconnectNow === true) {
+      if (session.gameClient.ws || session.connectionState !== 'disconnected') {
+        session.disconnect();
+      }
+      session.connect();
+    }
+
+    this.emit('accountsChanged', id);
+    this.emit('accountPanelUpdate', id);
+    return session.getSummary();
+  }
+
+  /**
+   * 删除账号：停止连接、释放运行时并持久化移除，默认清理其数据目录。
+   *
+   * @param {string} id 账号 ID
+   * @param {{ keepData?: boolean }} [options] 是否保留磁盘上的账号数据目录
+   */
+  deleteAccount(id, { keepData = false } = {}) {
+    const session = this.requireSession(id);
+    const accountDir = session.accountDir;
+    session.dispose();
+    this.sessions.delete(id);
+    this.saveAccountsSync();
+    if (!keepData) {
+      fs.rmSync(accountDir, { recursive: true, force: true });
+    }
+    this.emit('accountsChanged', id);
+  }
+
+  /**
+   * 批量将源账号的整份或指定分组策略配置深拷贝克隆至多个目标账号（保留目标账号的 roleConfig 模式）。
+   *
+   * @param {object} params 克隆参数
+   * @param {string} params.sourceAccountId 源账号 ID
+   * @param {Array<string>} params.targetAccountIds 目标账号 ID 列表
+   * @param {Array<string>} params.sections 分组键列表（含 'all' 表示全量克隆）
+   * @returns {{ ok: true, updatedIds: Array<string> }} 克隆结果
+   */
+  cloneConfig({ sourceAccountId, targetAccountIds, sections } = {}) {
+    if (!sourceAccountId) {
+      throw createHttpError(400, '请指定源账号 sourceAccountId');
+    }
+    const source = this.requireSession(sourceAccountId);
+
+    if (!Array.isArray(targetAccountIds) || targetAccountIds.length === 0) {
+      throw createHttpError(400, '请至少选择一个目标账号 targetAccountIds');
+    }
+    if (!Array.isArray(sections) || sections.length === 0) {
+      throw createHttpError(400, '请至少选择一个配置分组 sections');
+    }
+
+    const cloneAll = sections.includes('all');
+    if (!cloneAll) {
+      for (const sec of sections) {
+        if (!CLONEABLE_SECTIONS.has(sec)) {
+          throw createHttpError(400, `不支持克隆的配置分组：${sec}`);
+        }
+      }
+    }
+
+    // 先校验全部目标账号存在，保证克隆操作具备原子性
+    const targets = [];
+    const seen = new Set();
+    for (const targetId of targetAccountIds) {
+      if (seen.has(targetId)) continue;
+      seen.add(targetId);
+      const target = this.requireSession(targetId);
+      if (target.config.id !== source.config.id) {
+        targets.push(target);
+      }
+    }
+
+    const sourcePrefs = source.getPrefs();
+    const updatedIds = [];
+    for (const target of targets) {
+      const targetPrefs = target.getPrefs();
+      const preservedRoleConfig = targetPrefs.roleConfig;
+      let merged;
+      if (cloneAll) {
+        merged = {
+          ...structuredClone(sourcePrefs),
+          roleConfig: preservedRoleConfig,
+        };
+      } else {
+        merged = structuredClone(targetPrefs);
+        for (const sec of sections) {
+          if (Object.prototype.hasOwnProperty.call(sourcePrefs, sec)) {
+            merged[sec] = structuredClone(sourcePrefs[sec]);
+          }
+        }
+        merged.roleConfig = preservedRoleConfig;
+      }
+      target.updateControllerConfig(merged, { preserveData: true });
+      updatedIds.push(target.config.id);
+    }
+
+    this.emit('accountsChanged', sourceAccountId);
+    return { ok: true, updatedIds };
+  }
+
+  /**
+   * 对所有标记 autoConnect=true 的账号发起连接，供 CLI 启动时调用。
+   *
+   * @returns {number} 启动连接的账号数量
+   */
+  startAutoConnect() {
+    let count = 0;
+    for (const session of this.sessions.values()) {
+      if (session.config.autoConnect) {
+        session.connect();
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  /**
+   * 优雅关闭全部账号会话并同步落盘。
+   */
+  shutdown() {
+    for (const session of this.sessions.values()) {
+      session.dispose();
+    }
+    this.saveAccountsSync();
+  }
+}

@@ -1,0 +1,632 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { after, describe, it } from 'node:test';
+import vm from 'node:vm';
+import WebSocket, { WebSocketServer } from 'ws';
+import { AccountManager } from '../src/account-manager.mjs';
+import { parseCliArgs } from '../src/index.mjs';
+import { parseTagged, stringifyTagged } from '../src/serializer.mjs';
+import { ControlServer } from '../src/server.mjs';
+
+const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tl-cli-test-server-'));
+
+after(() => {
+  fs.rmSync(tempRoot, { recursive: true, force: true });
+});
+
+/**
+ * 创建轻量 Mock 游戏 WS 服务端，用于配合 server.mjs 验证实时状态流与静态表推送。
+ */
+async function startTinyGameServer() {
+  const httpServer = http.createServer();
+  const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+  wss.on('connection', (ws, req) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (url.searchParams.get('lane')) {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString('utf8'));
+        if (msg.type === 'CHANNEL_BIND') {
+          ws.send(JSON.stringify({ type: 'CHANNEL_READY', success: true }));
+        }
+      });
+      return;
+    }
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString('utf8'));
+      if (msg.type === 'LOGIN') {
+        ws.send(JSON.stringify({ type: 'LOGIN_RESPONSE', success: true, data: { status: 'OK' } }));
+      } else if (msg.type === 'ENTER_GAME') {
+        ws.send(
+          JSON.stringify({
+            type: 'ENTER_GAME_RESPONSE',
+            success: true,
+            data: {
+              viewVersion: 3,
+              role: {
+                id: 9001,
+                nickname: '控制台测试号',
+                level: 55,
+                sect: 9,
+                mapId: 4,
+                money: 123456,
+                yuanbao: 88,
+                currentExp: 5000,
+                combatPower: 15000,
+                settings: '{}',
+              },
+              levelTmpls: [{ level: 55, upgradeExp: 300000, hp: 3000, mp: 1500 }],
+              equipments: [],
+              bagItems: [],
+              skills: [],
+              gemInfo: [{ id: 4001, subType: 1, value: 200 }],
+              equipSets: [],
+              allEquipTemplates: [{ id: 10001, name: '测试剑', slotType: 1, reqLevel: 50 }],
+              maps: [{ id: 4, name: '洛阳', mapType: 1, npcs: '[]' }],
+            },
+          }),
+        );
+      } else if (msg.type === 'GET_ARTIFACT_SKILLS') {
+        ws.send(JSON.stringify({ type: 'GET_ARTIFACT_SKILLS_RESPONSE', success: true, data: [] }));
+      }
+    });
+  });
+
+  await new Promise((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  const { port } = httpServer.address();
+  return {
+    serverUrl: `http://127.0.0.1:${port}`,
+    async close() {
+      for (const client of wss.clients) client.terminate();
+      await new Promise((resolve) => wss.close(resolve));
+      await new Promise((resolve) => httpServer.close(resolve));
+    },
+  };
+}
+
+/**
+ * 收集 WS 消息直到匹配条件。
+ */
+function nextWsMessage(ws, predicate, timeoutMs = 4000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      ws.off('message', onMsg);
+      reject(new Error('等待 /api/ws 消息超时'));
+    }, timeoutMs);
+    const onMsg = (raw) => {
+      const parsed = parseTagged(raw.toString('utf8'));
+      if (predicate(parsed)) {
+        clearTimeout(timer);
+        ws.off('message', onMsg);
+        resolve(parsed);
+      }
+    };
+    ws.on('message', onMsg);
+  });
+}
+
+describe('server.mjs REST API、/vendor 导出、/api/ws 实时流与克隆导入导出测试', () => {
+  it('覆盖全部 REST 路由、sessionJson 解析、clone-config、导入导出、/vendor 验证与 /api/ws 实时推送', async () => {
+    const gameMock = await startTinyGameServer();
+    const dataDir = path.join(tempRoot, 'data-main');
+    const missingDist = path.join(tempRoot, 'not-built-dist');
+
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: { reconnectBaseMs: 80, reconnectMaxMs: 200 },
+    });
+    const server = new ControlServer({
+      accountManager: manager,
+      webDistDir: missingDist,
+      snapshotIntervalMs: 500,
+      panelTickIntervalMs: 400,
+    });
+    const { url, port } = await server.listen({ host: '127.0.0.1', port: 0 });
+
+    const wsClients = [];
+    try {
+      // 1. 未构建前端时访问 / 返回友好中文说明页
+      const rootRes = await fetch(`${url}/`);
+      assert.equal(rootRes.status, 200);
+      const rootHtml = await rootRes.text();
+      assert.ok(rootHtml.includes('TL挂机助手 CLI 后端已就绪'));
+
+      // 2. 验证 /vendor/tl-autopilot-browser.js 并在 VM 中核验挂出 TLPanel.Panel 且不自动启动
+      const vendorRes = await fetch(`${url}/vendor/tl-autopilot-browser.js`);
+      assert.equal(vendorRes.status, 200);
+      assert.ok(vendorRes.headers.get('content-type').includes('application/javascript'));
+      const vendorJs = await vendorRes.text();
+      const browserSandbox = {
+        location: { protocol: 'https:', hostname: 'tl2.jayczee.top', port: '11212', host: 'tl2.jayczee.top:11212', href: 'https://tl2.jayczee.top:11212/' },
+        console,
+        Map,
+        Set,
+        WeakMap,
+        WeakSet,
+        URL,
+        Date,
+        Intl,
+        setTimeout,
+        clearTimeout,
+        setInterval,
+        clearInterval,
+      };
+      browserSandbox.window = browserSandbox;
+      browserSandbox.globalThis = browserSandbox;
+      vm.runInNewContext(vendorJs, browserSandbox);
+      assert.equal(typeof browserSandbox.TLPolicy?.plans, 'function');
+      assert.equal(typeof browserSandbox.TLRuntime?.Controller, 'function');
+      assert.equal(typeof browserSandbox.TLUpdates?.Checker, 'function');
+      assert.equal(typeof browserSandbox.TLPanel?.Panel, 'function');
+      assert.equal(browserSandbox.__TL_CORE__.TLPanel, browserSandbox.TLPanel);
+      assert.equal(browserSandbox.__TL_AUTOPILOT_INSTALLED__, undefined);
+
+      // 3. POST /api/accounts（密码模式 + sessionJson 自动解析 + 400 校验）
+      const badRes = await fetch(`${url}/api/accounts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ label: '缺字段' }),
+      });
+      assert.equal(badRes.status, 400);
+      const badBody = await badRes.json();
+      assert.ok(typeof badBody.error === 'string' && badBody.error.length > 0);
+
+      const createMainRes = await fetch(`${url}/api/accounts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: '大号-逍遥',
+          roleTag: 'main',
+          serverUrl: gameMock.serverUrl,
+          sessionJson: JSON.stringify({ username: 'main_oauth', sessionToken: 'tok_abc_123' }),
+          autoConnect: false,
+          yieldAutoResumeMinutes: 15,
+        }),
+      });
+      assert.equal(createMainRes.status, 201);
+      const { account: mainAcc } = await createMainRes.json();
+      assert.equal(mainAcc.authType, 'session');
+      assert.equal(mainAcc.username, 'main_oauth');
+      assert.equal(mainAcc.hasSessionToken, true);
+      assert.equal(mainAcc.hasPassword, false);
+      assert.equal(mainAcc.yieldAutoResumeMinutes, 15);
+      assert.equal('sessionToken' in mainAcc, false);
+
+      const createAlt1Res = await fetch(`${url}/api/accounts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: '小号1',
+          roleTag: 'alt',
+          serverUrl: gameMock.serverUrl,
+          authType: 'password',
+          username: 'alt01',
+          password: 'pw1',
+        }),
+      });
+      const { account: alt1 } = await createAlt1Res.json();
+
+      const createAlt2Res = await fetch(`${url}/api/accounts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: '小号2',
+          roleTag: 'alt',
+          serverUrl: gameMock.serverUrl,
+          authType: 'password',
+          username: 'alt02',
+          password: 'pw2',
+        }),
+      });
+      const { account: alt2 } = await createAlt2Res.json();
+
+      // 4. GET /api/accounts
+      const listRes = await fetch(`${url}/api/accounts`);
+      assert.equal(listRes.status, 200);
+      const { accounts } = await listRes.json();
+      assert.equal(accounts.length, 3);
+
+      // 5. PATCH /api/accounts/:id（更新备注与 sessionJson + reconnectNow）
+      const patchRes = await fetch(`${url}/api/accounts/${mainAcc.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: '大号-逍遥(已更新)',
+          sessionJson: JSON.stringify({ username: 'main_oauth', sessionToken: 'tok_new_456' }),
+          reconnectNow: true,
+        }),
+      });
+      assert.equal(patchRes.status, 200);
+      const { account: patched } = await patchRes.json();
+      assert.equal(patched.label, '大号-逍遥(已更新)');
+
+      // 6. 建立 /api/ws 连接，验证实时推送、Tagged Map/Set 与 REQUEST_PREVIEW
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/api/ws`);
+      wsClients.push(ws);
+
+      const firstSnap = await nextWsMessage(ws, (m) => m.type === 'ACCOUNTS_SNAPSHOT');
+      assert.equal(firstSnap.accounts.length, 3);
+
+      // 等待大号上线后订阅，验证 staticState 与 dynamicState 中的 Map/Set 完整反序列化
+      await nextWsMessage(
+        ws,
+        (m) =>
+          m.type === 'ACCOUNTS_SNAPSHOT' &&
+          m.accounts.some((a) => a.id === mainAcc.id && a.connectionState === 'online'),
+      );
+
+      const initPromise = nextWsMessage(
+        ws,
+        (m) => m.type === 'ACCOUNT_PANEL_INIT' && m.accountId === mainAcc.id,
+      );
+      ws.send(stringifyTagged({ type: 'SUBSCRIBE_ACCOUNT', accountId: mainAcc.id }));
+      const initMsg = await initPromise;
+      assert.equal(initMsg.accountId, mainAcc.id);
+      assert.ok(initMsg.staticState.allEquipTemplates instanceof Map);
+      assert.ok(initMsg.staticState.levelTmpls instanceof Map);
+      assert.ok(initMsg.staticState.monsterTemplates instanceof Map);
+      assert.ok(initMsg.dynamicState.gemInfos instanceof Map);
+      assert.ok(initMsg.dynamicState.trade.lists instanceof Map);
+      assert.ok(initMsg.dynamicState.trade.used instanceof Set);
+      assert.equal(initMsg.dynamicState.role.nickname, '控制台测试号');
+      assert.equal(typeof initMsg.logStorageStatus, 'string');
+
+      // REQUEST_PREVIEW -> ACCOUNT_PREVIEW_RESULT
+      const previewPromise = nextWsMessage(
+        ws,
+        (m) => m.type === 'ACCOUNT_PREVIEW_RESULT' && m.accountId === mainAcc.id,
+      );
+      ws.send(stringifyTagged({ type: 'REQUEST_PREVIEW', accountId: mainAcc.id }));
+      const previewMsg = await previewPromise;
+      assert.ok(Array.isArray(previewMsg.plans));
+
+      // 7. POST /api/accounts/:id/config 保存配置并触发 ACCOUNT_PANEL_TICK
+      const tickPromise = nextWsMessage(
+        ws,
+        (m) =>
+          m.type === 'ACCOUNT_PANEL_TICK' &&
+          m.accountId === mainAcc.id &&
+          m.prefs?.battle?.mapId === 108,
+      );
+      const srcPrefs = manager.requireSession(mainAcc.id).getPrefs();
+      srcPrefs.battle.mapId = 108;
+      srcPrefs.trade.enabled = true;
+      srcPrefs.trade.scanSeconds = 45;
+      srcPrefs.budget.moneyReserve = 55555;
+      const cfgRes = await fetch(`${url}/api/accounts/${mainAcc.id}/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ config: srcPrefs, preserveData: false }),
+      });
+      assert.equal(cfgRes.status, 200);
+      const cfgBody = await cfgRes.json();
+      assert.equal(cfgBody.ok, true);
+      assert.equal(cfgBody.prefs.battle.mapId, 108);
+      await tickPromise;
+
+      // 8. POST /api/accounts/clone-config：先测试按分组克隆，再测试全量克隆并保留目标 roleConfig
+      const alt1PrefsBefore = manager.requireSession(alt1.id).getPrefs();
+      alt1PrefsBefore.roleConfig = 'per-role';
+      alt1PrefsBefore.budget.moneyReserve = 99999;
+      manager.requireSession(alt1.id).updateControllerConfig(alt1PrefsBefore);
+
+      const partialCloneRes = await fetch(`${url}/api/accounts/clone-config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sourceAccountId: mainAcc.id,
+          targetAccountIds: [alt1.id, alt2.id],
+          sections: ['battle', 'trade'],
+        }),
+      });
+      assert.equal(partialCloneRes.status, 200);
+      const partialCloneBody = await partialCloneRes.json();
+      assert.deepEqual(partialCloneBody.updatedIds, [alt1.id, alt2.id]);
+      assert.equal(manager.requireSession(alt1.id).getPrefs().battle.mapId, 108);
+      assert.equal(manager.requireSession(alt1.id).getPrefs().trade.scanSeconds, 45);
+      // 未选中的 budget 分组与 roleConfig 保持原值
+      assert.equal(manager.requireSession(alt1.id).getPrefs().budget.moneyReserve, 99999);
+      assert.equal(manager.requireSession(alt1.id).getPrefs().roleConfig, 'per-role');
+
+      // 全量克隆（sections: ['all']）覆盖 budget 但仍保留 alt1 自身 roleConfig
+      const fullCloneRes = await fetch(`${url}/api/accounts/clone-config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sourceAccountId: mainAcc.id,
+          targetAccountIds: [alt1.id],
+          sections: ['all'],
+        }),
+      });
+      assert.equal(fullCloneRes.status, 200);
+      assert.equal(manager.requireSession(alt1.id).getPrefs().budget.moneyReserve, 55555);
+      assert.equal(manager.requireSession(alt1.id).getPrefs().roleConfig, 'per-role');
+
+      // 非法分组名返回 400
+      const invalidSecRes = await fetch(`${url}/api/accounts/clone-config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sourceAccountId: mainAcc.id,
+          targetAccountIds: [alt1.id],
+          sections: ['nonexistent_section'],
+        }),
+      });
+      assert.equal(invalidSecRes.status, 400);
+
+      // 9. POST /api/accounts/:id/action 常用控制动作验证
+      for (const actionBody of [
+        { action: 'startAutopilot' },
+        { action: 'pauseAutopilot', payload: { reason: '人工检查' } },
+        { action: 'stopBattle' },
+        { action: 'resetScoring' },
+        { action: 'clearGearRejected' },
+        { action: 'clearStats' },
+        { action: 'clearMapRates' },
+        { action: 'resetTradeProgress', payload: { ruleId: 'rule-1' } },
+        { action: 'yield' },
+        { action: 'resume' },
+        { action: 'disconnect' },
+      ]) {
+        const actRes = await fetch(`${url}/api/accounts/${mainAcc.id}/action`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(actionBody),
+        });
+        assert.equal(actRes.status, 200, `action ${actionBody.action} 应返回 200`);
+        const actJson = await actRes.json();
+        assert.equal(actJson.ok, true);
+      }
+
+      // 10. 导出（config / logs / full）与全量导入验证（确保导入重建 VM 后仍可继续保存配置）
+      const expCfgRes = await fetch(`${url}/api/accounts/${mainAcc.id}/export?kind=config`);
+      assert.equal(expCfgRes.status, 200);
+      const expCfg = await expCfgRes.json();
+      assert.equal(expCfg.data.battle.mapId, 108);
+
+      const expLogsRes = await fetch(`${url}/api/accounts/${mainAcc.id}/export?kind=logs`);
+      assert.equal(expLogsRes.status, 200);
+      const expLogs = await expLogsRes.json();
+      assert.equal(typeof expLogs.text, 'string');
+
+      const expFullRes = await fetch(`${url}/api/accounts/${mainAcc.id}/export?kind=full`);
+      assert.equal(expFullRes.status, 200);
+      const expFull = await expFullRes.json();
+      assert.equal(expFull.data.format, 'tl-autopilot-full');
+
+      const importRes = await fetch(`${url}/api/accounts/${alt2.id}/import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          config: expFull.data.config,
+          data: expFull.data.data,
+          logs: [{ at: Date.now(), role: 0, time: '12:00:00', level: 'info', text: '导入测试日志' }],
+          preserveData: true,
+        }),
+      });
+      assert.equal(importRes.status, 200);
+      assert.equal(manager.requireSession(alt2.id).getPrefs().battle.mapId, 108);
+
+      // 导入后再保存一次配置，验证 storageBlocked 已被 VM 重建正确解除
+      const postImportPrefs = manager.requireSession(alt2.id).getPrefs();
+      postImportPrefs.battle.mapId = 199;
+      const postImportSave = await fetch(`${url}/api/accounts/${alt2.id}/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ config: postImportPrefs }),
+      });
+      assert.equal(postImportSave.status, 200);
+      assert.equal(manager.requireSession(alt2.id).getPrefs().battle.mapId, 199);
+
+      // 11. DELETE /api/accounts/:id（带与不带 keepData）
+      const alt1Dir = manager.requireSession(alt1.id).accountDir;
+      const alt2Dir = manager.requireSession(alt2.id).accountDir;
+
+      const del1 = await fetch(`${url}/api/accounts/${alt1.id}`, { method: 'DELETE' });
+      assert.equal(del1.status, 200);
+      assert.equal(fs.existsSync(alt1Dir), false);
+
+      const del2 = await fetch(`${url}/api/accounts/${alt2.id}?keepData=true`, { method: 'DELETE' });
+      assert.equal(del2.status, 200);
+      assert.equal(fs.existsSync(alt2Dir), true);
+
+      // 12. 重启 AccountManager 持久化恢复验证：大号及其策略配置应完整保留
+      manager.shutdown();
+      const reloadedManager = new AccountManager({ dataDir });
+      try {
+        const reloadedList = reloadedManager.listSummaries();
+        assert.equal(reloadedList.length, 1);
+        assert.equal(reloadedList[0].id, mainAcc.id);
+        assert.equal(reloadedList[0].label, '大号-逍遥(已更新)');
+        assert.equal(reloadedManager.requireSession(mainAcc.id).getPrefs().battle.mapId, 108);
+      } finally {
+        reloadedManager.shutdown();
+      }
+    } finally {
+      for (const client of wsClients) client.terminate();
+      await server.close();
+      manager.shutdown();
+      await gameMock.close();
+    }
+  });
+
+  it('静态文件托管与 SPA fallback 正常工作，且 parseCliArgs 正确解析参数', async () => {
+    const dataDir = path.join(tempRoot, 'data-static');
+    const distDir = path.join(tempRoot, 'fake-dist');
+    fs.mkdirSync(path.join(distDir, 'assets'), { recursive: true });
+    fs.writeFileSync(path.join(distDir, 'index.html'), '<html><body>SPA_OK</body></html>', 'utf8');
+    fs.writeFileSync(path.join(distDir, 'assets', 'app.js'), 'console.log("ok");', 'utf8');
+
+    const manager = new AccountManager({ dataDir });
+    const server = new ControlServer({ accountManager: manager, webDistDir: distDir });
+    const { url } = await server.listen({ host: '127.0.0.1', port: 0 });
+
+    try {
+      const indexRes = await fetch(`${url}/`);
+      assert.equal(indexRes.status, 200);
+      assert.ok((await indexRes.text()).includes('SPA_OK'));
+
+      const assetRes = await fetch(`${url}/assets/app.js`);
+      assert.equal(assetRes.status, 200);
+      assert.ok(assetRes.headers.get('content-type').includes('application/javascript'));
+
+      const spaFallbackRes = await fetch(`${url}/accounts/detail/acc_123`);
+      assert.equal(spaFallbackRes.status, 200);
+      assert.ok((await spaFallbackRes.text()).includes('SPA_OK'));
+
+      const parsed = parseCliArgs([
+        '--host',
+        '0.0.0.0',
+        '--port=4321',
+        '--data-dir',
+        './custom-data',
+        '--no-auto-connect',
+      ]);
+      assert.equal(parsed.host, '0.0.0.0');
+      assert.equal(parsed.port, 4321);
+      assert.equal(parsed.autoConnect, false);
+      assert.ok(parsed.dataDir.endsWith('custom-data'));
+    } finally {
+      await server.close();
+      manager.shutdown();
+    }
+  });
+
+  it('回归验证：per-role 全量导入保留角色配置、二次序列化 sessionJson、connecting 态重连、accounts.json 0600 权限与路径安全拦截', async () => {
+    const gameMock = await startTinyGameServer();
+    // 构造一个接受 TCP 连接但永不完成 WS 握手的黑洞服务，用于制造持久 connecting 态
+    const blackholeSockets = new Set();
+    const blackhole = net.createServer((sock) => {
+      blackholeSockets.add(sock);
+      sock.on('close', () => blackholeSockets.delete(sock));
+    });
+    await new Promise((resolve) => blackhole.listen(0, '127.0.0.1', resolve));
+    const blackholeUrl = `http://127.0.0.1:${blackhole.address().port}`;
+
+    const dataDir = path.join(tempRoot, 'data-rework-reg');
+    const distParent = path.join(tempRoot, 'sec-dist-root');
+    const distDir = path.join(distParent, 'dist');
+    fs.mkdirSync(distDir, { recursive: true });
+    fs.writeFileSync(path.join(distParent, 'secret.txt'), 'TOP_SECRET_OUTSIDE_DIST', 'utf8');
+    fs.writeFileSync(path.join(distDir, 'index.html'), '<html><body>SAFE_SPA</body></html>', 'utf8');
+
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: { reconnectBaseMs: 80, reconnectMaxMs: 200, connectTimeoutMs: 10000 },
+    });
+    const server = new ControlServer({ accountManager: manager, webDistDir: distDir });
+    const { url } = await server.listen({ host: '127.0.0.1', port: 0 });
+
+    try {
+      // 1. 验证二次序列化 sessionJson 正常解析（常见于复制控制台带引号字符串）
+      const doubleSerialized = JSON.stringify(
+        JSON.stringify({ username: 'double_user', sessionToken: 'double_tok_1' }),
+      );
+      const createRes = await fetch(`${url}/api/accounts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: '二次序列化测试',
+          roleTag: 'main',
+          serverUrl: blackholeUrl,
+          sessionJson: doubleSerialized,
+        }),
+      });
+      assert.equal(createRes.status, 201);
+      const { account: acc } = await createRes.json();
+      assert.equal(acc.authType, 'session');
+      assert.equal(acc.username, 'double_user');
+      assert.equal(acc.hasSessionToken, true);
+
+      // 2. 验证 accounts.json 权限严格为 0o600
+      const accountsFile = path.join(dataDir, 'accounts.json');
+      const mode = fs.statSync(accountsFile).mode & 0o777;
+      assert.equal(mode, 0o600);
+
+      // 3. 验证处于 connecting 态时 PATCH serverUrl + reconnectNow: true 可中断挂起握手并连上新服
+      const session = manager.requireSession(acc.id);
+      session.connect();
+      assert.equal(session.connectionState, 'connecting');
+      assert.ok(session.gameClient.ws !== null);
+
+      const patchReconnectRes = await fetch(`${url}/api/accounts/${acc.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serverUrl: gameMock.serverUrl,
+          sessionJson: JSON.stringify(
+            JSON.stringify({ username: 'double_user', sessionToken: 'double_tok_2' }),
+          ),
+          reconnectNow: true,
+        }),
+      });
+      assert.equal(patchReconnectRes.status, 200);
+
+      const deadline = Date.now() + 4000;
+      while (session.connectionState !== 'online' && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(session.connectionState, 'online');
+      assert.equal(session.config.sessionToken, 'double_tok_2');
+
+      // 4. 验证 roleConfig: 'per-role' 全量 importData 后保持 per-role 且不清空 config:<roleId>
+      const basePrefs = session.getPrefs();
+      const sharedWithPerRole = { ...structuredClone(basePrefs), roleConfig: 'per-role' };
+      sharedWithPerRole.battle.mapId = 101;
+      const role9001Config = { ...structuredClone(basePrefs) };
+      delete role9001Config.roleConfig;
+      role9001Config.battle.mapId = 109;
+
+      // 刻意传入缺失 roleConfig 的局部 config 字段，验证不会覆盖 data.config 导致清空 config:9001
+      const importPerRoleRes = await fetch(`${url}/api/accounts/${acc.id}/import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          config: { battle: { mapId: 888 } },
+          data: {
+            config: sharedWithPerRole,
+            'config:9001': role9001Config,
+          },
+          logs: [],
+          preserveData: true,
+        }),
+      });
+      assert.equal(importPerRoleRes.status, 200);
+
+      assert.equal(session.getPrefs().roleConfig, 'per-role');
+      const rawRoleCfg = session.localStorage.getItem('tl-autopilot-v1:config:9001');
+      assert.ok(rawRoleCfg, 'per-role 导入后必须保留 config:9001');
+      assert.equal(JSON.parse(rawRoleCfg).battle.mapId, 109);
+      const rawGlobalCfg = session.localStorage.getItem('tl-autopilot-v1:config');
+      assert.equal(JSON.parse(rawGlobalCfg).roleConfig, 'per-role');
+
+      // 5. 验证 %00、非法 URI 编码、非法账号 ID 编码与 .. 路径穿越拦截
+      const nullByteRes = await fetch(`${url}/index%00.html`);
+      assert.equal(nullByteRes.status, 400);
+      assert.deepEqual(await nullByteRes.json(), { error: '请求路径无效' });
+
+      const badUriStaticRes = await fetch(`${url}/%E0%A4%A`);
+      assert.equal(badUriStaticRes.status, 400);
+      assert.deepEqual(await badUriStaticRes.json(), { error: '请求路径无效' });
+
+      const badUriAccountRes = await fetch(`${url}/api/accounts/%E0%A4%A/export`);
+      assert.equal(badUriAccountRes.status, 400);
+      assert.deepEqual(await badUriAccountRes.json(), { error: '账号 ID 编码无效' });
+
+      const traversalRes = await fetch(`${url}/..%2Fsecret.txt`);
+      assert.equal(traversalRes.status, 200);
+      const traversalBody = await traversalRes.text();
+      assert.equal(traversalBody.includes('TOP_SECRET_OUTSIDE_DIST'), false);
+      assert.ok(traversalBody.includes('SAFE_SPA'));
+    } finally {
+      await server.close();
+      manager.shutdown();
+      for (const s of blackholeSockets) s.destroy();
+      await new Promise((resolve) => blackhole.close(resolve));
+      await gameMock.close();
+    }
+  });
+});

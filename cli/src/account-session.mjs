@@ -1,0 +1,768 @@
+import { EventEmitter } from 'node:events';
+import path from 'node:path';
+import { CharacterStore, ShopStore } from './character-store.mjs';
+import { GameClient } from './game-client.mjs';
+import { createHeadlessRuntime } from './runtime-loader.mjs';
+import { FileLocalStorage, FileLogStore, MemoryStorage } from './storage.mjs';
+
+/** bridge.state() 中体积较大且低频变更的静态字段集合 */
+export const STATIC_STATE_KEYS = [
+  'allEquipTemplates',
+  'levelTmpls',
+  'equipSets',
+  'maps',
+  'potionTemplates',
+  'monsterTemplates',
+  'monsterTemplatesAt',
+  'characterSkills',
+  'artifactSkills',
+];
+
+const STATIC_STATE_KEY_SET = new Set(STATIC_STATE_KEYS);
+
+/**
+ * 将 bridge.state() 拆分为静态模板快照与动态高频快照，供 /api/ws 差量推送使用。
+ *
+ * @param {object | null} fullState bridge.state() 返回值
+ * @returns {{ staticState: object | null, dynamicState: object | null }} 拆分后的双视图
+ */
+export function splitBridgeState(fullState) {
+  if (!fullState) {
+    return { staticState: null, dynamicState: null };
+  }
+  const staticState = {};
+  const dynamicState = {};
+  for (const [key, value] of Object.entries(fullState)) {
+    if (STATIC_STATE_KEY_SET.has(key)) {
+      staticState[key] = value;
+    } else {
+      dynamicState[key] = value;
+    }
+  }
+  return { staticState, dynamicState };
+}
+
+/**
+ * 单账号无头托管会话：整合 GameClient、CharacterStore、独立 VM Controller 及 4001 顶号让位状态机。
+ */
+export class AccountSession extends EventEmitter {
+  /**
+   * 创建单账号托管会话实例。
+   *
+   * @param {object} options 会话初始化配置
+   * @param {object} options.config 账号元数据与凭证配置
+   * @param {string} options.accountDir 该账号专属持久化目录
+   * @param {boolean} [options.initialAutopilotEnabled] 新建账号时是否默认开启托管
+   * @param {object} [options.clientOptions] 透传给 GameClient 的额外参数（如测试缩短重连间隔）
+   * @param {string} [options.scriptPath] 可选原版脚本路径
+   */
+  constructor({
+    config,
+    accountDir,
+    initialAutopilotEnabled,
+    clientOptions = {},
+    scriptPath,
+  }) {
+    super();
+    this.config = {
+      id: config.id,
+      label: config.label || config.username || config.id,
+      roleTag: config.roleTag === 'main' ? 'main' : 'alt',
+      serverUrl: config.serverUrl || 'https://tl2.jayczee.top:11212',
+      authType: config.authType === 'session' ? 'session' : 'password',
+      username: config.username || '',
+      password: config.password || '',
+      sessionToken: config.sessionToken || '',
+      autoConnect: Boolean(config.autoConnect),
+      yieldAutoResumeMinutes: Math.max(0, Number(config.yieldAutoResumeMinutes) || 0),
+    };
+    this.accountDir = accountDir;
+    this.scriptPath = scriptPath;
+    this.clientOptions = clientOptions;
+
+    this.localStorage = new FileLocalStorage(path.join(accountDir, 'local-storage.json'));
+    this.sessionStorage = new MemoryStorage();
+    this.logStore = new FileLogStore(path.join(accountDir, 'logs.json'));
+
+    this.shopStore = new ShopStore();
+    this.characterStore = new CharacterStore(this.shopStore);
+
+    this.connectionState = 'disconnected';
+    this.connectionError = '';
+    this.yieldedAt = null;
+    this.yieldResumeAt = null;
+    this._yieldTimer = null;
+    this._suppressReload = false;
+    this._disposed = false;
+    this._lastStaticFingerprint = '';
+    this._lastSentStorageVersion = -1;
+
+    this.gameClient = new GameClient({
+      serverUrl: this.config.serverUrl,
+      auth: {
+        authType: this.config.authType,
+        username: this.config.username,
+        password: this.config.password,
+        sessionToken: this.config.sessionToken,
+      },
+      characterStore: this.characterStore,
+      ...clientOptions,
+    });
+
+    this._initRuntime();
+    // 使用原版 TLPolicy.applyBattleDelta 作为战斗增量帧还原器
+    if (typeof this.TLPolicy?.applyBattleDelta === 'function') {
+      this.gameClient.applyBattleDelta = this.TLPolicy.applyBattleDelta;
+    }
+
+    this._bindGameClientEvents();
+
+    if (initialAutopilotEnabled === true && !this.controller.enabled) {
+      this.controller.start().catch(() => {});
+    }
+  }
+
+  /**
+   * 初始化（或重建）当前账号专属的隔离 VM 运行环境。
+   */
+  _initRuntime() {
+    this._runtime = createHeadlessRuntime({
+      serverUrl: this.config.serverUrl,
+      localStorage: this.localStorage,
+      sessionStorage: this.sessionStorage,
+      logStore: this.logStore,
+      characterStore: this.characterStore,
+      shopStore: this.shopStore,
+      getBattleState: () => this.gameClient.getBattleState(),
+      setBattle: (start) => this.gameClient.setBattle(start),
+      onReloadRequest: () => this.handleReloadRequest(),
+      onPaint: () => {
+        this._checkStaticFingerprint();
+        this.emit('panelUpdate', this.config.id);
+      },
+      scriptPath: this.scriptPath,
+    });
+    this.TLPolicy = this._runtime.TLPolicy;
+    this.TLRuntime = this._runtime.TLRuntime;
+    this.controller = this._runtime.controller;
+    this.bridge = this._runtime.bridge;
+  }
+
+  /**
+   * 绑定 GameClient 的连接、认证、顶号让位与状态变更事件。
+   */
+  _bindGameClientEvents() {
+    this.gameClient.on('socketOpen', (adapter) => {
+      if (this._disposed) return;
+      this.bridge.attach(adapter);
+    });
+
+    this.gameClient.on('stateChange', ({ connectionState, connectionError }) => {
+      if (this._disposed) return;
+      if (connectionState === 'yielded') {
+        // 4001 或手动让位由专门逻辑维护 yieldedAt 与定时器，避免重复覆盖
+        if (this.connectionState !== 'yielded') {
+          this.connectionState = 'yielded';
+          this.connectionError = connectionError;
+        }
+      } else {
+        this.connectionState = connectionState;
+        this.connectionError = connectionError;
+        if (connectionState === 'online' || connectionState === 'connecting') {
+          this._clearYieldTimer();
+          this.yieldedAt = null;
+          this.yieldResumeAt = null;
+        }
+      }
+      this.emit('change', this.config.id);
+    });
+
+    this.gameClient.on('online', () => {
+      if (this._disposed) return;
+      this._clearYieldTimer();
+      this.yieldedAt = null;
+      this.yieldResumeAt = null;
+      this.connectionState = 'online';
+      this.connectionError = '';
+      this._lastStaticFingerprint = this.getStaticFingerprint();
+      this.emit('staticUpdate', this.config.id);
+      this.emit('change', this.config.id);
+    });
+
+    this.gameClient.on('staticUpdated', () => {
+      if (this._disposed) return;
+      this._lastStaticFingerprint = this.getStaticFingerprint();
+      this.emit('staticUpdate', this.config.id);
+    });
+
+    this.gameClient.on('revoked', ({ reason }) => {
+      if (this._disposed) return;
+      this._enterYieldedState(
+        reason || '检测到账号在其他位置登录或会话已变更，已自动让位暂停',
+      );
+      this.controller.log(this.connectionError, 'warning');
+    });
+
+    this.gameClient.on('sessionTokenUpdated', (newToken) => {
+      if (this._disposed || !newToken) return;
+      if (this.config.sessionToken !== newToken) {
+        this.config.sessionToken = newToken;
+        this.emit('credentialsUpdated', {
+          accountId: this.config.id,
+          sessionToken: newToken,
+        });
+      }
+    });
+
+    this.gameClient.on('battleState', () => {
+      if (this._disposed) return;
+      this.emit('change', this.config.id);
+    });
+  }
+
+  /**
+   * 检测静态表是否因 GET_POTION_LIST / GET_MONSTER_TMPL 等回包发生更新。
+   */
+  _checkStaticFingerprint() {
+    const next = this.getStaticFingerprint();
+    if (next !== this._lastStaticFingerprint) {
+      this._lastStaticFingerprint = next;
+      this.emit('staticUpdate', this.config.id);
+    }
+  }
+
+  /**
+   * 生成静态状态视图的版本指纹，用于判断是否需要向前端补发 ACCOUNT_PANEL_STATIC。
+   *
+   * @returns {string} 静态指纹字符串
+   */
+  getStaticFingerprint() {
+    return JSON.stringify([
+      this.characterStore.role?.id ?? null,
+      this.characterStore.allEquipTemplates.size,
+      this.characterStore.levelTmpls.size,
+      this.characterStore.equipSets.length,
+      this.characterStore.maps.length,
+      this.characterStore.artifactSkillConfigs.size,
+      Boolean(this.characterStore.characterSkills),
+      this.bridge?.cache?.potions?.length ?? 0,
+      this.bridge?.cache?.monsterTemplatesAt ?? 0,
+      this.bridge?.cache?.monsterTemplates?.size ?? 0,
+    ]);
+  }
+
+  /**
+   * 清理自动接回让位定时器。
+   */
+  _clearYieldTimer() {
+    if (this._yieldTimer) {
+      clearTimeout(this._yieldTimer);
+      this._yieldTimer = null;
+    }
+  }
+
+  /**
+   * 统一进入顶号让位态（4001 被顶下线或手动点击让位），按配置调度自动恢复定时器。
+   *
+   * @param {string} reason 让位说明文案
+   */
+  _enterYieldedState(reason) {
+    this._clearYieldTimer();
+    const now = Date.now();
+    this.connectionState = 'yielded';
+    this.connectionError = reason;
+    this.yieldedAt = now;
+    this._scheduleYieldResumeFrom(now);
+    this.emit('change', this.config.id);
+  }
+
+  /**
+   * 根据当前 yieldAutoResumeMinutes 配置设定或取消自动试探接回定时器。
+   *
+   * @param {number} baseTimestamp 进入让位态的时间戳
+   */
+  _scheduleYieldResumeFrom(baseTimestamp) {
+    this._clearYieldTimer();
+    const minutes = Number(this.config.yieldAutoResumeMinutes) || 0;
+    if (minutes > 0 && !this._disposed) {
+      const targetAt = baseTimestamp + Math.max(10, Math.round(minutes * 60000));
+      const delayMs = Math.max(10, targetAt - Date.now());
+      this.yieldResumeAt = targetAt;
+      this._yieldTimer = setTimeout(() => {
+        this._yieldTimer = null;
+        if (!this._disposed && this.connectionState === 'yielded') {
+          this.controller.log('让位倒计时到期，尝试自动恢复游戏连接');
+          this.resume();
+        }
+      }, delayMs);
+      this._yieldTimer.unref?.();
+    } else {
+      this.yieldResumeAt = null;
+    }
+  }
+
+  /**
+   * 当原版脚本策略调用 location.reload() 时安全转化为断线重连（不杀死进程、不破坏让位态）。
+   */
+  handleReloadRequest() {
+    if (this._disposed || this._suppressReload) return;
+    if (this.controller) {
+      this.controller.reloading = false;
+    }
+    if (
+      this.connectionState === 'yielded' ||
+      this.connectionState === 'disconnected' ||
+      this.connectionState === 'auth_failed'
+    ) {
+      return;
+    }
+    this.controller?.log('检测到自动刷新请求，改为无头重连游戏服务端', 'warning');
+    this.gameClient.disconnect();
+    this.gameClient.connect();
+  }
+
+  /**
+   * 更新账号元数据、登录凭证或让位定时策略。
+   *
+   * @param {object} patch 变更字段子集
+   */
+  updateAccountConfig(patch) {
+    if (patch.label !== undefined) this.config.label = String(patch.label).trim() || this.config.username;
+    if (patch.roleTag !== undefined) this.config.roleTag = patch.roleTag === 'main' ? 'main' : 'alt';
+    if (patch.serverUrl !== undefined) this.config.serverUrl = patch.serverUrl;
+    if (patch.authType !== undefined) {
+      this.config.authType = patch.authType === 'session' ? 'session' : 'password';
+    }
+    if (patch.username !== undefined) this.config.username = String(patch.username).trim();
+    if (patch.password !== undefined) this.config.password = String(patch.password);
+    if (patch.sessionToken !== undefined) this.config.sessionToken = String(patch.sessionToken);
+    if (patch.autoConnect !== undefined) this.config.autoConnect = Boolean(patch.autoConnect);
+    if (patch.yieldAutoResumeMinutes !== undefined) {
+      this.config.yieldAutoResumeMinutes = Math.max(0, Number(patch.yieldAutoResumeMinutes) || 0);
+      if (this.connectionState === 'yielded' && this.yieldedAt != null) {
+        this._scheduleYieldResumeFrom(this.yieldedAt);
+      }
+    }
+
+    this.gameClient.updateCredentials({
+      serverUrl: this.config.serverUrl,
+      auth: {
+        authType: this.config.authType,
+        username: this.config.username,
+        password: this.config.password,
+        sessionToken: this.config.sessionToken,
+      },
+    });
+    this.emit('change', this.config.id);
+  }
+
+  /**
+   * 建立或恢复游戏 WebSocket 连接（退出 yielded / disconnected / auth_failed）。
+   */
+  connect() {
+    if (this._disposed) return;
+    this._clearYieldTimer();
+    this.yieldedAt = null;
+    this.yieldResumeAt = null;
+    this.connectionError = '';
+    this.gameClient.connect();
+  }
+
+  /**
+   * 从让位态或断开态立即恢复连接。
+   */
+  resume() {
+    this.connect();
+  }
+
+  /**
+   * 主动断开游戏连接并保持 disconnected 态（不自动重连）。
+   */
+  disconnect() {
+    this._clearYieldTimer();
+    this.yieldedAt = null;
+    this.yieldResumeAt = null;
+    this.connectionError = '';
+    this.gameClient.disconnect();
+  }
+
+  /**
+   * 主动让位给浏览器端：停战、关闭连接并进入 yielded 态。
+   *
+   * @param {string} [reason='已手动让位给浏览器端'] 让位原因
+   */
+  yield(reason = '已手动让位给浏览器端') {
+    this._enterYieldedState(reason);
+    this.gameClient.yield(reason);
+    this.controller.log(reason, 'warning');
+  }
+
+  /**
+   * 执行来自 REST API `/api/accounts/:id/action` 的账号控制动作。
+   *
+   * @param {string} action 动作名
+   * @param {object} [payload={}] 动作附加参数
+   * @returns {Promise<void>}
+   */
+  async performAction(action, payload = {}) {
+    switch (action) {
+      case 'connect':
+      case 'resume':
+        this.connect();
+        break;
+      case 'yield':
+        this.yield(payload?.reason || '已手动让位给浏览器端');
+        break;
+      case 'disconnect':
+        this.disconnect();
+        break;
+      case 'startAutopilot':
+        await this.controller.start();
+        break;
+      case 'pauseAutopilot':
+        this.controller.pause(payload?.reason, true);
+        break;
+      case 'stopBattle':
+        this.controller.stopBattle();
+        break;
+      case 'resetScoring':
+        this.controller.resetScoring();
+        break;
+      case 'clearGearRejected':
+        this.controller.clearGearRejected();
+        break;
+      case 'clearLogs':
+        await this.controller.clearLogs();
+        break;
+      case 'clearLogDatabase':
+        await this.controller.clearLogDatabase();
+        break;
+      case 'clearStats':
+        this.controller.stats?.clear();
+        this.controller.mapRates?.clear();
+        this.controller.smartDecision = null;
+        this.controller.paint(true);
+        break;
+      case 'clearMapRates':
+        this.controller.mapRates?.clear();
+        this.controller.smartDecision = null;
+        this.controller.paint(true);
+        break;
+      case 'switchProfile': {
+        const profileId = payload?.id ?? payload?.profile;
+        if (profileId) {
+          const current = this.controller.prefs;
+          this.controller.updateConfig({
+            ...current,
+            gear: { ...current.gear, profile: profileId },
+          });
+        }
+        await this.controller.switchProfile();
+        break;
+      }
+      case 'resetTradeProgress':
+        this.controller.resetTradeProgress(payload?.ruleId);
+        break;
+      default: {
+        const err = new Error(`不支持的操作类型：${action}`);
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+    this.emit('change', this.config.id);
+    this.emit('panelUpdate', this.config.id);
+  }
+
+  /**
+   * 保存单账号 TLPanel 策略配置。
+   *
+   * @param {object} config 完整或部分配置对象
+   * @param {{ preserveData?: boolean }} [options] 保存选项
+   * @returns {object} 归一化并落盘后的最新 prefs
+   */
+  updateControllerConfig(config, { preserveData = false } = {}) {
+    const prefs = this.controller.updateConfig(config, { preserveData: Boolean(preserveData) });
+    this.localStorage.flushSync();
+    this.emit('change', this.config.id);
+    this.emit('panelUpdate', this.config.id);
+    return prefs;
+  }
+
+  /**
+   * 获取当前账号的完整策略配置副本。
+   *
+   * @returns {object} prefs 副本
+   */
+  getPrefs() {
+    return this.TLPolicy.clone(this.controller.prefs);
+  }
+
+  /**
+   * 执行一次策略计划预览。
+   *
+   * @returns {Array<object>} 最多 12 条待执行计划预览
+   */
+  preview() {
+    return this.controller.preview();
+  }
+
+  /**
+   * 导出当前账号的纯文本日志。
+   *
+   * @returns {Promise<string>} 格式化日志文本
+   */
+  async exportLogs() {
+    return this.controller.exportLogs();
+  }
+
+  /**
+   * 导出当前账号的全量配置、数据与日志包。
+   *
+   * @returns {Promise<object>} tl-autopilot-full 格式导出对象
+   */
+  async exportFullData() {
+    return this.controller.exportData(this.getPrefs());
+  }
+
+  /**
+   * 导入配置或全量数据；导入全量数据后无损重建 VM 上下文以解除 storageBlocked 并重载存储。
+   *
+   * @param {object} params 导入参数
+   * @param {object} [params.config] 配置对象
+   * @param {object} [params.data] storageSnapshot 数据字典
+   * @param {Array<object>} [params.logs] 历史日志数组
+   * @param {boolean} [params.preserveData=true] 更新配置时是否保留统计数据
+   * @returns {Promise<void>}
+   */
+  async importData({ config, data, logs, preserveData = true } = {}) {
+    const hasData = Boolean(data && typeof data === 'object' && Object.keys(data).length > 0);
+    const hasLogs = Array.isArray(logs) && logs.length > 0;
+
+    if (hasData || hasLogs) {
+      const wasConnected = this.gameClient.isConnected;
+      const wasSessionReady = Boolean(this.bridge.sessionReady);
+      const adapter = this.gameClient.socketAdapter;
+
+      this._suppressReload = true;
+      try {
+        await this.controller.importData(data || {}, hasLogs ? logs : []);
+      } finally {
+        this._suppressReload = false;
+      }
+
+      this.localStorage.flushSync();
+      this.logStore.flushSync();
+      this._runtime.dispose();
+      this._initRuntime();
+
+      if (wasConnected && adapter) {
+        this.bridge.attach(adapter);
+        if (wasSessionReady) {
+          this.bridge.enterSession();
+        }
+      }
+      if (config && typeof config === 'object' && !Object.hasOwn(data || {}, 'config')) {
+        this.controller.updateConfig(config, { preserveData: Boolean(preserveData) });
+      }
+    } else if (config && typeof config === 'object') {
+      this.controller.updateConfig(config, { preserveData: Boolean(preserveData) });
+    }
+
+    this.localStorage.flushSync();
+    this.logStore.flushSync();
+    this._lastStaticFingerprint = this.getStaticFingerprint();
+    this.emit('staticUpdate', this.config.id);
+    this.emit('change', this.config.id);
+    this.emit('panelUpdate', this.config.id);
+  }
+
+  /**
+   * 计算每小时收益指标（与 TLPanel 统计逻辑一致，样本不足 1 分钟返回 null）。
+   *
+   * @returns {{ exp: number, gold: number, potionCost: number, cotton: number, mithril: number } | null}
+   */
+  _computeIncomePerHour() {
+    const recent = this.controller.stats?.summary?.()?.recent;
+    if (!recent || !(recent.wall >= 60000)) return null;
+    const hours = recent.wall / 3600000;
+    const fragHours = recent.fragmentWall >= 60000 ? recent.fragmentWall / 3600000 : 0;
+    return {
+      exp: Math.round((recent.exp || 0) / hours),
+      gold: Math.round(((recent.gold || 0) + (recent.sell || 0)) / hours),
+      potionCost: Math.round((recent.potion || 0) / hours),
+      cotton: fragHours > 0 ? Math.round(((recent.cotton || 0) / fragHours) * 10) / 10 : 0,
+      mithril: fragHours > 0 ? Math.round(((recent.mithril || 0) / fragHours) * 10) / 10 : 0,
+    };
+  }
+
+  /**
+   * 构造严格符合契约 4.2 节的 AccountSummary 摘要对象（不回传明文密码或 sessionToken）。
+   *
+   * @returns {object} AccountSummary 对象
+   */
+  getSummary() {
+    const role = this.characterStore.role;
+    const currentMap = role
+      ? this.characterStore.maps.find((m) => Number(m.id) === Number(role.mapId))
+      : null;
+    const pausedBySelf =
+      !this.controller.enabled &&
+      this.controller.lastPause?.byUser === false &&
+      Boolean(this.controller.lastPause?.reason);
+    const reason = pausedBySelf
+      ? `托管已自行暂停（${new Date(this.controller.lastPause.at).toLocaleTimeString('zh-CN', {
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        })}）：${this.controller.lastPause.reason}`
+      : this.controller.reason || '';
+
+    return {
+      id: this.config.id,
+      label: this.config.label,
+      roleTag: this.config.roleTag,
+      serverUrl: this.config.serverUrl,
+      authType: this.config.authType,
+      username: this.config.username,
+      hasPassword: Boolean(this.config.password),
+      hasSessionToken: Boolean(this.config.sessionToken),
+      autoConnect: Boolean(this.config.autoConnect),
+      yieldAutoResumeMinutes: Number(this.config.yieldAutoResumeMinutes) || 0,
+      yieldedAt: this.yieldedAt,
+      yieldResumeAt: this.yieldResumeAt,
+      connectionState: this.connectionState,
+      connectionError: this.connectionError,
+      battleStage: this.gameClient.getBattleState().stage || 'idle',
+      autopilotEnabled: Boolean(this.controller.enabled),
+      reason,
+      role: role
+        ? {
+            id: Number(role.id),
+            nickname: role.nickname || '',
+            level: Number(role.level) || 0,
+            sect: Number(role.sect) || 0,
+            mapId: Number(role.mapId) || 0,
+            mapName: currentMap?.name || String(role.mapId ?? ''),
+            money: Number(role.money) || 0,
+            yuanbao: Number(role.yuanbao) || 0,
+            combatPower: Number(this.characterStore.combatPower) || 0,
+          }
+        : null,
+      incomePerHour: this._computeIncomePerHour(),
+    };
+  }
+
+  /**
+   * 构造 /api/ws 的 ACCOUNT_PANEL_INIT 全量初始化数据包。
+   *
+   * @returns {object} ACCOUNT_PANEL_INIT 消息体
+   */
+  getPanelInitPayload() {
+    const fullState = this.bridge.state();
+    const { staticState, dynamicState } = splitBridgeState(fullState);
+    const activeRoleId =
+      this.controller.roleId || this.controller.roleHint || Number(fullState?.role?.id) || 0;
+    this._lastSentStorageVersion = this.localStorage.version;
+    return {
+      type: 'ACCOUNT_PANEL_INIT',
+      accountId: this.config.id,
+      prefs: this.getPrefs(),
+      status: this.controller.status(),
+      staticState,
+      dynamicState,
+      logs: Array.isArray(this.controller.logs) ? [...this.controller.logs] : [],
+      logUsage: this.controller.logUsage(),
+      logStorageStatus: this.controller.logStorageStatus(),
+      storageSnapshot: this.controller.storageSnapshot(),
+      tradeData: this.controller.tradeData(activeRoleId),
+      lastPause: this.controller.lastPause ?? null,
+      roleId: this.controller.roleId || 0,
+      roleHint: this.controller.roleHint || 0,
+      smartDecision: this.controller.smartDecision ?? null,
+      ledger: this.controller.ledger ?? null,
+    };
+  }
+
+  /**
+   * 构造 /api/ws 的 ACCOUNT_PANEL_STATIC 静态表刷新数据包（附带最新 storageSnapshot）。
+   *
+   * @returns {object} ACCOUNT_PANEL_STATIC 消息体
+   */
+  getPanelStaticPayload() {
+    const fullState = this.bridge.state();
+    const { staticState } = splitBridgeState(fullState);
+    this._lastSentStorageVersion = this.localStorage.version;
+    return {
+      type: 'ACCOUNT_PANEL_STATIC',
+      accountId: this.config.id,
+      staticState,
+      storageSnapshot: this.controller.storageSnapshot(),
+    };
+  }
+
+  /**
+   * 构造 /api/ws 的 ACCOUNT_PANEL_TICK 高频轻量增量数据包；
+   * 仅当本地存储版本递增时按需附带最新 storageSnapshot 以节省带宽。
+   *
+   * @returns {object} ACCOUNT_PANEL_TICK 消息体
+   */
+  getPanelTickPayload() {
+    const fullState = this.bridge.state();
+    const { dynamicState } = splitBridgeState(fullState);
+    const activeRoleId =
+      this.controller.roleId || this.controller.roleHint || Number(fullState?.role?.id) || 0;
+    const payload = {
+      type: 'ACCOUNT_PANEL_TICK',
+      accountId: this.config.id,
+      prefs: this.getPrefs(),
+      status: this.controller.status(),
+      dynamicState,
+      logs: Array.isArray(this.controller.logs) ? [...this.controller.logs] : [],
+      logUsage: this.controller.logUsage(),
+      tradeData: this.controller.tradeData(activeRoleId),
+      lastPause: this.controller.lastPause ?? null,
+      roleId: this.controller.roleId || 0,
+      smartDecision: this.controller.smartDecision ?? null,
+      ledger: this.controller.ledger ?? null,
+    };
+    if (this.localStorage.version !== this._lastSentStorageVersion) {
+      this._lastSentStorageVersion = this.localStorage.version;
+      payload.storageSnapshot = this.controller.storageSnapshot();
+    }
+    return payload;
+  }
+
+  /**
+   * 返回可持久化至 accounts.json 的完整配置记录。
+   *
+   * @returns {object} 账号持久化配置
+   */
+  toPersistedRecord() {
+    return {
+      id: this.config.id,
+      label: this.config.label,
+      roleTag: this.config.roleTag,
+      serverUrl: this.config.serverUrl,
+      authType: this.config.authType,
+      username: this.config.username,
+      password: this.config.password,
+      sessionToken: this.config.sessionToken,
+      autoConnect: this.config.autoConnect,
+      yieldAutoResumeMinutes: this.config.yieldAutoResumeMinutes,
+    };
+  }
+
+  /**
+   * 销毁账号会话：断开连接、释放 VM 定时器并将所有本地存储同步刷盘。
+   */
+  dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    this._clearYieldTimer();
+    this.gameClient.dispose();
+    this._runtime.dispose();
+    this.localStorage.dispose();
+    this.logStore.dispose();
+    this.removeAllListeners();
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "tl-idle-helper-cli",
+  "version": "1.0.0",
+  "description": "TL挂机助手纯 CLI 多账号无头托管后端",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node src/index.mjs",
+    "test": "node --test test/*.test.mjs",
+    "build:web": "npm --prefix web run build"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
