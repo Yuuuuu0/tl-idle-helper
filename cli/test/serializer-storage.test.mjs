@@ -107,6 +107,19 @@ describe('storage.mjs 单账号隔离存储与日志库', () => {
 
     const reloadedEmpty = new FileLocalStorage(filePath);
     assert.equal(reloadedEmpty.length, 0);
+
+    // 验证 :lease: 心跳键仅存内存、不递增 version 且不写入磁盘文件
+    const verBeforeLease = reloadedEmpty.version;
+    reloadedEmpty.setItem('tl-autopilot-v1:lease:5001', JSON.stringify({ id: 'tab1', until: 999999 }));
+    assert.equal(reloadedEmpty.getItem('tl-autopilot-v1:lease:5001'), JSON.stringify({ id: 'tab1', until: 999999 }));
+    assert.equal(reloadedEmpty.version, verBeforeLease);
+    reloadedEmpty.setItem('tl-autopilot-v1:config', '{"version":2}');
+    assert.equal(reloadedEmpty.version, verBeforeLease + 1);
+    reloadedEmpty.flushSync();
+    const diskJson = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    assert.equal('tl-autopilot-v1:lease:5001' in diskJson, false);
+    assert.equal(diskJson['tl-autopilot-v1:config'], '{"version":2}');
+
     storage.dispose();
     reloaded.dispose();
     reloadedEmpty.dispose();

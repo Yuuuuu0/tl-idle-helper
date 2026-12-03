@@ -3,22 +3,61 @@ import path from 'node:path';
 import { CharacterStore, ShopStore } from './character-store.mjs';
 import { GameClient } from './game-client.mjs';
 import { createHeadlessRuntime } from './runtime-loader.mjs';
+import { stringifyTagged } from './serializer.mjs';
 import { FileLocalStorage, FileLogStore, MemoryStorage } from './storage.mjs';
 
-/** bridge.state() 中体积较大且低频变更的静态字段集合 */
-export const STATIC_STATE_KEYS = [
+/** 同区服所有账号共享的静态模板表键集合（体积约 1.52 MB，100% 跨账号一致，切号命中客户端缓存可直接跳过重传） */
+export const SHARED_STATIC_STATE_KEYS = [
   'allEquipTemplates',
   'levelTmpls',
   'equipSets',
+  'shopItems',
+  'artifactSkills',
+];
+
+/** 单账号专属的低频静态字段集合（门派技能、已查怪物与地图缓存等，压缩后仅数 KB） */
+export const ACCOUNT_STATIC_STATE_KEYS = [
   'maps',
   'potionTemplates',
   'monsterTemplates',
   'monsterTemplatesAt',
   'characterSkills',
-  'artifactSkills',
 ];
 
+/** bridge.state() 中体积较大且低频变更的全部静态字段集合 */
+export const STATIC_STATE_KEYS = [...SHARED_STATIC_STATE_KEYS, ...ACCOUNT_STATIC_STATE_KEYS];
+
+const SHARED_STATIC_KEY_SET = new Set(SHARED_STATIC_STATE_KEYS);
 const STATIC_STATE_KEY_SET = new Set(STATIC_STATE_KEYS);
+
+/**
+ * 过滤掉共享静态模板字段，仅保留单账号专属静态字段（供切号命中客户端缓存时使用）。
+ *
+ * @param {object | null} staticState 完整静态状态对象
+ * @returns {object | null} 仅含单账号专属静态字段的对象
+ */
+export function pickAccountStaticState(staticState) {
+  if (!staticState) return null;
+  const accountOnly = {};
+  for (const [key, value] of Object.entries(staticState)) {
+    if (!SHARED_STATIC_KEY_SET.has(key)) {
+      accountOnly[key] = value;
+    }
+  }
+  return accountOnly;
+}
+
+/**
+ * 清理 status 中与顶层重复的 logs 数组以减小 WS 序列化体积。
+ *
+ * @param {object | null} status controller.status() 返回值
+ * @returns {object | null} 去重后的状态对象
+ */
+function stripDuplicateStatusLogs(status) {
+  if (!status || typeof status !== 'object') return status;
+  const { logs: _ignoredLogs, ...rest } = status;
+  return rest;
+}
 
 /**
  * 将 bridge.state() 拆分为静态模板快照与动态高频快照，供 /api/ws 差量推送使用。
@@ -96,6 +135,7 @@ export class AccountSession extends EventEmitter {
     this._disposed = false;
     this._lastStaticFingerprint = '';
     this._lastSentStorageVersion = -1;
+    this._lastBattleStage = 'idle';
 
     this.gameClient = new GameClient({
       serverUrl: this.config.serverUrl,
@@ -137,8 +177,9 @@ export class AccountSession extends EventEmitter {
       setBattle: (start) => this.gameClient.setBattle(start),
       onReloadRequest: () => this.handleReloadRequest(),
       onPaint: () => {
-        this._checkStaticFingerprint();
-        this.emit('panelUpdate', this.config.id);
+        if (!this._disposed) {
+          this.emit('panelUpdate', this.config.id);
+        }
       },
       scriptPath: this.scriptPath,
     });
@@ -214,9 +255,13 @@ export class AccountSession extends EventEmitter {
       }
     });
 
-    this.gameClient.on('battleState', () => {
+    this.gameClient.on('battleState', (bs) => {
       if (this._disposed) return;
-      this.emit('change', this.config.id);
+      const nextStage = bs?.stage || 'idle';
+      if (nextStage !== this._lastBattleStage) {
+        this._lastBattleStage = nextStage;
+        this.emit('change', this.config.id);
+      }
     });
   }
 
@@ -232,6 +277,24 @@ export class AccountSession extends EventEmitter {
   }
 
   /**
+   * 生成同区服共享静态模板的版本指纹；模板尚未加载完成时返回空字符串避免污染客户端缓存。
+   * 仅依赖全服完全一致的模板集合，确保同区服多账号之间切换达到 100% 缓存命中。
+   *
+   * @returns {string} 同区服共享静态指纹
+   */
+  getSharedStaticKey() {
+    if (this.characterStore.allEquipTemplates.size === 0) return '';
+    return JSON.stringify([
+      this.config.serverUrl,
+      this.characterStore.allEquipTemplates.size,
+      this.characterStore.levelTmpls.size,
+      this.characterStore.equipSets.length,
+      this.shopStore.items.length,
+      this.characterStore.artifactSkillConfigs.size,
+    ]);
+  }
+
+  /**
    * 生成静态状态视图的版本指纹，用于判断是否需要向前端补发 ACCOUNT_PANEL_STATIC。
    *
    * @returns {string} 静态指纹字符串
@@ -243,6 +306,7 @@ export class AccountSession extends EventEmitter {
       this.characterStore.levelTmpls.size,
       this.characterStore.equipSets.length,
       this.characterStore.maps.length,
+      this.shopStore.items.length,
       this.characterStore.artifactSkillConfigs.size,
       Boolean(this.characterStore.characterSkills),
       this.bridge?.cache?.potions?.length ?? 0,
@@ -421,6 +485,8 @@ export class AccountSession extends EventEmitter {
         break;
       case 'pauseAutopilot':
         this.controller.pause(payload?.reason, true);
+        // 同步清除所有角色维度的 running 标记，避免角色尚未就绪时暂停导致重启后意外自启
+        this._clearPersistedRunningFlags();
         break;
       case 'stopBattle':
         this.controller.stopBattle();
@@ -653,24 +719,65 @@ export class AccountSession extends EventEmitter {
   }
 
   /**
-   * 构造 /api/ws 的 ACCOUNT_PANEL_INIT 全量初始化数据包。
-   *
-   * @returns {object} ACCOUNT_PANEL_INIT 消息体
+   * 将当前账号存储中全部 running / running:<roleId> 标记写为 false 并立即刷盘。
    */
-  getPanelInitPayload() {
+  _clearPersistedRunningFlags() {
+    const runningPrefix = 'tl-autopilot-v1:running';
+    for (let i = 0; i < this.localStorage.length; i += 1) {
+      const key = this.localStorage.key(i);
+      if (key === runningPrefix || key?.startsWith(`${runningPrefix}:`)) {
+        this.localStorage.setItem(key, 'false');
+      }
+    }
+    this.localStorage.flushSync();
+  }
+
+  /**
+   * 构造供前端展示的有限长度日志数组与轻量变更签名。
+   *
+   * @returns {{ logs: Array<object>, sig: string }} 日志切片与签名
+   */
+  _getVisibleLogsSnapshot() {
+    const rawLogs = Array.isArray(this.controller.logs) ? this.controller.logs : [];
+    const limit = Math.max(100, Math.min(500, Number(this.controller.prefs?.logs?.showCount) || 100));
+    const logs = rawLogs.slice(0, limit);
+    const head = logs[0];
+    const sig = `${logs.length}:${head?.at ?? 0}:${head?.time ?? ''}:${head?.text ?? ''}`;
+    return { logs, sig };
+  }
+
+  /**
+   * 构造 /api/ws 的 ACCOUNT_PANEL_INIT 全量初始化数据包。
+   * 支持在同区服切号时省略客户端已缓存的共享静态模板以大幅降低切号延迟。
+   *
+   * @param {{ omitSharedStatic?: boolean, seq?: number }} [options] 构造选项
+   * @returns {{ payload: object, cacheSeed: object, sharedStaticKey: string }} 消息体与增量缓存种子
+   */
+  buildPanelInitBundle({ omitSharedStatic = false, seq } = {}) {
     const fullState = this.bridge.state();
     const { staticState, dynamicState } = splitBridgeState(fullState);
+    const sharedStaticKey = this.getSharedStaticKey();
+    const useCachedShared = Boolean(omitSharedStatic && sharedStaticKey && staticState);
+    const outboundStatic = useCachedShared ? pickAccountStaticState(staticState) : staticState;
     const activeRoleId =
       this.controller.roleId || this.controller.roleHint || Number(fullState?.role?.id) || 0;
-    this._lastSentStorageVersion = this.localStorage.version;
-    return {
+    const prefs = this.getPrefs();
+    const { logs, sig: logsSig } = this._getVisibleLogsSnapshot();
+    const storageVersion = this.localStorage.version;
+    this._lastSentStorageVersion = storageVersion;
+
+    const payload = {
       type: 'ACCOUNT_PANEL_INIT',
       accountId: this.config.id,
-      prefs: this.getPrefs(),
-      status: this.controller.status(),
-      staticState,
+      ...(typeof seq === 'number' ? { seq } : {}),
+      serverUrl: this.config.serverUrl,
+      sharedStaticKey,
+      sharedStaticCached: useCachedShared,
+      prefs,
+      status: stripDuplicateStatusLogs(this.controller.status()),
+      staticState: outboundStatic,
       dynamicState,
-      logs: Array.isArray(this.controller.logs) ? [...this.controller.logs] : [],
+      logs,
       logUsage: this.controller.logUsage(),
       logStorageStatus: this.controller.logStorageStatus(),
       storageSnapshot: this.controller.storageSnapshot(),
@@ -681,43 +788,86 @@ export class AccountSession extends EventEmitter {
       smartDecision: this.controller.smartDecision ?? null,
       ledger: this.controller.ledger ?? null,
     };
+
+    const dynamicFieldJson = new Map();
+    if (dynamicState && typeof dynamicState === 'object') {
+      for (const [k, v] of Object.entries(dynamicState)) {
+        dynamicFieldJson.set(k, stringifyTagged(v));
+      }
+    }
+
+    return {
+      payload,
+      sharedStaticKey,
+      cacheSeed: {
+        accountId: this.config.id,
+        prefsJson: JSON.stringify(prefs),
+        hasDynamicState: Boolean(dynamicState),
+        dynamicFieldJson,
+        logsSig,
+        storageVersion,
+      },
+    };
+  }
+
+  /**
+   * 构造 /api/ws 的 ACCOUNT_PANEL_INIT 全量初始化数据包（兼容直接调用）。
+   *
+   * @param {{ omitSharedStatic?: boolean, seq?: number }} [options] 构造选项
+   * @returns {object} ACCOUNT_PANEL_INIT 消息体
+   */
+  getPanelInitPayload(options = {}) {
+    return this.buildPanelInitBundle(options).payload;
   }
 
   /**
    * 构造 /api/ws 的 ACCOUNT_PANEL_STATIC 静态表刷新数据包（附带最新 storageSnapshot）。
    *
+   * @param {{ omitSharedStatic?: boolean }} [options] 构造选项
    * @returns {object} ACCOUNT_PANEL_STATIC 消息体
    */
-  getPanelStaticPayload() {
+  getPanelStaticPayload({ omitSharedStatic = false } = {}) {
     const fullState = this.bridge.state();
     const { staticState } = splitBridgeState(fullState);
+    const sharedStaticKey = this.getSharedStaticKey();
+    const useCachedShared = Boolean(omitSharedStatic && sharedStaticKey && staticState);
     this._lastSentStorageVersion = this.localStorage.version;
     return {
       type: 'ACCOUNT_PANEL_STATIC',
       accountId: this.config.id,
-      staticState,
+      serverUrl: this.config.serverUrl,
+      sharedStaticKey,
+      sharedStaticCached: useCachedShared,
+      staticState: useCachedShared ? pickAccountStaticState(staticState) : staticState,
       storageSnapshot: this.controller.storageSnapshot(),
     };
   }
 
   /**
    * 构造 /api/ws 的 ACCOUNT_PANEL_TICK 高频轻量增量数据包；
-   * 仅当本地存储版本递增时按需附带最新 storageSnapshot 以节省带宽。
+   * 按顶层字段对 prefs / dynamicState / logs / storageSnapshot 做差量比对，
+   * 战斗期间仅下发变化的 role/combat 等数 KB 字段，避免重复序列化整个背包与商会数据。
    *
+   * @param {object | null} [clientCache=null] 客户端上次已发送字段缓存
+   * @param {{ seq?: number }} [options] 附加选项
    * @returns {object} ACCOUNT_PANEL_TICK 消息体
    */
-  getPanelTickPayload() {
+  getPanelTickPayload(clientCache = null, { seq } = {}) {
     const fullState = this.bridge.state();
     const { dynamicState } = splitBridgeState(fullState);
     const activeRoleId =
       this.controller.roleId || this.controller.roleHint || Number(fullState?.role?.id) || 0;
+    const prefs = this.getPrefs();
+    const prefsJson = JSON.stringify(prefs);
+    const { logs, sig: logsSig } = this._getVisibleLogsSnapshot();
+    const storageVersion = this.localStorage.version;
+
+    const hasCache = Boolean(clientCache && clientCache.accountId === this.config.id);
     const payload = {
       type: 'ACCOUNT_PANEL_TICK',
       accountId: this.config.id,
-      prefs: this.getPrefs(),
-      status: this.controller.status(),
-      dynamicState,
-      logs: Array.isArray(this.controller.logs) ? [...this.controller.logs] : [],
+      ...(typeof seq === 'number' ? { seq } : {}),
+      status: stripDuplicateStatusLogs(this.controller.status()),
       logUsage: this.controller.logUsage(),
       tradeData: this.controller.tradeData(activeRoleId),
       lastPause: this.controller.lastPause ?? null,
@@ -725,10 +875,56 @@ export class AccountSession extends EventEmitter {
       smartDecision: this.controller.smartDecision ?? null,
       ledger: this.controller.ledger ?? null,
     };
-    if (this.localStorage.version !== this._lastSentStorageVersion) {
-      this._lastSentStorageVersion = this.localStorage.version;
+
+    if (!hasCache || clientCache.prefsJson !== prefsJson) {
+      payload.prefs = prefs;
+    }
+
+    const nextFieldJson = new Map();
+    if (!dynamicState) {
+      if (!hasCache || clientCache.hasDynamicState) {
+        payload.dynamicState = null;
+      }
+    } else if (!hasCache || !clientCache.hasDynamicState || !(clientCache.dynamicFieldJson instanceof Map)) {
+      payload.dynamicState = dynamicState;
+      for (const [k, v] of Object.entries(dynamicState)) {
+        nextFieldJson.set(k, stringifyTagged(v));
+      }
+    } else {
+      const prevMap = clientCache.dynamicFieldJson;
+      const patch = {};
+      let patchCount = 0;
+      for (const [k, v] of Object.entries(dynamicState)) {
+        const encoded = stringifyTagged(v);
+        nextFieldJson.set(k, encoded);
+        if (prevMap.get(k) !== encoded) {
+          patch[k] = v;
+          patchCount += 1;
+        }
+      }
+      if (patchCount > 0) {
+        payload.dynamicStatePatch = patch;
+      }
+    }
+
+    if (!hasCache || clientCache.logsSig !== logsSig) {
+      payload.logs = logs;
+    }
+    const prevStorageVersion = hasCache ? clientCache.storageVersion : this._lastSentStorageVersion;
+    if (storageVersion !== prevStorageVersion) {
       payload.storageSnapshot = this.controller.storageSnapshot();
     }
+    this._lastSentStorageVersion = storageVersion;
+
+    if (clientCache) {
+      clientCache.accountId = this.config.id;
+      clientCache.prefsJson = prefsJson;
+      clientCache.hasDynamicState = Boolean(dynamicState);
+      clientCache.dynamicFieldJson = nextFieldJson;
+      clientCache.logsSig = logsSig;
+      clientCache.storageVersion = storageVersion;
+    }
+
     return payload;
   }
 

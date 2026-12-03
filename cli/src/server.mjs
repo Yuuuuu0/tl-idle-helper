@@ -10,6 +10,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DEFAULT_WEB_DIST_DIR = path.resolve(__dirname, '../web/dist');
 const MAX_BODY_BYTES = 20 * 1024 * 1024;
+/** 单连接 WebSocket 发送缓冲背压阈值（超过则跳过周期性快照/心跳推送，防止慢速隧道积压旧帧） */
+const WS_BACKPRESSURE_LIMIT_BYTES = 256 * 1024;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -145,8 +147,14 @@ export class ControlServer {
       });
     });
 
-    this.wss = new WebSocketServer({ noServer: true });
+    this.wss = new WebSocketServer({
+      noServer: true,
+      perMessageDeflate: {
+        threshold: 1024,
+      },
+    });
     this.clients = new Set();
+    this._stateSeq = 0;
     this._snapshotTimer = null;
     this._panelTimer = null;
     this._snapshotThrottleTimer = null;
@@ -183,13 +191,19 @@ export class ControlServer {
         ws,
         subscribedAccountId: null,
         lastStaticFingerprint: '',
+        sentSharedStaticKeys: new Set(),
+        lastSnapshotBody: '',
+        tickCache: null,
       };
       this.clients.add(client);
 
       // 建立连接后立即发送一次全量账号矩阵摘要
+      const initialAccounts = this.accountManager.listSummaries();
+      client.lastSnapshotBody = stringifyTagged(initialAccounts);
       this._sendTagged(ws, {
         type: 'ACCOUNTS_SNAPSHOT',
-        accounts: this.accountManager.listSummaries(),
+        seq: this._stateSeq,
+        accounts: initialAccounts,
       });
 
       ws.on('message', (raw) => {
@@ -228,6 +242,16 @@ export class ControlServer {
   }
 
   /**
+   * 递增并返回全局单调状态版本号，用于前端屏蔽滞后的旧 WS 快照。
+   *
+   * @returns {number} 最新状态序列号
+   */
+  _bumpSeq() {
+    this._stateSeq += 1;
+    return this._stateSeq;
+  }
+
+  /**
    * 处理客户端发来的 `/api/ws` 控制消息（SUBSCRIBE_ACCOUNT / REQUEST_PREVIEW）。
    *
    * @param {object} client 连接上下文对象
@@ -238,11 +262,22 @@ export class ControlServer {
       const accountId = msg.accountId ? String(msg.accountId) : null;
       client.subscribedAccountId = accountId;
       client.lastStaticFingerprint = '';
+      client.tickCache = null;
       if (!accountId) return;
       const session = this.accountManager.getSession(accountId);
       if (!session) return;
+      const sharedKey = session.getSharedStaticKey();
+      const omitSharedStatic = Boolean(sharedKey && client.sentSharedStaticKeys.has(sharedKey));
+      const { payload, cacheSeed } = session.buildPanelInitBundle({
+        omitSharedStatic,
+        seq: this._stateSeq,
+      });
       client.lastStaticFingerprint = session.getStaticFingerprint();
-      this._sendTagged(client.ws, session.getPanelInitPayload());
+      client.tickCache = cacheSeed;
+      if (sharedKey) {
+        client.sentSharedStaticKeys.add(sharedKey);
+      }
+      this._sendTagged(client.ws, payload);
       return;
     }
 
@@ -275,49 +310,63 @@ export class ControlServer {
   }
 
   /**
-   * 节流广播全量账号矩阵摘要（200ms 合并窗口）。
+   * 节流广播全量账号矩阵摘要（1000ms 合并窗口，避免高频状态变化冲击慢速隧道）。
    */
   _scheduleSnapshotBroadcast() {
-    if (this._snapshotThrottleTimer) return;
+    if (this.clients.size === 0 || this._snapshotThrottleTimer) return;
     this._snapshotThrottleTimer = setTimeout(() => {
       this._snapshotThrottleTimer = null;
       this.broadcastAccountsSnapshot();
-    }, 200);
+    }, 1000);
     this._snapshotThrottleTimer.unref?.();
   }
 
   /**
-   * 立即向全部已连接客户端广播 ACCOUNTS_SNAPSHOT。
+   * 向全部已连接客户端广播 ACCOUNTS_SNAPSHOT（常规周期推送带背压与内容去重，关键写操作可 force 强推）。
+   *
+   * @param {{ force?: boolean }} [options] 推送选项
    */
-  broadcastAccountsSnapshot() {
+  broadcastAccountsSnapshot({ force = false } = {}) {
     if (this.clients.size === 0) return;
-    const payload = {
+    const accounts = this.accountManager.listSummaries();
+    const accountsBody = stringifyTagged(accounts);
+    const encoded = stringifyTagged({
       type: 'ACCOUNTS_SNAPSHOT',
-      accounts: this.accountManager.listSummaries(),
-    };
-    const encoded = stringifyTagged(payload);
+      seq: this._stateSeq,
+      accounts,
+    });
     for (const client of this.clients) {
-      if (client.ws.readyState === 1) {
-        try {
-          client.ws.send(encoded);
-        } catch {
-          // 忽略异常连接
-        }
+      if (client.ws.readyState !== 1) continue;
+      if (!force && client.ws.bufferedAmount > WS_BACKPRESSURE_LIMIT_BYTES) continue;
+      if (!force && client.lastSnapshotBody === accountsBody) continue;
+      client.lastSnapshotBody = accountsBody;
+      try {
+        client.ws.send(encoded);
+      } catch {
+        // 忽略异常连接
       }
     }
   }
 
   /**
-   * 节流推送指定账号的 ACCOUNT_PANEL_TICK 给所有订阅它的客户端。
+   * 节流推送指定账号的 ACCOUNT_PANEL_TICK 给所有订阅它的客户端（无订阅者时直接跳过）。
    *
    * @param {string} accountId 账号 ID
    */
   _schedulePanelTick(accountId) {
     if (!accountId || this._panelThrottleTimers.has(accountId)) return;
+    let hasSubscriber = false;
+    for (const client of this.clients) {
+      if (client.subscribedAccountId === accountId && client.ws.readyState === 1) {
+        hasSubscriber = true;
+        break;
+      }
+    }
+    if (!hasSubscriber) return;
     const timer = setTimeout(() => {
       this._panelThrottleTimers.delete(accountId);
       this.pushPanelTick(accountId);
-    }, 150);
+    }, 1000);
     timer.unref?.();
     this._panelThrottleTimers.set(accountId, timer);
   }
@@ -335,11 +384,27 @@ export class ControlServer {
     );
     if (subscribers.length === 0) return;
     const fingerprint = session.getStaticFingerprint();
-    const encoded = stringifyTagged(session.getPanelStaticPayload());
+    const sharedKey = session.getSharedStaticKey();
+    let fullEncoded = null;
+    let partialEncoded = null;
     for (const client of subscribers) {
+      const omitSharedStatic = Boolean(sharedKey && client.sentSharedStaticKeys.has(sharedKey));
       client.lastStaticFingerprint = fingerprint;
+      if (sharedKey) {
+        client.sentSharedStaticKeys.add(sharedKey);
+      }
       try {
-        client.ws.send(encoded);
+        if (omitSharedStatic) {
+          partialEncoded ??= stringifyTagged(
+            session.getPanelStaticPayload({ omitSharedStatic: true }),
+          );
+          client.ws.send(partialEncoded);
+        } else {
+          fullEncoded ??= stringifyTagged(
+            session.getPanelStaticPayload({ omitSharedStatic: false }),
+          );
+          client.ws.send(fullEncoded);
+        }
       } catch {
         // 忽略异常连接
       }
@@ -347,29 +412,51 @@ export class ControlServer {
   }
 
   /**
-   * 立即向订阅指定账号的客户端推送 ACCOUNT_PANEL_TICK（若静态表变化则先补发 ACCOUNT_PANEL_STATIC）。
+   * 向订阅指定账号的客户端推送 ACCOUNT_PANEL_TICK（带背压保护、静态表缓存复用及字段增量去重）。
    *
    * @param {string} accountId 账号 ID
+   * @param {{ force?: boolean }} [options] 推送选项
    */
-  pushPanelTick(accountId) {
+  pushPanelTick(accountId, { force = false } = {}) {
     const session = this.accountManager.getSession(accountId);
     if (!session) return;
     const subscribers = [...this.clients].filter(
-      (c) => c.subscribedAccountId === accountId && c.ws.readyState === 1,
+      (c) =>
+        c.subscribedAccountId === accountId &&
+        c.ws.readyState === 1 &&
+        (force || c.ws.bufferedAmount <= WS_BACKPRESSURE_LIMIT_BYTES),
     );
     if (subscribers.length === 0) return;
 
     const fingerprint = session.getStaticFingerprint();
-    let staticEncoded = null;
-    const tickEncoded = stringifyTagged(session.getPanelTickPayload());
+    const sharedKey = session.getSharedStaticKey();
+    let fullStaticEncoded = null;
+    let partialStaticEncoded = null;
 
     for (const client of subscribers) {
       try {
         if (client.lastStaticFingerprint !== fingerprint) {
-          staticEncoded ??= stringifyTagged(session.getPanelStaticPayload());
-          client.ws.send(staticEncoded);
+          const omitSharedStatic = Boolean(sharedKey && client.sentSharedStaticKeys.has(sharedKey));
+          if (omitSharedStatic) {
+            partialStaticEncoded ??= stringifyTagged(
+              session.getPanelStaticPayload({ omitSharedStatic: true }),
+            );
+            client.ws.send(partialStaticEncoded);
+          } else {
+            fullStaticEncoded ??= stringifyTagged(
+              session.getPanelStaticPayload({ omitSharedStatic: false }),
+            );
+            client.ws.send(fullStaticEncoded);
+          }
           client.lastStaticFingerprint = fingerprint;
+          if (sharedKey) {
+            client.sentSharedStaticKeys.add(sharedKey);
+          }
         }
+        client.tickCache ??= { accountId };
+        const tickEncoded = stringifyTagged(
+          session.getPanelTickPayload(client.tickCache, { seq: this._stateSeq }),
+        );
         client.ws.send(tickEncoded);
       } catch {
         // 忽略异常连接
@@ -475,7 +562,7 @@ export class ControlServer {
   async _handleApiRequest(method, pathname, searchParams, req, res) {
     // GET /api/accounts
     if (method === 'GET' && pathname === '/api/accounts') {
-      sendJson(res, 200, { accounts: this.accountManager.listSummaries() });
+      sendJson(res, 200, { accounts: this.accountManager.listSummaries(), seq: this._stateSeq });
       return;
     }
 
@@ -483,8 +570,9 @@ export class ControlServer {
     if (method === 'POST' && pathname === '/api/accounts') {
       const body = await readJsonBody(req);
       const account = this.accountManager.createAccount(body);
-      this.broadcastAccountsSnapshot();
-      sendJson(res, 201, { account });
+      const seq = this._bumpSeq();
+      this.broadcastAccountsSnapshot({ force: true });
+      sendJson(res, 201, { account, seq });
       return;
     }
 
@@ -492,11 +580,50 @@ export class ControlServer {
     if (method === 'POST' && pathname === '/api/accounts/clone-config') {
       const body = await readJsonBody(req);
       const result = this.accountManager.cloneConfig(body);
-      this.broadcastAccountsSnapshot();
+      const seq = this._bumpSeq();
+      this.broadcastAccountsSnapshot({ force: true });
       for (const updatedId of result.updatedIds) {
-        this.pushPanelTick(updatedId);
+        this.pushPanelTick(updatedId, { force: true });
       }
-      sendJson(res, 200, result);
+      sendJson(res, 200, { ...result, seq });
+      return;
+    }
+
+    // POST /api/accounts/batch-action（全矩阵或指定子集批量启停/连接/让位/断开）
+    if (method === 'POST' && pathname === '/api/accounts/batch-action') {
+      const body = await readJsonBody(req);
+      const result = await this.accountManager.batchAction(body || {});
+      const seq = this._bumpSeq();
+      this.broadcastAccountsSnapshot({ force: true });
+      for (const id of result.affectedIds) {
+        this.pushPanelTick(id, { force: true });
+      }
+      sendJson(res, 200, { ...result, seq });
+      return;
+    }
+
+    // GET /api/matrix/export?includeCredentials=1
+    if (method === 'GET' && pathname === '/api/matrix/export') {
+      const raw = searchParams.get('includeCredentials');
+      const includeCredentials = raw === '1' || raw === 'true';
+      const data = this.accountManager.exportMatrix({ includeCredentials });
+      sendJson(res, 200, { data });
+      return;
+    }
+
+    // POST /api/matrix/import
+    if (method === 'POST' && pathname === '/api/matrix/import') {
+      const body = await readJsonBody(req);
+      const result = this.accountManager.importMatrix({
+        bundle: body?.bundle ?? body,
+        mode: body?.mode || 'merge',
+      });
+      const seq = this._bumpSeq();
+      this.broadcastAccountsSnapshot({ force: true });
+      for (const updatedId of result.updatedIds) {
+        this.pushPanelTick(updatedId, { force: true });
+      }
+      sendJson(res, 200, { ...result, seq });
       return;
     }
 
@@ -520,9 +647,10 @@ export class ControlServer {
     if (method === 'PATCH' && !subRoute) {
       const body = await readJsonBody(req);
       const account = this.accountManager.updateAccount(accountId, body);
-      this.broadcastAccountsSnapshot();
-      this.pushPanelTick(accountId);
-      sendJson(res, 200, { account });
+      const seq = this._bumpSeq();
+      this.broadcastAccountsSnapshot({ force: true });
+      this.pushPanelTick(accountId, { force: true });
+      sendJson(res, 200, { account, seq });
       return;
     }
 
@@ -530,8 +658,9 @@ export class ControlServer {
     if (method === 'DELETE' && !subRoute) {
       const keepData = searchParams.get('keepData') === 'true';
       this.accountManager.deleteAccount(accountId, { keepData });
-      this.broadcastAccountsSnapshot();
-      sendJson(res, 200, { ok: true });
+      const seq = this._bumpSeq();
+      this.broadcastAccountsSnapshot({ force: true });
+      sendJson(res, 200, { ok: true, seq });
       return;
     }
 
@@ -545,9 +674,10 @@ export class ControlServer {
       }
       await session.performAction(body.action, body.payload || {});
       const account = session.getSummary();
-      this.broadcastAccountsSnapshot();
-      this.pushPanelTick(accountId);
-      sendJson(res, 200, { ok: true, account });
+      const seq = this._bumpSeq();
+      this.broadcastAccountsSnapshot({ force: true });
+      this.pushPanelTick(accountId, { force: true });
+      sendJson(res, 200, { ok: true, account, seq });
       return;
     }
 
@@ -562,9 +692,10 @@ export class ControlServer {
       const prefs = session.updateControllerConfig(body.config, {
         preserveData: Boolean(body.preserveData),
       });
-      this.broadcastAccountsSnapshot();
-      this.pushPanelTick(accountId);
-      sendJson(res, 200, { ok: true, prefs });
+      const seq = this._bumpSeq();
+      this.broadcastAccountsSnapshot({ force: true });
+      this.pushPanelTick(accountId, { force: true });
+      sendJson(res, 200, { ok: true, prefs, seq });
       return;
     }
 
@@ -600,10 +731,11 @@ export class ControlServer {
         logs: body.logs,
         preserveData: body.preserveData !== undefined ? Boolean(body.preserveData) : true,
       });
-      this.broadcastAccountsSnapshot();
+      const seq = this._bumpSeq();
+      this.broadcastAccountsSnapshot({ force: true });
       this._pushStaticToSubscribers(accountId);
-      this.pushPanelTick(accountId);
-      sendJson(res, 200, { ok: true });
+      this.pushPanelTick(accountId, { force: true });
+      sendJson(res, 200, { ok: true, seq });
       return;
     }
 
@@ -656,9 +788,16 @@ export class ControlServer {
     const ext = path.extname(targetFile).toLowerCase();
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
     const content = fs.readFileSync(targetFile);
+    const cacheControl =
+      ext === '.html'
+        ? 'no-cache, no-store, must-revalidate'
+        : relative.startsWith('assets/')
+          ? 'public, max-age=31536000, immutable'
+          : 'no-cache';
     res.writeHead(200, {
       'Content-Type': contentType,
       'Content-Length': content.length,
+      'Cache-Control': cacheControl,
     });
     if (!headOnly) res.end(content);
     else res.end();

@@ -173,7 +173,17 @@ export class FileLocalStorage {
   }
 
   /**
-   * 写入指定键值对并触发防抖落盘。
+   * 判断键名是否为仅用于单进程内存租约心跳的临时键（无需落盘与触发快照推送）。
+   *
+   * @param {string} key 存储键名
+   * @returns {boolean} 是否为临时租约键
+   */
+  _isEphemeralKey(key) {
+    return key.includes(':lease:');
+  }
+
+  /**
+   * 写入指定键值对并触发防抖落盘（租约心跳键仅保留在内存中）。
    *
    * @param {string} key 键名
    * @param {unknown} value 值（转为字符串保存）
@@ -183,6 +193,7 @@ export class FileLocalStorage {
     const v = String(value);
     if (this._map.get(k) === v) return;
     this._map.set(k, v);
+    if (this._isEphemeralKey(k)) return;
     this.version += 1;
     this._scheduleFlush();
   }
@@ -196,6 +207,7 @@ export class FileLocalStorage {
     const k = String(key);
     if (!this._map.has(k)) return;
     this._map.delete(k);
+    if (this._isEphemeralKey(k)) return;
     this.version += 1;
     this._scheduleFlush();
   }
@@ -222,7 +234,7 @@ export class FileLocalStorage {
   }
 
   /**
-   * 立即同步将未落盘数据原子写入磁盘，适用于退出或导入前刷盘。
+   * 立即同步将未落盘数据原子写入磁盘，适用于退出或导入前刷盘（过滤内存租约键）。
    */
   flushSync() {
     if (this._timer) {
@@ -230,7 +242,12 @@ export class FileLocalStorage {
       this._timer = null;
     }
     if (!this._dirty) return;
-    const obj = Object.fromEntries(this._map.entries());
+    const obj = {};
+    for (const [k, v] of this._map.entries()) {
+      if (!this._isEphemeralKey(k)) {
+        obj[k] = v;
+      }
+    }
     atomicWriteFileSync(this.filePath, JSON.stringify(obj, null, 2));
     this._dirty = false;
   }

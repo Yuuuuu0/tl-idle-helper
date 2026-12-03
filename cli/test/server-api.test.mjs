@@ -621,11 +621,260 @@ describe('server.mjs REST API、/vendor 导出、/api/ws 实时流与克隆导�
       const traversalBody = await traversalRes.text();
       assert.equal(traversalBody.includes('TOP_SECRET_OUTSIDE_DIST'), false);
       assert.ok(traversalBody.includes('SAFE_SPA'));
+
+      // 6. 验证批量控制 /api/accounts/batch-action 与全矩阵备份导入导出 /api/matrix/export & import
+      const createAltRes = await fetch(`${url}/api/accounts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: '小号批量1',
+          roleTag: 'alt',
+          serverUrl: gameMock.serverUrl,
+          authType: 'password',
+          username: 'batch_alt_1',
+          password: 'pw1',
+          autoConnect: false,
+          autopilotEnabled: false,
+        }),
+      });
+      assert.equal(createAltRes.status, 201);
+      const { account: altAcc } = await createAltRes.json();
+
+      // 批量连接待连账号（session 已在线应自动跳过，altAcc 未连接应被连接）
+      const batchConnRes = await fetch(`${url}/api/accounts/batch-action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'connect', staggerMs: 0 }),
+      });
+      assert.equal(batchConnRes.status, 200);
+      const batchConnBody = await batchConnRes.json();
+      assert.deepEqual(batchConnBody.affectedIds, [altAcc.id]);
+      assert.ok(batchConnBody.skippedIds.includes(acc.id));
+
+      const altSession = manager.getSession(altAcc.id);
+      const altDeadline = Date.now() + 4000;
+      while (altSession.connectionState !== 'online' && Date.now() < altDeadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(altSession.connectionState, 'online');
+
+      // 批量启动全部在线账号托管，再批量暂停全部托管
+      const batchStartRes = await fetch(`${url}/api/accounts/batch-action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'startAutopilot' }),
+      });
+      assert.equal(batchStartRes.status, 200);
+      const batchStartBody = await batchStartRes.json();
+      assert.equal(batchStartBody.affectedIds.length, 2);
+      assert.equal(session.controller.enabled, true);
+      assert.equal(altSession.controller.enabled, true);
+
+      const batchPauseRes = await fetch(`${url}/api/accounts/batch-action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'pauseAutopilot' }),
+      });
+      assert.equal(batchPauseRes.status, 200);
+      const batchPauseBody = await batchPauseRes.json();
+      assert.equal(batchPauseBody.affectedIds.length, 2);
+      assert.equal(session.controller.enabled, false);
+      assert.equal(altSession.controller.enabled, false);
+
+      // 测试矩阵脱敏导出与带凭证导出 + 导入恢复
+      const safeExportRes = await fetch(`${url}/api/matrix/export`);
+      assert.equal(safeExportRes.status, 200);
+      const { data: safeBundle } = await safeExportRes.json();
+      assert.equal(safeBundle.format, 'tl-cli-matrix');
+      assert.equal(safeBundle.includeCredentials, false);
+      assert.equal(safeBundle.accounts.length, 2);
+      assert.equal(safeBundle.accounts[1].password, undefined);
+
+      const credExportRes = await fetch(`${url}/api/matrix/export?includeCredentials=1`);
+      const { data: credBundle } = await credExportRes.json();
+      assert.equal(credBundle.includeCredentials, true);
+      assert.equal(credBundle.accounts[1].password, 'pw1');
+
+      // 修改导出包策略并新增一个新小号，导入验证合并更新 + 自动创建
+      credBundle.accounts[1].label = '小号批量1-已改名';
+      credBundle.accounts[1].prefs.budget.moneyReserve = 77777;
+      credBundle.accounts.push({
+        label: '导入新建小号2',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'batch_alt_2',
+        password: 'pw2',
+        autoConnect: false,
+        autopilotEnabled: false,
+        yieldAutoResumeMinutes: 25,
+        prefs: { ...structuredClone(credBundle.accounts[1].prefs), budget: { ...credBundle.accounts[1].prefs.budget, moneyReserve: 88888 } },
+      });
+
+      const matrixImportRes = await fetch(`${url}/api/matrix/import`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bundle: credBundle, mode: 'merge' }),
+      });
+      assert.equal(matrixImportRes.status, 200);
+      const matrixImportBody = await matrixImportRes.json();
+      assert.equal(matrixImportBody.updatedCount, 2);
+      assert.equal(matrixImportBody.createdCount, 1);
+      assert.equal(altSession.config.label, '小号批量1-已改名');
+      assert.equal(altSession.getPrefs().budget.moneyReserve, 77777);
+      const createdAlt2 = Array.from(manager.sessions.values()).find((s) => s.config.username === 'batch_alt_2');
+      assert.ok(createdAlt2);
+      assert.equal(createdAlt2.getPrefs().budget.moneyReserve, 88888);
     } finally {
       await server.close();
       manager.shutdown();
       for (const s of blackholeSockets) s.destroy();
       await new Promise((resolve) => blackhole.close(resolve));
+      await gameMock.close();
+    }
+  });
+
+  it('回归验证：新增默认15分钟自动接回、PATCH 0/15持久化、切号共享静态缓存、增量Tick与暂停清running标记', async () => {
+    const gameMock = await startTinyGameServer();
+    const dataDir = path.join(tempRoot, 'data-perf-sync');
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: { reconnectBaseMs: 80, reconnectMaxMs: 200 },
+    });
+    const server = new ControlServer({
+      accountManager: manager,
+      snapshotIntervalMs: 5000,
+      panelTickIntervalMs: 5000,
+    });
+    const { url, port } = await server.listen({ host: '127.0.0.1', port: 0 });
+
+    const wsClients = [];
+    try {
+      // 1. 新增未传 yieldAutoResumeMinutes 时默认 15 分钟；显式传 0 时保留 0（仅手动）
+      const defRes = await fetch(`${url}/api/accounts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: '默认15分号',
+          roleTag: 'alt',
+          serverUrl: gameMock.serverUrl,
+          authType: 'password',
+          username: 'u_def15',
+          password: 'p1',
+        }),
+      });
+      assert.equal(defRes.status, 201);
+      const defBody = await defRes.json();
+      assert.equal(defBody.account.yieldAutoResumeMinutes, 15);
+      assert.equal(typeof defBody.seq, 'number');
+
+      const manualRes = await fetch(`${url}/api/accounts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: '仅手动号',
+          roleTag: 'alt',
+          serverUrl: gameMock.serverUrl,
+          authType: 'password',
+          username: 'u_manual0',
+          password: 'p2',
+          yieldAutoResumeMinutes: 0,
+        }),
+      });
+      assert.equal(manualRes.status, 201);
+      const manualBody = await manualRes.json();
+      assert.equal(manualBody.account.yieldAutoResumeMinutes, 0);
+      assert.ok(manualBody.seq > defBody.seq);
+
+      // PATCH 0 -> 15 并验证 seq 递增与落盘一致
+      const patchTo15 = await fetch(`${url}/api/accounts/${manualBody.account.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ yieldAutoResumeMinutes: 15 }),
+      });
+      assert.equal(patchTo15.status, 200);
+      const patched15 = await patchTo15.json();
+      assert.equal(patched15.account.yieldAutoResumeMinutes, 15);
+      assert.ok(patched15.seq > manualBody.seq);
+
+      // 让两个同区服账号都上线，验证同区服切号复用 sharedStaticCached
+      const s1 = manager.requireSession(defBody.account.id);
+      const s2 = manager.requireSession(manualBody.account.id);
+      s1.connect();
+      s2.connect();
+      const deadline = Date.now() + 4000;
+      while ((s1.connectionState !== 'online' || s2.connectionState !== 'online') && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(s1.connectionState, 'online');
+      assert.equal(s2.connectionState, 'online');
+
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/api/ws`);
+      wsClients.push(ws);
+      const snap = await nextWsMessage(ws, (m) => m.type === 'ACCOUNTS_SNAPSHOT');
+      assert.equal(typeof snap.seq, 'number');
+
+      // 首次订阅账号1：下发完整 staticState（含 allEquipTemplates）
+      const init1Promise = nextWsMessage(ws, (m) => m.type === 'ACCOUNT_PANEL_INIT' && m.accountId === s1.config.id);
+      ws.send(stringifyTagged({ type: 'SUBSCRIBE_ACCOUNT', accountId: s1.config.id }));
+      const init1 = await init1Promise;
+      assert.equal(init1.sharedStaticCached, false);
+      assert.ok(init1.staticState.allEquipTemplates instanceof Map);
+      assert.equal('logs' in init1.status, false);
+
+      // 切换到同区服账号2：命中 sharedStaticCached，省略 1.5MB allEquipTemplates
+      const init2Promise = nextWsMessage(ws, (m) => m.type === 'ACCOUNT_PANEL_INIT' && m.accountId === s2.config.id);
+      ws.send(stringifyTagged({ type: 'SUBSCRIBE_ACCOUNT', accountId: s2.config.id }));
+      const init2 = await init2Promise;
+      assert.equal(init2.sharedStaticCached, true);
+      assert.equal('allEquipTemplates' in init2.staticState, false);
+      assert.equal('shopItems' in init2.staticState, false);
+
+      // 触发账号2的 startAutopilot 与 pauseAutopilot，验证增量 TICK 不重传未变 dynamicState 且清掉 running:* 标记
+      const startAct = await fetch(`${url}/api/accounts/${s2.config.id}/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'startAutopilot' }),
+      });
+      assert.equal(startAct.status, 200);
+      assert.equal((await startAct.json()).account.autopilotEnabled, true);
+
+      // 模拟残留历史角色 running 键后暂停，验证全部被清理为 false
+      s2.localStorage.setItem('tl-autopilot-v1:running:9001', 'true');
+      const tickAfterPausePromise = nextWsMessage(
+        ws,
+        (m) => m.type === 'ACCOUNT_PANEL_TICK' && m.accountId === s2.config.id && m.status?.enabled === false,
+      );
+      const pauseAct = await fetch(`${url}/api/accounts/${s2.config.id}/action`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'pauseAutopilot' }),
+      });
+      assert.equal(pauseAct.status, 200);
+      const pauseJson = await pauseAct.json();
+      assert.equal(pauseJson.account.autopilotEnabled, false);
+      assert.equal(s2.localStorage.getItem('tl-autopilot-v1:running:9001'), 'false');
+      assert.equal(s2.localStorage.getItem('tl-autopilot-v1:running'), 'false');
+
+      const tickAfterPause = await tickAfterPausePromise;
+      assert.equal(tickAfterPause.status.enabled, false);
+      assert.equal('dynamicState' in tickAfterPause, false);
+      assert.equal('prefs' in tickAfterPause, false);
+
+      // 重启 AccountManager 确认 yieldAutoResumeMinutes=15 已持久化到 accounts.json
+      manager.shutdown();
+      const reloaded = new AccountManager({ dataDir });
+      try {
+        const list = reloaded.listSummaries();
+        const reloadedManual = list.find((a) => a.id === manualBody.account.id);
+        assert.equal(reloadedManual.yieldAutoResumeMinutes, 15);
+      } finally {
+        reloaded.shutdown();
+      }
+    } finally {
+      for (const client of wsClients) client.terminate();
+      await server.close();
+      manager.shutdown();
       await gameMock.close();
     }
   });

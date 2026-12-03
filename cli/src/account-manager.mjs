@@ -6,6 +6,16 @@ import { AccountSession } from './account-session.mjs';
 import { atomicWriteFileSync } from './storage.mjs';
 
 const DEFAULT_SERVER_URL = 'https://tl2.jayczee.top:11212';
+const DEFAULT_YIELD_AUTO_RESUME_MINUTES = 15;
+
+const BATCH_ACTIONS = new Set([
+  'startAutopilot',
+  'pauseAutopilot',
+  'connect',
+  'resume',
+  'yield',
+  'disconnect',
+]);
 
 /** 允许在大小号之间按分组克隆的配置模块键集合 */
 export const CLONEABLE_SECTIONS = new Set([
@@ -258,11 +268,14 @@ export class AccountManager extends EventEmitter {
     const roleTag = input.roleTag === 'main' ? 'main' : 'alt';
     const label = String(input.label || '').trim() || username;
     const autoConnect = Boolean(input.autoConnect);
-    const yieldAutoResumeMinutes = Number(input.yieldAutoResumeMinutes);
-    if (
+    const hasYieldMinutes =
       input.yieldAutoResumeMinutes !== undefined &&
-      (!Number.isFinite(yieldAutoResumeMinutes) || yieldAutoResumeMinutes < 0)
-    ) {
+      input.yieldAutoResumeMinutes !== null &&
+      input.yieldAutoResumeMinutes !== '';
+    const yieldAutoResumeMinutes = hasYieldMinutes
+      ? Number(input.yieldAutoResumeMinutes)
+      : DEFAULT_YIELD_AUTO_RESUME_MINUTES;
+    if (hasYieldMinutes && (!Number.isFinite(yieldAutoResumeMinutes) || yieldAutoResumeMinutes < 0)) {
       throw createHttpError(400, 'yieldAutoResumeMinutes 必须为非负数字');
     }
 
@@ -277,9 +290,7 @@ export class AccountManager extends EventEmitter {
       password,
       sessionToken,
       autoConnect,
-      yieldAutoResumeMinutes: Number.isFinite(yieldAutoResumeMinutes)
-        ? Math.max(0, yieldAutoResumeMinutes)
-        : 0,
+      yieldAutoResumeMinutes: Math.max(0, yieldAutoResumeMinutes),
     };
 
     const session = this._mountSession(record, input.autopilotEnabled === true);
@@ -465,6 +476,259 @@ export class AccountManager extends EventEmitter {
 
     this.emit('accountsChanged', sourceAccountId);
     return { ok: true, updatedIds };
+  }
+
+  /**
+   * 对全矩阵或指定账号集合执行批量连接、让位或托管启停控制（连接动作默认带轻量错峰保护）。
+   *
+   * @param {object} params 批量控制参数
+   * @param {string} params.action 批量动作类型
+   * @param {Array<string>} [params.accountIds] 可选目标账号 ID 子集，省略则作用于全矩阵符合条件的账号
+   * @param {number} [params.staggerMs] 相邻账号执行间隔毫秒数
+   * @param {object} [params.payload] 透传动作附加参数
+   * @returns {Promise<{ ok: true, action: string, affectedIds: Array<string>, skippedIds: Array<string>, accounts: Array<object> }>}
+   */
+  async batchAction({ action, accountIds, staggerMs, payload = {} } = {}) {
+    if (!action || !BATCH_ACTIONS.has(action)) {
+      throw createHttpError(400, `不支持的批量操作类型：${action || '未指定'}`);
+    }
+
+    let candidates;
+    if (Array.isArray(accountIds) && accountIds.length > 0) {
+      const seen = new Set();
+      candidates = [];
+      for (const rawId of accountIds) {
+        const id = String(rawId || '');
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        const session = this.getSession(id);
+        if (session) candidates.push(session);
+      }
+    } else {
+      candidates = Array.from(this.sessions.values());
+    }
+
+    const defaultDelay = action === 'connect' || action === 'resume' ? 120 : 0;
+    const delayMs =
+      staggerMs !== undefined
+        ? Math.min(2000, Math.max(0, Math.floor(Number(staggerMs) || 0)))
+        : defaultDelay;
+
+    const affectedIds = [];
+    const skippedIds = [];
+
+    for (const session of candidates) {
+      const id = session.config.id;
+      const state = session.connectionState;
+      let eligible = false;
+
+      switch (action) {
+        case 'startAutopilot':
+          eligible = state === 'online' && !session.controller.enabled;
+          break;
+        case 'pauseAutopilot':
+          eligible = Boolean(session.controller.enabled);
+          break;
+        case 'connect':
+        case 'resume':
+          eligible = state !== 'online' && state !== 'connecting' && state !== 'auth_failed';
+          break;
+        case 'yield':
+          eligible = state === 'online' || state === 'connecting' || state === 'reconnecting';
+          break;
+        case 'disconnect':
+          eligible = state !== 'disconnected';
+          break;
+        default:
+          eligible = false;
+      }
+
+      if (!eligible) {
+        skippedIds.push(id);
+        continue;
+      }
+
+      if (affectedIds.length > 0 && delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+
+      await session.performAction(action, payload);
+      affectedIds.push(id);
+    }
+
+    if (affectedIds.length > 0) {
+      this.emit('accountsChanged', affectedIds[0]);
+    }
+
+    return {
+      ok: true,
+      action,
+      affectedIds,
+      skippedIds,
+      accounts: this.listSummaries(),
+    };
+  }
+
+  /**
+   * 导出全矩阵编队与各账号策略配置备份包（可选是否包含敏感登录凭证）。
+   *
+   * @param {{ includeCredentials?: boolean }} [options] 导出选项
+   * @returns {object} tl-cli-matrix 格式备份对象
+   */
+  exportMatrix({ includeCredentials = false } = {}) {
+    const withCreds = Boolean(includeCredentials);
+    const accounts = Array.from(this.sessions.values(), (session) => {
+      const rec = session.toPersistedRecord();
+      return {
+        label: rec.label,
+        roleTag: rec.roleTag,
+        serverUrl: rec.serverUrl,
+        authType: rec.authType,
+        username: rec.username,
+        ...(withCreds
+          ? {
+              password: rec.password || '',
+              sessionToken: rec.sessionToken || '',
+            }
+          : {}),
+        autoConnect: rec.autoConnect,
+        autopilotEnabled: Boolean(session.controller.enabled),
+        yieldAutoResumeMinutes: rec.yieldAutoResumeMinutes,
+        prefs: session.getPrefs(),
+      };
+    });
+
+    return {
+      format: 'tl-cli-matrix',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      includeCredentials: withCreds,
+      accounts,
+    };
+  }
+
+  /**
+   * 导入全矩阵配置备份包：按 (serverUrl + username) 智能合并更新已有账号或自动新建缺失账号。
+   *
+   * @param {{ bundle?: object, mode?: 'merge' | 'create_only' }} [params] 导入参数
+   * @returns {{ ok: true, createdCount: number, updatedCount: number, skippedCount: number, skippedWithoutCredentials: Array<string>, updatedIds: Array<string>, accounts: Array<object> }}
+   */
+  importMatrix({ bundle, mode = 'merge' } = {}) {
+    if (!bundle || typeof bundle !== 'object' || bundle.format !== 'tl-cli-matrix') {
+      throw createHttpError(400, '无效的矩阵备份文件格式（需为 tl-cli-matrix）');
+    }
+    if (Number(bundle.version) > 1) {
+      throw createHttpError(400, `不支持的矩阵备份版本：${bundle.version}`);
+    }
+    if (!Array.isArray(bundle.accounts)) {
+      throw createHttpError(400, '矩阵备份缺少有效的 accounts 列表');
+    }
+    if (mode !== 'merge' && mode !== 'create_only') {
+      throw createHttpError(400, 'mode 仅支持 merge 或 create_only');
+    }
+
+    const existingByKey = new Map();
+    for (const session of this.sessions.values()) {
+      const key = `${normalizeServerUrl(session.config.serverUrl)}::${session.config.username.trim()}`;
+      if (!existingByKey.has(key)) {
+        existingByKey.set(key, session);
+      }
+    }
+
+    let createdCount = 0;
+    let updatedCount = 0;
+    let skippedCount = 0;
+    const skippedWithoutCredentials = [];
+    const updatedIds = [];
+
+    for (const entry of bundle.accounts) {
+      if (!entry || typeof entry !== 'object') continue;
+      const username = String(entry.username || '').trim();
+      if (!username) continue;
+
+      const serverUrl = normalizeServerUrl(entry.serverUrl);
+      const matchKey = `${serverUrl}::${username}`;
+      const existing = existingByKey.get(matchKey);
+
+      if (existing) {
+        if (mode === 'create_only') {
+          skippedCount += 1;
+          continue;
+        }
+        const patch = {
+          label: String(entry.label || '').trim() || existing.config.label,
+          roleTag: entry.roleTag === 'main' ? 'main' : 'alt',
+          autoConnect: entry.autoConnect !== undefined ? Boolean(entry.autoConnect) : existing.config.autoConnect,
+          yieldAutoResumeMinutes:
+            entry.yieldAutoResumeMinutes !== undefined
+              ? Math.max(0, Number(entry.yieldAutoResumeMinutes) || 0)
+              : existing.config.yieldAutoResumeMinutes,
+        };
+        const incomingAuth = entry.authType === 'session' ? 'session' : 'password';
+        const incomingPassword = typeof entry.password === 'string' ? entry.password : '';
+        const incomingToken = typeof entry.sessionToken === 'string' ? entry.sessionToken.trim() : '';
+        if (incomingAuth === 'password' && incomingPassword) {
+          patch.authType = 'password';
+          patch.password = incomingPassword;
+        } else if (incomingAuth === 'session' && incomingToken) {
+          patch.authType = 'session';
+          patch.sessionToken = incomingToken;
+        }
+
+        existing.updateAccountConfig(patch);
+        if (entry.prefs && typeof entry.prefs === 'object') {
+          existing.updateControllerConfig(entry.prefs, { preserveData: true });
+        }
+        updatedCount += 1;
+        updatedIds.push(existing.config.id);
+      } else {
+        const authType = entry.authType === 'session' ? 'session' : 'password';
+        const password = typeof entry.password === 'string' ? entry.password : '';
+        const sessionToken = typeof entry.sessionToken === 'string' ? entry.sessionToken.trim() : '';
+
+        if ((authType === 'password' && !password) || (authType === 'session' && !sessionToken)) {
+          skippedWithoutCredentials.push(entry.label || username);
+          continue;
+        }
+
+        const summary = this.createAccount({
+          label: String(entry.label || '').trim() || username,
+          roleTag: entry.roleTag === 'main' ? 'main' : 'alt',
+          serverUrl,
+          authType,
+          username,
+          password,
+          sessionToken,
+          autoConnect: Boolean(entry.autoConnect),
+          autopilotEnabled: Boolean(entry.autopilotEnabled),
+          yieldAutoResumeMinutes:
+            entry.yieldAutoResumeMinutes !== undefined && entry.yieldAutoResumeMinutes !== null
+              ? Math.max(0, Number(entry.yieldAutoResumeMinutes) || 0)
+              : DEFAULT_YIELD_AUTO_RESUME_MINUTES,
+        });
+        const createdSession = this.getSession(summary.id);
+        if (createdSession) {
+          existingByKey.set(matchKey, createdSession);
+          if (entry.prefs && typeof entry.prefs === 'object') {
+            createdSession.updateControllerConfig(entry.prefs, { preserveData: true });
+          }
+          updatedIds.push(summary.id);
+        }
+        createdCount += 1;
+      }
+    }
+
+    this.saveAccountsSync();
+    this.emit('accountsChanged');
+    return {
+      ok: true,
+      createdCount,
+      updatedCount,
+      skippedCount,
+      skippedWithoutCredentials,
+      updatedIds,
+      accounts: this.listSummaries(),
+    };
   }
 
   /**
