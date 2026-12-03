@@ -1,0 +1,151 @@
+/**
+ * 多账号矩阵后端 REST API 客户端（100% 对齐 Contract v1）。
+ */
+import { parseTagged } from '../utils/serializer.js';
+
+/**
+ * 执行 REST HTTP 请求并统一解包 Tagged JSON 与中文错误信息。
+ * @param {string} url 请求路径
+ * @param {RequestInit} [options] fetch 配置项
+ * @returns {Promise<any>} 响应体对象
+ */
+async function request(url, options = {}) {
+  const headers = {
+    ...(options.body != null ? { 'Content-Type': 'application/json' } : {}),
+    ...(options.headers || {}),
+  };
+
+  const response = await fetch(url, {
+    ...options,
+    headers,
+  });
+
+  const text = await response.text();
+  let data = null;
+  if (text) {
+    try {
+      data = parseTagged(text);
+    } catch {
+      data = { raw: text };
+    }
+  }
+
+  if (!response.ok) {
+    const message = data?.error || `请求失败（HTTP ${response.status}）`;
+    const err = new Error(message);
+    err.status = response.status;
+    err.data = data;
+    throw err;
+  }
+
+  return data;
+}
+
+/**
+ * 获取全部账号摘要列表。
+ * @returns {Promise<{ accounts: Array<object> }>}
+ */
+export function fetchAccounts() {
+  return request('/api/accounts');
+}
+
+/**
+ * 新增游戏账号实例。
+ * @param {object} payload 新增账号参数
+ * @returns {Promise<{ account: object }>}
+ */
+export function createAccount(payload) {
+  return request('/api/accounts', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * 更新账号配置或登录凭证（密码 / SessionToken / sessionJson）。
+ * @param {string} id 账号实例 ID
+ * @param {object} payload 局部更新字段
+ * @returns {Promise<{ account: object }>}
+ */
+export function updateAccount(id, payload) {
+  return request(`/api/accounts/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * 删除账号实例。
+ * @param {string} id 账号实例 ID
+ * @param {{ keepData?: boolean }} [options] 是否保留历史持久化数据
+ * @returns {Promise<{ ok: boolean }>}
+ */
+export function deleteAccount(id, options = {}) {
+  const qs = options.keepData ? '?keepData=true' : '';
+  return request(`/api/accounts/${encodeURIComponent(id)}${qs}`, {
+    method: 'DELETE',
+  });
+}
+
+/**
+ * 向指定账号下发连接、让位、托管或清理动作。
+ * @param {string} id 账号实例 ID
+ * @param {string} action 动作名（connect/disconnect/yield/resume/startAutopilot/pauseAutopilot 等）
+ * @param {object} [payload] 动作附加参数
+ * @returns {Promise<{ ok: boolean, account: object }>}
+ */
+export function sendAccountAction(id, action, payload = {}) {
+  return request(`/api/accounts/${encodeURIComponent(id)}/action`, {
+    method: 'POST',
+    body: JSON.stringify({ action, payload }),
+  });
+}
+
+/**
+ * 保存单个账号的 TLPanel 策略配置。
+ * @param {string} id 账号实例 ID
+ * @param {object} config 完整 prefs 对象
+ * @param {boolean} [preserveData=false] 是否保留历史统计数据
+ * @returns {Promise<{ ok: boolean, prefs: object }>}
+ */
+export function saveAccountConfig(id, config, preserveData = false) {
+  return request(`/api/accounts/${encodeURIComponent(id)}/config`, {
+    method: 'POST',
+    body: JSON.stringify({ config, preserveData }),
+  });
+}
+
+/**
+ * 将源账号的整份策略或指定模块配置批量克隆至多个目标账号。
+ * @param {{ sourceAccountId: string, targetAccountIds: string[], sections: string[] }} payload 克隆请求参数
+ * @returns {Promise<{ ok: boolean, updatedIds: string[] }>}
+ */
+export function cloneAccountConfig(payload) {
+  return request('/api/accounts/clone-config', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * 导出单个账号的全量配置、精简配置或日志文本。
+ * @param {string} id 账号实例 ID
+ * @param {'full'|'config'|'logs'} kind 导出类型
+ * @returns {Promise<{ data?: any, text?: string }>}
+ */
+export function exportAccountData(id, kind) {
+  return request(`/api/accounts/${encodeURIComponent(id)}/export?kind=${encodeURIComponent(kind)}`);
+}
+
+/**
+ * 导入配置与全量数据至单个账号。
+ * @param {string} id 账号实例 ID
+ * @param {{ config?: object, data?: object, logs?: Array<object>, preserveData?: boolean }} payload 导入数据
+ * @returns {Promise<{ ok: boolean }>}
+ */
+export function importAccountData(id, payload) {
+  return request(`/api/accounts/${encodeURIComponent(id)}/import`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}

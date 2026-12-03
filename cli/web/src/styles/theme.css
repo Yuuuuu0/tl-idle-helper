@@ -1,0 +1,242 @@
+/* ==========================================================================
+ * 天龙挂机助手 · 多账号矩阵指挥台
+ * 视觉体系：暗黑鎏金东方机能控制台（Obsidian Lacquer × Brushed Imperial Gold）
+ * ========================================================================== */
+
+:root {
+  --bg-canvas: #0d0e11;
+  --bg-elevated: #141519;
+  --bg-panel: #191b21;
+  --bg-card: #1d1f26;
+  --bg-card-hover: #23262f;
+  --bg-card-active: #24221d;
+
+  --border-subtle: rgba(255, 255, 255, 0.068);
+  --border-default: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --border-gold: rgba(226, 189, 107, 0.42);
+  --border-gold-soft: rgba(226, 189, 107, 0.2);
+
+  --text-primary: #f2f0ea;
+  --text-secondary: #a8a49b;
+  --text-muted: #706d66;
+
+  --gold: #e2bd6b;
+  --gold-bright: #f2d38a;
+  --gold-dim: #b49249;
+  --gold-soft: rgba(226, 189, 107, 0.13);
+  --gold-glow: rgba(226, 189, 107, 0.24);
+
+  --jade: #6ccb5f;
+  --jade-soft: rgba(108, 203, 95, 0.14);
+  --amber: #ffb454;
+  --amber-soft: rgba(255, 180, 84, 0.15);
+  --cinnabar: #ff8c98;
+  --cinnabar-strong: #ff6b7a;
+  --cinnabar-soft: rgba(255, 140, 152, 0.15);
+  --slate-muted: #8a8f9b;
+  --slate-soft: rgba(138, 143, 155, 0.14);
+
+  --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: 'Inter', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+  font-size: 13px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* 等宽数字对齐，确保每小时收益、战力、金币与倒计时稳定不抖动 */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1, 'cv05' 1;
+}
+
+/* 细粒度暗色滚动条 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(226, 189, 107, 0.42);
+}
+
+/* 呼吸态状态信标 */
+.status-beacon {
+  position: relative;
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.status-beacon--ok {
+  background: var(--jade);
+  box-shadow: 0 0 8px rgba(108, 203, 95, 0.65);
+}
+
+.status-beacon--ok::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(108, 203, 95, 0.55);
+  animation: beacon-pulse 2.2s var(--ease-out-expo) infinite;
+}
+
+.status-beacon--yield {
+  background: var(--amber);
+  box-shadow: 0 0 8px rgba(255, 180, 84, 0.65);
+}
+
+.status-beacon--yield::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 180, 84, 0.55);
+  animation: beacon-pulse 1.8s var(--ease-out-expo) infinite;
+}
+
+.status-beacon--warn {
+  background: var(--amber);
+}
+
+.status-beacon--err {
+  background: var(--cinnabar-strong);
+  box-shadow: 0 0 8px rgba(255, 107, 122, 0.55);
+}
+
+.status-beacon--muted {
+  background: var(--slate-muted);
+}
+
+@keyframes beacon-pulse {
+  0% {
+    transform: scale(0.85);
+    opacity: 0.9;
+  }
+  70%,
+  100% {
+    transform: scale(1.9);
+    opacity: 0;
+  }
+}
+
+.icon-spin {
+  animation: spin-smooth 1.15s linear infinite;
+}
+
+@keyframes spin-smooth {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Ant Design Vue 暗黑鎏金精细调优 */
+.ant-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: all 0.18s var(--ease-out-expo);
+}
+
+.ant-btn-primary:not(:disabled) {
+  color: #1c1504 !important;
+  font-weight: 600;
+  box-shadow: 0 2px 12px rgba(226, 189, 107, 0.18);
+}
+
+.ant-btn-primary:not(:disabled):hover {
+  box-shadow: 0 4px 18px rgba(226, 189, 107, 0.3);
+}
+
+.ant-modal .ant-modal-content {
+  background: #181a20 !important;
+  border: 1px solid var(--border-default);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+}
+
+.ant-modal .ant-modal-header {
+  background: transparent !important;
+  border-bottom: 1px solid var(--border-subtle);
+  padding-bottom: 14px;
+  margin-bottom: 18px;
+}
+
+.ant-modal .ant-modal-title {
+  color: var(--text-primary);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.ant-modal .ant-modal-footer {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 14px;
+  margin-top: 18px;
+}
+
+.ant-segmented {
+  background: rgba(13, 14, 17, 0.8) !important;
+  border: 1px solid var(--border-subtle);
+  padding: 2px;
+}
+
+.ant-segmented .ant-segmented-item-selected {
+  background: rgba(226, 189, 107, 0.16) !important;
+  color: var(--gold-bright) !important;
+}
+
+.ant-popover .ant-popover-inner {
+  background: #1f222a !important;
+  border: 1px solid var(--border-default);
+}
+
+.ant-tooltip .ant-tooltip-inner {
+  background: #232630 !important;
+  border: 1px solid var(--border-default);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status-beacon::after,
+  .icon-spin {
+    animation: none !important;
+  }
+}
