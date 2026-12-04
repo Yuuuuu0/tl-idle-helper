@@ -1,67 +1,157 @@
-# TL挂机助手
+# TL挂机助手 · 纯 CLI 多账号无头托管矩阵
 
-网页游戏「天龙八部挂机版」（`jayczee.top` 的 tl、tl2、tl3 站点）的 Tampermonkey 托管脚本。它在游戏页面里加一个面板，按你勾选的策略自动处理日常、挂机、成长、装备、宝石、珍兽、商会等操作，受金币和经验预算约束。
+面向网页游戏「天龙八部挂机版」（`tl.jayczee.top` / `tl2.jayczee.top:11212` / `tl3.jayczee.top:11212`）的**纯 CLI 多账号无头（Headless）托管系统**与 **Web 矩阵控制台**。
 
-**安装：[从 GitHub 安装](https://raw.githubusercontent.com/YatsukiRenka/tl-idle-helper/main/tl-autopilot.user.js) · [从 Greasy Fork 安装](https://greasyfork.org/zh-CN/scripts/606230)**
+本项目无需启动 Chromium 或任何浏览器进程，直接以纯 Node.js 三通道 WebSocket 协议并发运行多个账号，并在独立的 `node:vm` 沙箱中动态加载上游 [YatsukiRenka/tl-idle-helper](https://github.com/YatsukiRenka/tl-idle-helper) 的核心挂机策略脚本 `tl-autopilot.user.js`——既不重复造轮子，又可随时在控制台一键热更新上游最新策略。
 
-两处发布的是同一份脚本，之后的更新跟随安装来源。配置保存在浏览器本地，重装或更新脚本不会丢失。
+---
 
-## 三步上手
+## 核心特性
 
-1. 安装浏览器扩展 [Tampermonkey](https://www.tampermonkey.net/)。Chrome 和 Edge 还需要在扩展管理页打开“开发者模式”，否则 Tampermonkey 不能运行脚本。
-2. 点上面任一安装链接。GitHub 链接会打开 Tampermonkey 的安装页面，点“安装”；Greasy Fork 在脚本页面点“安装此脚本”。
-3. 刷新游戏页面，点右上角状态条的 ▶ 开始托管，点 ⚙ 打开设置调整策略。
+- **纯无头低开销多开**：每个账号运行在独立 `node:vm` 上下文与独立持久化目录，无需浏览器即可在普通 Linux VPS 上 7×24 小时并发托管十余个大号/小号，零界面渲染常驻开销。
+- **动态脚本与一键无感热更新**：仓库本身不耦合上游脚本副本，运行期脚本保存在 `cli/data/tl-autopilot.user.js`：
+  - 全新环境首次启动自动通过默认加速通道（`v4.gh-proxy.org` → `jsDelivr CDN` → `GitHub Raw`）下载并校验落盘；
+  - 控制台顶栏提供 **「更新脚本」** 入口，支持自定义加速/镜像源、在线版本对比、写前双份语法编译校验、旧版自动备份（`.bak`）与一键回滚；
+  - 更新完成后自动对全部在线账号执行无感热重载，**不断开游戏连接、不中断当前挂机托管**。
+- **过夜断线自动重连与自动恢复托管**：
+  - 内置建连后登录握手超时强杀、WS 协议层 Ping/Pong 心跳探测半开僵尸连接、服务端临时维护/限流拒登退避重试与随机抖动退避；
+  - 持久化每个账号的托管意愿（`断线/重启自动托管`），服务重启、网络闪断或超时自暂停后自动重连并恢复挂机；同时严格尊重用户手动暂停与「阵亡次数达到策略限制」等安全策略暂停，避免误恢复；
+  - 启动自动连接内置错峰调度，避免多账号同毫秒冲击登录。
+- **大号 OAuth + 小号账密全支持**：
+  - 小号支持账密直连；
+  - 主账号支持粘贴浏览器 `game_session` JSON（控制台内置一键复制 F12 提取命令，自动解析 `username` 与 `sessionToken`）。
+- **4001 防互顶让位机制**：在浏览器手动登录正在挂机的账号时，CLI 收到 `4001` 会立即让位暂停绝不反顶；默认 `15 分钟`后自动尝试接回（可按账号自定义分钟数或设为仅手动），也可随时点击主动让位或立即接管。
+- **矩阵级效率工具**：
+  - 顶栏全局聚合在线/托管数及每小时总经验、总净金、棉布/秘银碎片产能；
+  - 侧栏支持一键全矩阵或按筛选子集批量启停托管、连接、让位、断开；
+  - 支持将源账号策略按分组（如挂机日常、商会交易、出售补药、宝石工艺等）或全量一键克隆至多个小号，轻松组建小号供养大号产销闭环；
+  - 支持全矩阵配置备份导出（可选脱敏或含登录凭证）与单账号纯策略配置导入导出（不含历史统计与日志，与原版油猴配置互通）；
+  - 管理端 WebSocket 启用 `perMessageDeflate` 压缩、同区服共享静态表缓存与动态字段差量推送，跨公网 SSH 隧道切号响应流畅。
 
-## 功能
+---
 
-- **挂机日常**：自动或智能选图挂机、自动预约招式、秦皇地宫自动组队；珍珑棋局、伪宋军领地、熊林、新三环、宵小入侵、比武天梯、天灵丹、在线抽奖、福彩。
-- **成长装备**：升级人物和心法，按评分自动换装并实测核对，装备方案一键切换，装备推荐，暗器养成。
-- **实战评分**：按实测拟合的伤害公式计算“输出 × 生存”，兼容九个门派；背包、仓库、商会、装备详情和人物面板都显示评分。
-- **珍兽**：自动出战、孵蛋筛选、鉴定、放生、繁殖和喂养。
-- **宝石工艺**：宝石打孔、镶嵌、合成、雕琢；铁匠、神器冶炼与打造；裁缝与御赐套装。
-- **出售补药与预算**：装备回收、自动存仓、按实测掉血选药补药，每日金币和经验额度。
-- **商会交易**：战斗中查询，自动上架、采购和领取。
-- **便利性**：背包仓库整组存取与筛选、快捷出售、商会全页排序、工坊一键放入、珍兽升到 30 级。
-- **统计与恢复**：经验、金币、碎片的每小时统计和 24 小时曲线；断线或服务器无回应时自动恢复；更新提醒；伪装。
+## 目录结构
 
-## 注意
+```text
+.
+├── cli/
+│   ├── src/                    # 纯 CLI 无头多账号后端（Node.js ESM，仅依赖 ws）
+│   │   ├── index.mjs           # CLI 入口、冷启动脚本自动下载与优雅退出刷盘
+│   │   ├── game-client.mjs     # 三通道（主通道 + battle + messages）WS 客户端与心跳/重连
+│   │   ├── account-session.mjs # 单账号隔离 VM 会话、4001 让位状态机、看门狗自愈与热重载
+│   │   ├── account-manager.mjs # 多账号管理、错峰连接、批量操作、策略克隆与矩阵备份
+│   │   ├── runtime-loader.mjs  # 挂机脚本元数据解析、语法校验、无头 VM 与浏览器内核切片
+│   │   ├── script-updater.mjs  # 上游脚本在线检查、加速链回退、自动备份与回滚
+│   │   ├── character-store.mjs # 角色属性、装备、背包与战斗快照状态仓库
+│   │   ├── server.mjs          # 本地 HTTP REST + /api/ws 实时推送 + 静态控制台托管
+│   │   ├── storage.mjs         # 单账号隔离 FileLocalStorage 与日志库
+│   │   └── serializer.mjs      # 支持嵌套 Map/Set 的 Tagged JSON 序列化
+│   ├── test/                   # 后端端到端协议、保活自愈、API 与脚本热更新测试
+│   ├── web/                    # Vue 3 + Ant Design Vue 多账号矩阵控制台源码与单测
+│   └── data/                   # 运行期数据目录（已 gitignore：accounts.json、各号配置日志与 tl-autopilot.user.js）
+└── LICENSE
+```
 
-- 每个页面只能运行一个托管脚本。已有其他托管脚本运行时，TL挂机助手会显示红色提示并保持不启动，请在 Tampermonkey 里只保留一个。
-- 支持 `tl.jayczee.top:1212`、`tl2.jayczee.top:11212`、`tl3.jayczee.top:11212`，配置按站点分别保存。
+---
 
-## 文档
+## 快速开始
 
-详细说明在 [Wiki](https://github.com/YatsukiRenka/tl-idle-helper/wiki)，按设置面板的分组分页：
+### 环境要求
 
-| 想了解 | 页面 |
-| --- | --- |
-| 安装、状态条、设置窗口、更新、常见提示 | [安装与使用](https://github.com/YatsukiRenka/tl-idle-helper/wiki/安装与使用) |
-| 选图挂机、自动预约招式、秦皇地宫组队、日常活动、新三环、宵小入侵、天灵丹、在线抽奖、苏州仙人赐福、福彩、比武天梯 | [挂机日常](https://github.com/YatsukiRenka/tl-idle-helper/wiki/挂机日常) |
-| 升级人物与心法、自动换装与实测核对、装备方案、装备推荐、暗器 | [成长装备](https://github.com/YatsukiRenka/tl-idle-helper/wiki/成长装备) |
-| 实战评分的算法、生存权重、参照怪物、计算公式 | [评分](https://github.com/YatsukiRenka/tl-idle-helper/wiki/评分) |
-| 出战、孵蛋筛选、鉴定、放生、繁殖 | [珍兽](https://github.com/YatsukiRenka/tl-idle-helper/wiki/珍兽) |
-| 宝石、铁匠与神器、裁缝与御赐套装 | [宝石工艺](https://github.com/YatsukiRenka/tl-idle-helper/wiki/宝石工艺) |
-| 装备回收、自动存仓、补药、预算 | [出售补药与预算](https://github.com/YatsukiRenka/tl-idle-helper/wiki/出售补药与预算) |
-| 自动上架、采购、领取与到期 | [商会交易](https://github.com/YatsukiRenka/tl-idle-helper/wiki/商会交易) |
-| 背包仓库存取与筛选、评分显示、商会排序、工坊放料 | [便利性](https://github.com/YatsukiRenka/tl-idle-helper/wiki/便利性) |
-| 状态、统计、日志、更新提醒、按角色存配置、断线恢复、配置导入导出、伪装 | [概览与系统](https://github.com/YatsukiRenka/tl-idle-helper/wiki/概览与系统) |
-| 收集战斗数据、帮助校准评分的独立脚本 | [战斗数据记录器](https://github.com/YatsukiRenka/tl-idle-helper/wiki/战斗数据记录器) |
+- **Node.js** `>= 22.0.0`
 
-每个版本的更新内容见 [Releases](https://github.com/YatsukiRenka/tl-idle-helper/releases)。
+### 1. 安装依赖并构建控制台
 
-## 致谢
+```bash
+cd cli
+npm install
+npm --prefix web install
+npm run build:web
+```
 
-本脚本建立在两位作者的工作之上：
+### 2. 启动托管服务
 
-- **[doai](https://greasyfork.org/users/1663189-doai)**：原作 [天龙八部挂机版 · 完整托管助手](https://greasyfork.org/scripts/604931)。本脚本以它的 0.1.5 版为基础，整体架构（策略、运行时、面板）以及日常、挂机、成长、装备回收、宝石、铁匠、裁缝、补药、预算、断线恢复等基础功能都来自原作。
-- **[JimChan](https://greasyfork.org/users/1194127-jimchan)**：[完整托管助手（衍生版）](https://greasyfork.org/scripts/605228)（0.2.0，MIT 许可）。本脚本采用了它的四项功能：按缺口智能用药、额度填 0 表示不限、显示技能升级受阻原因、装备评分显示。
+```bash
+cd cli
+npm start
+```
 
-在此基础上，本脚本增加了实战评分、仓库、比武天梯、暗器、珍兽、商会评分排序等功能。
+首次启动若 `cli/data/tl-autopilot.user.js` 不存在，服务会自动通过默认加速通道下载最新上游脚本并完成校验，随后在 `http://127.0.0.1:3210` 启动控制台。
 
-## 反馈
+支持以下命令行参数与环境变量：
 
-有功能需求或 bug 反馈，请提 [issue](https://github.com/YatsukiRenka/tl-idle-helper/issues)，也可以在 [linux.do 的帖子](https://linux.do/t/topic/3152986/169)下回复。欢迎提交 PR。
+| 参数 | 环境变量 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `--host <地址>` | `HOST` | `127.0.0.1` | 监听地址（默认仅本机回环，不对外暴露公网端口） |
+| `--port <端口>` | `PORT` | `3210` | 监听端口 |
+| `--data-dir <目录>` | - | `./data` | 账号配置、日志与运行期挂机脚本存放目录 |
+| `--script-url <链接>` | `SCRIPT_URL` | `v4.gh-proxy.org` 加速链 | 首次启动自动下载挂机脚本的上游链接 |
+| `--no-auto-connect` | - | `false` | 启动时不自动连接已勾选自动连接的账号 |
 
-## 许可证
+---
 
-本仓库以 [MIT 许可](https://github.com/YatsukiRenka/tl-idle-helper/blob/main/LICENSE) 发布。
+## Linux 云服务器（VPS）长期部署
+
+建议使用 `systemd` 守护常驻运行（示例假设代码位于 `/opt/tl-idle-helper`）：
+
+```ini
+# /etc/systemd/system/tl-idle-helper.service
+[Unit]
+Description=TL Idle Helper Headless CLI Multi-Account Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/tl-idle-helper/cli
+ExecStart=/usr/bin/node /opt/tl-idle-helper/cli/src/index.mjs --host 127.0.0.1 --port 3210
+Restart=always
+RestartSec=5
+Environment=NODE_ENV=production
+
+[Install]
+WantedBy=multi-user.target
+```
+
+启用并启动服务：
+
+```bash
+systemctl daemon-reload
+systemctl enable --now tl-idle-helper.service
+systemctl status tl-idle-helper.service
+```
+
+需要管理账号、调整策略或更新脚本时，在本机建立 SSH 本地端口转发：
+
+```bash
+ssh -N -L 3210:127.0.0.1:3210 root@你的服务器IP
+```
+
+然后在本机浏览器打开 `http://127.0.0.1:3210` 即可进入多账号矩阵控制台。关闭浏览器页面或断开 SSH 隧道不影响服务器后台持续挂机。
+
+更多账号接入、大小号商会供养配置、4001 让位与脚本更新说明，请查阅 [cli/README.md](cli/README.md)。
+
+---
+
+## 运行测试
+
+```bash
+# 后端协议、看门狗自愈、API 与脚本热更新测试
+npm --prefix cli test
+
+# 前端核心代理与同步单测
+npm --prefix cli/web test
+```
+
+> 首次在全新克隆目录运行后端测试时，测试前置钩子会自动检查并将最新挂机脚本缓存至 `cli/data/tl-autopilot.user.js`。
+
+---
+
+## 致谢与许可
+
+本项目无头托管运行时加载的核心游戏挂机策略、实战评分与配置面板代码来自上游开源项目：
+
+- **[YatsukiRenka/tl-idle-helper](https://github.com/YatsukiRenka/tl-idle-helper)**：核心挂机策略脚本 `tl-autopilot.user.js` 及持续维护；
+- **[doai](https://greasyfork.org/users/1663189-doai)** 与 **[JimChan](https://greasyfork.org/users/1194127-jimchan)**：上游原版托管助手架构与评分基础工作。
+
+本仓库以 [MIT 许可](LICENSE) 发布。
