@@ -13,6 +13,7 @@ import TlPanelStage from './components/TlPanelStage.vue';
 import AccountFormModal from './components/AccountFormModal.vue';
 import CloneConfigModal from './components/CloneConfigModal.vue';
 import MatrixBackupModal from './components/MatrixBackupModal.vue';
+import ScriptUpdateModal from './components/ScriptUpdateModal.vue';
 
 /** Ant Design Vue 暗黑鎏金主题配置（显式指定亮金实心底深色文字与深底选中亮金文字，确保高对比度） */
 const antdTheme = {
@@ -86,6 +87,7 @@ const {
 
 const sidebarFilter = ref('all');
 const backupModalOpen = ref(false);
+const scriptModalOpen = ref(false);
 
 // 新增 / 编辑账号弹窗状态（按 ID 实时关联最新账号摘要，防止回填陈旧快照）
 const accountModalOpen = ref(false);
@@ -158,6 +160,7 @@ async function handleCloneSubmit(payload) {
         @open-create="openCreateModal"
         @open-clone="openCloneModal()"
         @open-backup="backupModalOpen = true"
+        @open-script-update="scriptModalOpen = true"
         @quick-filter="sidebarFilter = $event"
       />
 
@@ -215,6 +218,11 @@ async function handleCloneSubmit(payload) {
         :account-count="accounts.length"
         @export-matrix="handleExportMatrix"
         @import-matrix="({ bundle, mode }) => handleImportMatrix(bundle, mode)"
+      />
+
+      <ScriptUpdateModal
+        v-model:open="scriptModalOpen"
+        @updated="refreshAccounts({ silent: true })"
       />
     </div>
   </a-config-provider>

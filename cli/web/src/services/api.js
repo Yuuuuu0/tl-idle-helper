@@ -184,3 +184,46 @@ export function importMatrixBundle(bundle, mode = 'merge') {
     body: JSON.stringify({ bundle, mode }),
   });
 }
+
+/**
+ * 查询本地挂机脚本 tl-autopilot.user.js 的当前版本、文件状态与历史备份信息。
+ * @returns {Promise<object>} 脚本状态摘要
+ */
+export function fetchScriptStatus() {
+  return request('/api/script/status');
+}
+
+/**
+ * 在线检查上游仓库的挂机脚本最新版本与差异（不修改本地文件）。
+ * @param {{ sourceUrl?: string }} [payload] 可选自定义上游链接
+ * @returns {Promise<object>} 检查结果
+ */
+export function checkScriptUpdate(payload = {}) {
+  return request('/api/script/check', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * 下载并校验上游挂机脚本，自动备份旧版并无感热重载全部运行中的账号。
+ * @param {{ sourceUrl?: string, force?: boolean }} [payload] 更新选项
+ * @returns {Promise<object>} 更新与热重载结果
+ */
+export function applyScriptUpdate(payload = {}) {
+  return request('/api/script/update', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * 将本地挂机脚本回滚至最近一次更新前保存的备份版本并热重载。
+ * @returns {Promise<object>} 回滚结果
+ */
+export function rollbackScriptUpdate() {
+  return request('/api/script/rollback', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}

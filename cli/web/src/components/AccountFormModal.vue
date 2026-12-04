@@ -102,7 +102,10 @@ function hydrateForm() {
     form.sessionToken = '';
     form.sessionJson = '';
     form.autoConnect = acc.autoConnect !== false;
-    form.autopilotEnabled = Boolean(acc.autopilotEnabled);
+    form.autopilotEnabled =
+      acc.autoResumeAutopilot !== undefined
+        ? Boolean(acc.autoResumeAutopilot)
+        : Boolean(acc.autopilotEnabled);
     const parsedMinutes = Number(acc.yieldAutoResumeMinutes);
     form.yieldAutoResumeMinutes = Number.isFinite(parsedMinutes)
       ? Math.max(0, parsedMinutes)
@@ -246,6 +249,7 @@ async function handleOk() {
       authType: form.authType,
       username,
       autoConnect: Boolean(form.autoConnect),
+      autopilotEnabled: Boolean(form.autopilotEnabled),
       yieldAutoResumeMinutes: Math.max(0, Number(form.yieldAutoResumeMinutes) || 0),
     };
     if (form.authType === 'password' && password) {
@@ -434,15 +438,19 @@ async function handleOk() {
             <a-switch v-model:checked="form.autoConnect" />
           </div>
 
-          <div v-if="!isEditMode" class="switch-row">
+          <div class="switch-row">
             <div class="switch-copy">
-              <strong>连接后自动托管</strong>
-              <span>进入角色后立即开启自动挂机策略</span>
+              <strong>{{ isEditMode ? '断线/重启自动托管' : '连接后自动托管' }}</strong>
+              <span>{{
+                isEditMode
+                  ? '断线重连或服务重启后自动重新开始挂机托管'
+                  : '进入角色后自动开启托管并支持断线自恢复'
+              }}</span>
             </div>
             <a-switch v-model:checked="form.autopilotEnabled" />
           </div>
 
-          <div v-else class="switch-row">
+          <div v-if="isEditMode" class="switch-row switch-row--full">
             <div class="switch-copy">
               <strong>保存后立即重连</strong>
               <span>更新凭证或退出让位态后立即重新连接游戏</span>
@@ -610,6 +618,10 @@ async function handleOk() {
   border-radius: 8px;
   background: rgba(12, 13, 17, 0.56);
   border: 1px solid var(--border-subtle);
+}
+
+.switch-row--full {
+  grid-column: 1 / -1;
 }
 
 .switch-copy {

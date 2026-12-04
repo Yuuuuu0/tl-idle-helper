@@ -14,6 +14,7 @@ import {
   Layers,
   Loader2,
   Plus,
+  RefreshCw,
   Sparkles,
   Wifi,
   WifiOff,
@@ -40,7 +41,7 @@ const props = defineProps({
   },
 });
 
-const emit = defineEmits(['open-create', 'open-clone', 'open-backup', 'quick-filter']);
+const emit = defineEmits(['open-create', 'open-clone', 'open-backup', 'open-script-update', 'quick-filter']);
 
 const wsMeta = computed(() => {
   if (props.wsStatus === 'connected') {
@@ -172,6 +173,12 @@ const netGoldTooltip = computed(() => {
 
     <!-- 右侧矩阵级主操作按钮 -->
     <div class="header-actions">
+      <a-tooltip title="从上游 GitHub 手动检查并更新 tl-autopilot.user.js 挂机脚本（无感热重载不断线）">
+        <a-button @click="emit('open-script-update')">
+          <RefreshCw :size="14" />
+          <span>更新脚本</span>
+        </a-button>
+      </a-tooltip>
       <a-tooltip title="导出全矩阵编队与策略备份，或从备份文件批量恢复">
         <a-button @click="emit('open-backup')">
           <FolderArchive :size="14" />
