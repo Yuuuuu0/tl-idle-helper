@@ -6,6 +6,29 @@ const DEFAULT_SERVER_URL = 'https://tl2.jayczee.top:11212';
 const CHROME_USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
+/** 明确的永久性凭证失效关键词（命中时停止盲目重试，提示用户修改密码或更新 SessionToken） */
+const PERMANENT_AUTH_ERROR_RE =
+  /密码错误|账号不存在|用户不存在|用户名或密码|封禁|冻结|禁用|已失效|过期|无效的?会话|无效的?凭证|无效的?token|session.*(invalid|expired)|invalid.*(token|credential|password)|unauthoriz|no_role|未创建角色/i;
+
+/** 明确的临时性服务端故障关键词（服务器重启/维护/限流/超时等，应退避重连而非锁死 auth_failed） */
+const TRANSIENT_LOGIN_ERROR_RE =
+  /维护|重启|繁忙|超时|频繁|稍后|不可用|连接失败|内部错误|数据库|网络|timeout|busy|too many|rate|restart|mainten|unavailable|internal/i;
+
+/**
+ * 判定 LOGIN_RESPONSE / LOGIN_FAILED 报错是否属于可自动退避重试的临时性故障。
+ *
+ * @param {string} authType 认证方式（password 或 session）
+ * @param {string} reason 服务端返回的错误文案
+ * @returns {boolean} true 表示应自动退避重试，false 表示永久认证失效
+ */
+export function isTransientLoginError(authType, reason) {
+  const text = String(reason || '').trim();
+  if (!text) return authType === 'password';
+  if (PERMANENT_AUTH_ERROR_RE.test(text)) return false;
+  if (TRANSIENT_LOGIN_ERROR_RE.test(text)) return true;
+  return false;
+}
+
 /**
  * 默认战斗增量帧还原函数（与 tl2_shared.js rc() 和 TLPolicy.applyBattleDelta 保持一致）。
  *
@@ -139,6 +162,20 @@ class BridgeSocketAdapter {
   }
 
   /**
+   * 清理旧 VM 运行时挂载在适配器上的监听器与 send/onmessage 包装（供脚本热重载或全量导入重建 VM 时调用）。
+   */
+  resetHooks() {
+    this._listeners.clear();
+    if (Object.prototype.hasOwnProperty.call(this, 'onmessage')) {
+      delete this.onmessage;
+    }
+    this._onmessage = null;
+    if (Object.prototype.hasOwnProperty.call(this, 'send')) {
+      delete this.send;
+    }
+  }
+
+  /**
    * 向已注册的监听器派发事件。
    *
    * @param {string} type 事件类型
@@ -171,9 +208,12 @@ export class GameClient extends EventEmitter {
    * @param {import('./character-store.mjs').CharacterStore} options.characterStore 角色状态仓库
    * @param {Function} [options.applyBattleDelta] 战斗增量帧还原函数
    * @param {number} [options.reconnectBaseMs=3000] 断线重连初始退避毫秒
-   * @param {number} [options.reconnectMaxMs=15000] 断线重连最大退避毫秒
-   * @param {number} [options.connectTimeoutMs=15000] 建连超时毫秒
+   * @param {number} [options.reconnectMaxMs=30000] 断线重连最大退避毫秒
+   * @param {number} [options.connectTimeoutMs=15000] TCP/WS 建连超时毫秒
+   * @param {number} [options.loginTimeoutMs=20000] 建连后等待 ENTER_GAME_RESPONSE 登录握手超时毫秒
    * @param {number} [options.channelTimeoutMs=15000] 子通道握手超时毫秒
+   * @param {number} [options.heartbeatIntervalMs=25000] WS 协议层 Ping 心跳检测周期毫秒（0 表示禁用）
+   * @param {number} [options.heartbeatTimeoutMs=10000] Ping 后等待 Pong/消息响应的超时毫秒
    */
   constructor({
     serverUrl = DEFAULT_SERVER_URL,
@@ -181,9 +221,12 @@ export class GameClient extends EventEmitter {
     characterStore,
     applyBattleDelta = defaultApplyBattleDelta,
     reconnectBaseMs = 3000,
-    reconnectMaxMs = 15000,
+    reconnectMaxMs = 30000,
     connectTimeoutMs = 15000,
+    loginTimeoutMs = 20000,
     channelTimeoutMs = 15000,
+    heartbeatIntervalMs = 25000,
+    heartbeatTimeoutMs = 10000,
   }) {
     super();
     this.serverUrl = serverUrl || DEFAULT_SERVER_URL;
@@ -198,7 +241,10 @@ export class GameClient extends EventEmitter {
     this.reconnectBaseMs = reconnectBaseMs;
     this.reconnectMaxMs = reconnectMaxMs;
     this.connectTimeoutMs = connectTimeoutMs;
+    this.loginTimeoutMs = loginTimeoutMs;
     this.channelTimeoutMs = channelTimeoutMs;
+    this.heartbeatIntervalMs = heartbeatIntervalMs;
+    this.heartbeatTimeoutMs = heartbeatTimeoutMs;
 
     this.ws = null;
     this.socketAdapter = null;
@@ -213,6 +259,10 @@ export class GameClient extends EventEmitter {
     this._manualMode = 'disconnected';
     this._reconnectTimer = null;
     this._connectTimer = null;
+    this._handshakeTimer = null;
+    this._heartbeatTimer = null;
+    this._heartbeatTimeoutTimer = null;
+    this._lastActivityAt = 0;
     this._reconnectAttempts = 0;
     this._disposed = false;
 
@@ -330,9 +380,9 @@ export class GameClient extends EventEmitter {
     this._connectTimer = setTimeout(() => {
       if (this.ws === ws && ws.readyState !== WebSocket.OPEN) {
         try {
-          ws.close();
+          ws.terminate();
         } catch {
-          // 忽略超时关闭异常
+          // 忽略超时强制断开异常
         }
       }
     }, this.connectTimeoutMs);
@@ -344,14 +394,22 @@ export class GameClient extends EventEmitter {
         clearTimeout(this._connectTimer);
         this._connectTimer = null;
       }
-      this._reconnectAttempts = 0;
+      this._lastActivityAt = Date.now();
+      this._startHandshakeTimer(ws);
+      this._startHeartbeat(ws);
       this.emit('socketOpen', adapter);
       adapter._dispatch('open', {});
       this._sendLogin();
     });
 
+    ws.on('pong', () => {
+      if (this.ws !== ws) return;
+      this._markActivity();
+    });
+
     ws.on('message', (raw) => {
       if (this.ws !== ws) return;
+      this._markActivity();
       const text = typeof raw === 'string' ? raw : raw.toString('utf8');
       let packet;
       try {
@@ -590,7 +648,7 @@ export class GameClient extends EventEmitter {
     switch (type) {
       case 'LOGIN_RESPONSE': {
         if (!success) {
-          this._handleAuthFailure(message || '登录认证失败');
+          this._handleLoginRejection(message || '登录认证失败');
           return;
         }
         if (data?.sessionToken) {
@@ -606,17 +664,21 @@ export class GameClient extends EventEmitter {
       }
 
       case 'LOGIN_FAILED': {
-        this._handleAuthFailure(message || '登录认证失败');
+        this._handleLoginRejection(message || '登录认证失败');
         return;
       }
 
       case 'ENTER_GAME_RESPONSE': {
         if (success && data?.role?.id != null) {
+          this._clearHandshakeTimer();
+          this._reconnectAttempts = 0;
           this.localRoleId = String(data.role.id);
           store.setCharacterData(data);
           this.send('GET_ARTIFACT_SKILLS', {});
           this._setState('online', '');
           this.emit('online', data);
+        } else if (success === false) {
+          this._handleLoginRejection(message || '进入角色失败');
         }
         return;
       }
@@ -776,6 +838,129 @@ export class GameClient extends EventEmitter {
   }
 
   /**
+   * 标记当前主通道刚收到有效流量或 Pong，取消本次心跳超时计时。
+   */
+  _markActivity() {
+    this._lastActivityAt = Date.now();
+    if (this._heartbeatTimeoutTimer) {
+      clearTimeout(this._heartbeatTimeoutTimer);
+      this._heartbeatTimeoutTimer = null;
+    }
+  }
+
+  /**
+   * 建连成功后启动登录握手超时监控：若规定时间内未完成 LOGIN -> ENTER_GAME_RESPONSE 则强杀僵尸连接触发重连。
+   *
+   * @param {WebSocket} ws 当前主通道 socket
+   */
+  _startHandshakeTimer(ws) {
+    this._clearHandshakeTimer();
+    if (!(this.loginTimeoutMs > 0)) return;
+    this._handshakeTimer = setTimeout(() => {
+      this._handshakeTimer = null;
+      if (this.ws === ws && this.connectionState !== 'online' && !this._manualMode && !this._disposed) {
+        this.connectionError = '登录进入角色握手超时，准备自动重连';
+        try {
+          ws.terminate();
+        } catch {
+          // 忽略强制断连异常
+        }
+      }
+    }, this.loginTimeoutMs);
+    this._handshakeTimer.unref?.();
+  }
+
+  /**
+   * 清理登录握手超时监控定时器。
+   */
+  _clearHandshakeTimer() {
+    if (this._handshakeTimer) {
+      clearTimeout(this._handshakeTimer);
+      this._handshakeTimer = null;
+    }
+  }
+
+  /**
+   * 启动 WebSocket 协议层 Ping/Pong 心跳保活，自动探测并断开静默半开僵尸连接。
+   *
+   * @param {WebSocket} ws 当前主通道 socket
+   */
+  _startHeartbeat(ws) {
+    this._stopHeartbeat();
+    if (!(this.heartbeatIntervalMs > 0)) return;
+    this._heartbeatTimer = setInterval(() => {
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN || this._disposed || this._manualMode) {
+        this._stopHeartbeat();
+        return;
+      }
+      if (Date.now() - this._lastActivityAt < this.heartbeatIntervalMs) {
+        return;
+      }
+      if (this._heartbeatTimeoutTimer) return;
+      try {
+        ws.ping();
+      } catch {
+        try {
+          ws.terminate();
+        } catch {
+          // 忽略终止异常
+        }
+        return;
+      }
+      this._heartbeatTimeoutTimer = setTimeout(() => {
+        this._heartbeatTimeoutTimer = null;
+        if (this.ws === ws && !this._disposed && !this._manualMode) {
+          this.connectionError = '连接心跳超时（检测到半开僵死连接），正在自动重连';
+          try {
+            ws.terminate();
+          } catch {
+            // 忽略终止异常
+          }
+        }
+      }, this.heartbeatTimeoutMs);
+      this._heartbeatTimeoutTimer.unref?.();
+    }, this.heartbeatIntervalMs);
+    this._heartbeatTimer.unref?.();
+  }
+
+  /**
+   * 停止心跳保活定时器。
+   */
+  _stopHeartbeat() {
+    if (this._heartbeatTimer) {
+      clearInterval(this._heartbeatTimer);
+      this._heartbeatTimer = null;
+    }
+    if (this._heartbeatTimeoutTimer) {
+      clearTimeout(this._heartbeatTimeoutTimer);
+      this._heartbeatTimeoutTimer = null;
+    }
+  }
+
+  /**
+   * 分类处理登录拒登：临时性服务重启/繁忙/限流走退避重连，明确凭证失效才进入 auth_failed。
+   *
+   * @param {string} reason 拒登原因
+   */
+  _handleLoginRejection(reason) {
+    if (isTransientLoginError(this.auth.authType, reason)) {
+      this._clearHandshakeTimer();
+      this._stopHeartbeat();
+      this.connectionError = `服务端临时拒登（${reason}），等待自动重连`;
+      const ws = this.ws;
+      if (ws) {
+        try {
+          ws.terminate();
+        } catch {
+          // 忽略终止异常
+        }
+      }
+      return;
+    }
+    this._handleAuthFailure(reason);
+  }
+
+  /**
    * 标记登录认证失败，立即断开连接并不再自动重连。
    *
    * @param {string} reason 失败原因
@@ -810,6 +995,8 @@ export class GameClient extends EventEmitter {
       clearTimeout(this._connectTimer);
       this._connectTimer = null;
     }
+    this._clearHandshakeTimer();
+    this._stopHeartbeat();
     this._closeChannels();
     this.ws = null;
     this.battleState = this._createEmptyBattleState();
@@ -843,20 +1030,22 @@ export class GameClient extends EventEmitter {
     const msg =
       code === 4002
         ? '游戏服务端发布更新，等待自动重连'
-        : reason || `连接断开（code=${code}），等待自动重连`;
+        : this.connectionError || reason || `连接断开（code=${code}），等待自动重连`;
     this._setState('reconnecting', msg);
     this._scheduleReconnect();
   }
 
   /**
-   * 调度指数退避重连（3s ~ 15s）。
+   * 调度带随机抖动的指数退避重连（3s ~ 30s），避免多账号在服务端重启后同时冲击登录。
    */
   _scheduleReconnect() {
     if (this._disposed || this._manualMode || this._reconnectTimer) return;
-    const delay = Math.min(
+    const baseDelay = Math.min(
       this.reconnectMaxMs,
       Math.round(this.reconnectBaseMs * Math.pow(1.5, this._reconnectAttempts)),
     );
+    const jitter = Math.min(1500, Math.round(Math.random() * Math.max(50, this.reconnectBaseMs * 0.5)));
+    const delay = baseDelay + jitter;
     this._reconnectAttempts += 1;
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;
@@ -890,13 +1079,15 @@ export class GameClient extends EventEmitter {
   }
 
   /**
-   * 清理建连与重连定时器。
+   * 清理建连、握手、心跳与重连定时器。
    */
   _clearTimers() {
     if (this._connectTimer) {
       clearTimeout(this._connectTimer);
       this._connectTimer = null;
     }
+    this._clearHandshakeTimer();
+    this._stopHeartbeat();
     if (this._reconnectTimer) {
       clearTimeout(this._reconnectTimer);
       this._reconnectTimer = null;

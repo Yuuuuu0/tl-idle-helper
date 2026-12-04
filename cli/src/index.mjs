@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AccountManager } from './account-manager.mjs';
+import { ScriptUpdater } from './script-updater.mjs';
 import { ControlServer } from './server.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -18,6 +19,7 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
     host: process.env.HOST || '127.0.0.1',
     port: Number(process.env.PORT) || 3210,
     dataDir: path.resolve(CLI_ROOT_DIR, 'data'),
+    scriptUrl: process.env.SCRIPT_URL || '',
     autoConnect: true,
     help: false,
   };
@@ -44,6 +46,10 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
       options.dataDir = path.resolve(argv[++i]);
     } else if (arg.startsWith('--data-dir=')) {
       options.dataDir = path.resolve(arg.slice('--data-dir='.length));
+    } else if (arg === '--script-url' && argv[i + 1]) {
+      options.scriptUrl = argv[++i];
+    } else if (arg.startsWith('--script-url=')) {
+      options.scriptUrl = arg.slice('--script-url='.length);
     } else if (arg === '--no-auto-connect') {
       options.autoConnect = false;
     }
@@ -65,6 +71,7 @@ function printHelp() {
   --host <地址>       监听主机地址（默认: 127.0.0.1，支持环境变量 HOST）
   --port <端口>       监听端口（默认: 3210，支持环境变量 PORT）
   --data-dir <目录>   数据与日志持久化目录（默认: ./data）
+  --script-url <链接> 首次启动自动下载挂机脚本的上游链接（默认使用 GitHub 加速通道）
   --no-auto-connect   启动时不自动连接 autoConnect=true 的账号
   -h, --help          显示帮助信息
 `);
@@ -82,8 +89,23 @@ export async function main() {
     return;
   }
 
-  const accountManager = new AccountManager({ dataDir: options.dataDir });
-  const server = new ControlServer({ accountManager });
+  const scriptPath = path.join(options.dataDir, 'tl-autopilot.user.js');
+  const bootstrapUpdater = new ScriptUpdater({ scriptPath });
+  const scriptReady = await bootstrapUpdater.ensureScriptReady({
+    sourceUrl: options.scriptUrl || undefined,
+  });
+  if (scriptReady.action === 'downloaded') {
+    console.log(
+      `[TL-CLI] 首次启动已自动下载挂机脚本 v${scriptReady.version}（来源：${scriptReady.resolvedUrl}）`,
+    );
+  } else if (scriptReady.action === 'migrated') {
+    console.log(
+      `[TL-CLI] 已将本地挂机脚本 v${scriptReady.version} 平滑迁移至 ${scriptReady.scriptPath}`,
+    );
+  }
+
+  const accountManager = new AccountManager({ dataDir: options.dataDir, scriptPath });
+  const server = new ControlServer({ accountManager, scriptPath });
   const listening = await server.listen({ host: options.host, port: options.port });
 
   const totalAccounts = accountManager.sessions.size;
@@ -94,6 +116,7 @@ export async function main() {
   console.log('------------------------------------------------------------');
   console.log(`  本地控制台地址 : ${listening.url}`);
   console.log(`  数据持久化目录 : ${options.dataDir}`);
+  console.log(`  挂机核心脚本   : v${scriptReady.version} (${scriptPath})`);
   console.log(`  已加载账号数量 : ${totalAccounts}（自动连接 ${connectedCount} 个）`);
   console.log('------------------------------------------------------------');
   console.log('  若部署在远程服务器，请在本机建立 SSH 隧道后访问：');

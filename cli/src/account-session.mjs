@@ -30,6 +30,19 @@ export const STATIC_STATE_KEYS = [...SHARED_STATIC_STATE_KEYS, ...ACCOUNT_STATIC
 const SHARED_STATIC_KEY_SET = new Set(SHARED_STATIC_STATE_KEYS);
 const STATIC_STATE_KEY_SET = new Set(STATIC_STATE_KEYS);
 
+/** 判定脚本自动暂停原因是否属于可自动恢复的网络/超时/重连故障（阵亡达限等安全暂停不误恢复） */
+const RECOVERABLE_PAUSE_RE = /没有回应|超时|重连|连接中断|网络|游戏服务器|断开|断线|响应|未连接|刷新/;
+
+/**
+ * 判定非用户触发的自动暂停原因是否可由保活看门狗或断线重连自动恢复。
+ *
+ * @param {string} reason 暂停原因文案
+ * @returns {boolean} true 表示属于网络/超时类可恢复暂停
+ */
+export function isRecoverablePauseReason(reason) {
+  return RECOVERABLE_PAUSE_RE.test(String(reason || ''));
+}
+
 /**
  * 过滤掉共享静态模板字段，仅保留单账号专属静态字段（供切号命中客户端缓存时使用）。
  *
@@ -103,6 +116,17 @@ export class AccountSession extends EventEmitter {
     scriptPath,
   }) {
     super();
+    this.localStorage = new FileLocalStorage(path.join(accountDir, 'local-storage.json'));
+    this.sessionStorage = new MemoryStorage();
+    this.logStore = new FileLogStore(path.join(accountDir, 'logs.json'));
+
+    const desiredAutopilot =
+      initialAutopilotEnabled !== undefined
+        ? Boolean(initialAutopilotEnabled)
+        : config.autopilotEnabled !== undefined
+          ? Boolean(config.autopilotEnabled)
+          : this._hasPersistedRunningFlag();
+
     this.config = {
       id: config.id,
       label: config.label || config.username || config.id,
@@ -113,15 +137,24 @@ export class AccountSession extends EventEmitter {
       password: config.password || '',
       sessionToken: config.sessionToken || '',
       autoConnect: Boolean(config.autoConnect),
+      autopilotEnabled: desiredAutopilot,
       yieldAutoResumeMinutes: Math.max(0, Number(config.yieldAutoResumeMinutes) || 0),
     };
     this.accountDir = accountDir;
     this.scriptPath = scriptPath;
     this.clientOptions = clientOptions;
-
-    this.localStorage = new FileLocalStorage(path.join(accountDir, 'local-storage.json'));
-    this.sessionStorage = new MemoryStorage();
-    this.logStore = new FileLogStore(path.join(accountDir, 'logs.json'));
+    this.watchdogIntervalMs =
+      clientOptions.watchdogIntervalMs !== undefined
+        ? Number(clientOptions.watchdogIntervalMs)
+        : 15000;
+    this.recoveryCooldownMs =
+      clientOptions.recoveryCooldownMs !== undefined
+        ? Number(clientOptions.recoveryCooldownMs)
+        : 30000;
+    this.autoResumeSettleMs =
+      clientOptions.autoResumeSettleMs !== undefined
+        ? Number(clientOptions.autoResumeSettleMs)
+        : 200;
 
     this.shopStore = new ShopStore();
     this.characterStore = new CharacterStore(this.shopStore);
@@ -131,6 +164,10 @@ export class AccountSession extends EventEmitter {
     this.yieldedAt = null;
     this.yieldResumeAt = null;
     this._yieldTimer = null;
+    this._autoResumeTimer = null;
+    this._watchdogTimer = null;
+    this._lastOnlineAt = 0;
+    this._lastRecoveryAt = 0;
     this._suppressReload = false;
     this._disposed = false;
     this._lastStaticFingerprint = '';
@@ -156,6 +193,7 @@ export class AccountSession extends EventEmitter {
     }
 
     this._bindGameClientEvents();
+    this._startHealthWatchdog();
 
     if (initialAutopilotEnabled === true && !this.controller.enabled) {
       this.controller.start().catch(() => {});
@@ -225,9 +263,13 @@ export class AccountSession extends EventEmitter {
       this.yieldResumeAt = null;
       this.connectionState = 'online';
       this.connectionError = '';
+      this._lastOnlineAt = Date.now();
       this._lastStaticFingerprint = this.getStaticFingerprint();
       this.emit('staticUpdate', this.config.id);
       this.emit('change', this.config.id);
+      if (this._shouldAutoResumeAutopilot()) {
+        this._scheduleAutoResume('连接已恢复，自动重新开始托管');
+      }
     });
 
     this.gameClient.on('staticUpdated', () => {
@@ -326,6 +368,146 @@ export class AccountSession extends EventEmitter {
   }
 
   /**
+   * 清理断线恢复自动启动托管延迟定时器。
+   */
+  _clearAutoResumeTimer() {
+    if (this._autoResumeTimer) {
+      clearTimeout(this._autoResumeTimer);
+      this._autoResumeTimer = null;
+    }
+  }
+
+  /**
+   * 检查本地存储中是否留有上次运行中的 running 标记（供旧版 accounts.json 平滑迁移）。
+   *
+   * @returns {boolean} 是否存在 running=true 标记
+   */
+  _hasPersistedRunningFlag() {
+    const runningPrefix = 'tl-autopilot-v1:running';
+    for (let i = 0; i < this.localStorage.length; i += 1) {
+      const key = this.localStorage.key(i);
+      if (
+        (key === runningPrefix || key?.startsWith(`${runningPrefix}:`)) &&
+        this.localStorage.getItem(key) === 'true'
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * 判定当前账号在上线或巡检时是否应自动恢复托管。
+   * 仅当期望处于托管态、当前未启用，且未因用户手动暂停或非网络类安全策略（如阵亡达限）暂停时返回 true。
+   *
+   * @returns {boolean} 是否允许自动恢复托管
+   */
+  _shouldAutoResumeAutopilot() {
+    if (this._disposed || !this.config.autopilotEnabled) return false;
+    if (this.controller?.enabled) return false;
+    const lastPause = this.controller?.lastPause;
+    if (!lastPause) return true;
+    if (lastPause.byUser) return false;
+    return isRecoverablePauseReason(lastPause.reason);
+  }
+
+  /**
+   * 延迟执行一次托管自动恢复，确保 ENTER_GAME_RESPONSE 已完成 Bridge.enterSession() 初始化。
+   *
+   * @param {string} [logText] 恢复时写入账号日志的说明
+   */
+  _scheduleAutoResume(logText = '连接已恢复，自动重新开始托管') {
+    this._clearAutoResumeTimer();
+    const delay = Math.max(0, Number(this.autoResumeSettleMs) || 0);
+    this._autoResumeTimer = setTimeout(() => {
+      this._autoResumeTimer = null;
+      this._tryAutoResume(logText);
+    }, delay);
+    this._autoResumeTimer.unref?.();
+  }
+
+  /**
+   * 在线态下安全尝试重启 Controller 托管。
+   *
+   * @param {string} [logText] 恢复日志文案
+   */
+  async _tryAutoResume(logText) {
+    if (this._disposed || this.connectionState !== 'online') return;
+    if (!this._shouldAutoResumeAutopilot()) return;
+    if (this.controller?.busy) return;
+    if (logText) {
+      this.controller.log(logText);
+    }
+    try {
+      await this.controller.start();
+    } catch {
+      // 启动失败由下一次巡检兜底
+    }
+    if (!this._disposed) {
+      this.emit('change', this.config.id);
+      this.emit('panelUpdate', this.config.id);
+    }
+  }
+
+  /**
+   * 启动轻量级保活看门狗：自动修复超时自暂停僵死连接、恢复漏启托管及卡死的重连状态。
+   */
+  _startHealthWatchdog() {
+    this._stopHealthWatchdog();
+    if (!(this.watchdogIntervalMs > 0)) return;
+    this._watchdogTimer = setInterval(() => {
+      this._runHealthCheck();
+    }, this.watchdogIntervalMs);
+    this._watchdogTimer.unref?.();
+  }
+
+  /**
+   * 停止保活看门狗定时器。
+   */
+  _stopHealthWatchdog() {
+    if (this._watchdogTimer) {
+      clearInterval(this._watchdogTimer);
+      this._watchdogTimer = null;
+    }
+  }
+
+  /**
+   * 执行单次健康巡检：
+   * 1. 若因网络/超时暂停且处于 online 态，按暂停发生时机决定强制重连或直接恢复托管；
+   * 2. 若处于 reconnecting 态却丢失重连定时器与活动 socket，主动拉起一次重连。
+   */
+  _runHealthCheck() {
+    if (this._disposed) return;
+
+    if (
+      this.connectionState === 'reconnecting' &&
+      !this.gameClient.ws &&
+      !this.gameClient._reconnectTimer &&
+      !this.gameClient._manualMode
+    ) {
+      this.gameClient.connect();
+      return;
+    }
+
+    if (this.connectionState !== 'online' || !this._shouldAutoResumeAutopilot()) return;
+    const now = Date.now();
+    if (now - this._lastRecoveryAt < this.recoveryCooldownMs) return;
+
+    const lastPause = this.controller?.lastPause;
+    if (lastPause && Number(lastPause.at) > this._lastOnlineAt) {
+      // 超时自暂停发生在当前连接建立之后：疑似底层连接半开/僵死，先重连再自动恢复托管
+      this._lastRecoveryAt = now;
+      this.controller.log('检测到连接超时导致托管暂停，正在自动重连并恢复托管', 'warning');
+      this.gameClient.disconnect();
+      this.gameClient.connect();
+      return;
+    }
+
+    this._lastRecoveryAt = now;
+    this._tryAutoResume('检测到账号已在线，自动恢复托管');
+  }
+
+  /**
    * 统一进入顶号让位态（4001 被顶下线或手动点击让位），按配置调度自动恢复定时器。
    *
    * @param {string} reason 让位说明文案
@@ -401,6 +583,14 @@ export class AccountSession extends EventEmitter {
     if (patch.password !== undefined) this.config.password = String(patch.password);
     if (patch.sessionToken !== undefined) this.config.sessionToken = String(patch.sessionToken);
     if (patch.autoConnect !== undefined) this.config.autoConnect = Boolean(patch.autoConnect);
+    if (patch.autopilotEnabled !== undefined) {
+      this.config.autopilotEnabled = Boolean(patch.autopilotEnabled);
+      if (!this.config.autopilotEnabled) {
+        this._clearAutoResumeTimer();
+      } else if (this.connectionState === 'online' && !this.controller.enabled) {
+        this._scheduleAutoResume('已开启自动托管，正在启动托管');
+      }
+    }
     if (patch.yieldAutoResumeMinutes !== undefined) {
       this.config.yieldAutoResumeMinutes = Math.max(0, Number(patch.yieldAutoResumeMinutes) || 0);
       if (this.connectionState === 'yielded' && this.yieldedAt != null) {
@@ -481,12 +671,17 @@ export class AccountSession extends EventEmitter {
         this.disconnect();
         break;
       case 'startAutopilot':
+        this.config.autopilotEnabled = true;
+        this.emit('configChanged', this.config.id);
         await this.controller.start();
         break;
       case 'pauseAutopilot':
+        this.config.autopilotEnabled = false;
+        this._clearAutoResumeTimer();
         this.controller.pause(payload?.reason, true);
         // 同步清除所有角色维度的 running 标记，避免角色尚未就绪时暂停导致重启后意外自启
         this._clearPersistedRunningFlags();
+        this.emit('configChanged', this.config.id);
         break;
       case 'stopBattle':
         this.controller.stopBattle();
@@ -619,10 +814,14 @@ export class AccountSession extends EventEmitter {
       this.localStorage.flushSync();
       this.logStore.flushSync();
       this._runtime.dispose();
+      adapter?.resetHooks?.();
       this._initRuntime();
+      if (typeof this.TLPolicy?.applyBattleDelta === 'function') {
+        this.gameClient.applyBattleDelta = this.TLPolicy.applyBattleDelta;
+      }
 
       if (wasConnected && adapter) {
-        this.bridge.attach(adapter);
+        this.bridge.attach(adapter, true);
         if (wasSessionReady) {
           this.bridge.enterSession();
         }
@@ -640,6 +839,53 @@ export class AccountSession extends EventEmitter {
     this.emit('staticUpdate', this.config.id);
     this.emit('change', this.config.id);
     this.emit('panelUpdate', this.config.id);
+  }
+
+  /**
+   * 无感热重载当前账号的隔离 VM 运行时（用于在线更新 tl-autopilot.user.js 后立即生效，不中断游戏 WebSocket 连接）。
+   *
+   * @returns {Promise<{ reloaded: boolean, resumedAutopilot: boolean }>} 热重载结果
+   */
+  async reloadRuntime() {
+    if (this._disposed) return { reloaded: false, resumedAutopilot: false };
+    this._clearAutoResumeTimer();
+    const wasConnected = this.gameClient.isConnected;
+    const wasSessionReady = Boolean(this.bridge?.sessionReady);
+    const wasEnabled = Boolean(this.controller?.enabled);
+    const adapter = this.gameClient.socketAdapter;
+
+    this.localStorage.flushSync();
+    this.logStore.flushSync();
+    this._runtime.dispose();
+    adapter?.resetHooks?.();
+    this._initRuntime();
+
+    if (typeof this.TLPolicy?.applyBattleDelta === 'function') {
+      this.gameClient.applyBattleDelta = this.TLPolicy.applyBattleDelta;
+    }
+
+    if (wasConnected && adapter) {
+      this.bridge.attach(adapter, true);
+      if (wasSessionReady || this.connectionState === 'online') {
+        this.bridge.enterSession();
+      }
+    }
+
+    let resumedAutopilot = false;
+    if (wasEnabled || (this.connectionState === 'online' && this._shouldAutoResumeAutopilot())) {
+      try {
+        await this.controller.start();
+        resumedAutopilot = Boolean(this.controller.enabled);
+      } catch {
+        // 若启动失败则交由看门狗后续兜底恢复
+      }
+    }
+
+    this._lastStaticFingerprint = this.getStaticFingerprint();
+    this.emit('staticUpdate', this.config.id);
+    this.emit('change', this.config.id);
+    this.emit('panelUpdate', this.config.id);
+    return { reloaded: true, resumedAutopilot };
   }
 
   /**
@@ -693,6 +939,7 @@ export class AccountSession extends EventEmitter {
       hasPassword: Boolean(this.config.password),
       hasSessionToken: Boolean(this.config.sessionToken),
       autoConnect: Boolean(this.config.autoConnect),
+      autoResumeAutopilot: Boolean(this.config.autopilotEnabled),
       yieldAutoResumeMinutes: Number(this.config.yieldAutoResumeMinutes) || 0,
       yieldedAt: this.yieldedAt,
       yieldResumeAt: this.yieldResumeAt,
@@ -944,6 +1191,7 @@ export class AccountSession extends EventEmitter {
       password: this.config.password,
       sessionToken: this.config.sessionToken,
       autoConnect: this.config.autoConnect,
+      autopilotEnabled: Boolean(this.config.autopilotEnabled),
       yieldAutoResumeMinutes: this.config.yieldAutoResumeMinutes,
     };
   }
@@ -955,6 +1203,8 @@ export class AccountSession extends EventEmitter {
     if (this._disposed) return;
     this._disposed = true;
     this._clearYieldTimer();
+    this._clearAutoResumeTimer();
+    this._stopHealthWatchdog();
     this.gameClient.dispose();
     this._runtime.dispose();
     this.localStorage.dispose();

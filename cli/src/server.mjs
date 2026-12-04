@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { buildBrowserVendorBundle } from './runtime-loader.mjs';
+import { ScriptUpdater } from './script-updater.mjs';
 import { parseTagged, stringifyTagged } from './serializer.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -122,6 +123,7 @@ export class ControlServer {
    * @param {import('./account-manager.mjs').AccountManager} options.accountManager 多账号管理器
    * @param {string} [options.webDistDir] 前端静态构建目录（默认 cli/web/dist）
    * @param {string} [options.scriptPath] 可选原版脚本路径
+   * @param {import('./script-updater.mjs').ScriptUpdater} [options.scriptUpdater] 可选脚本更新器实例
    * @param {number} [options.snapshotIntervalMs=2000] 全量账号摘要推送周期（毫秒）
    * @param {number} [options.panelTickIntervalMs=1000] 订阅账号详情增量推送周期（毫秒）
    */
@@ -129,12 +131,19 @@ export class ControlServer {
     accountManager,
     webDistDir = DEFAULT_WEB_DIST_DIR,
     scriptPath,
+    scriptUpdater,
     snapshotIntervalMs = 2000,
     panelTickIntervalMs = 1000,
   }) {
     this.accountManager = accountManager;
     this.webDistDir = path.resolve(webDistDir);
-    this.scriptPath = scriptPath;
+    this.scriptPath = scriptPath || accountManager?.scriptPath;
+    this.scriptUpdater =
+      scriptUpdater ||
+      new ScriptUpdater({
+        scriptPath: this.scriptPath,
+        onUpdated: () => this.accountManager.reloadAllRuntimes(),
+      });
     this.snapshotIntervalMs = snapshotIntervalMs;
     this.panelTickIntervalMs = panelTickIntervalMs;
 
@@ -512,6 +521,45 @@ export class ControlServer {
   }
 
   /**
+   * 脚本更新或回滚完成热重载后，刷新全部 WS 客户端的账号快照与已订阅面板初始化包。
+   *
+   * @param {object} result 更新或回滚结果对象
+   * @returns {number} 最新状态序列号
+   */
+  _broadcastScriptReloaded(result) {
+    const seq = this._bumpSeq();
+    this.broadcastAccountsSnapshot({ force: true });
+    for (const client of this.clients) {
+      if (client.ws.readyState !== 1) continue;
+      client.lastStaticFingerprint = '';
+      client.sentSharedStaticKeys.clear();
+      client.tickCache = null;
+      this._sendTagged(client.ws, {
+        type: 'SCRIPT_UPDATED',
+        seq,
+        previousVersion: result.previousVersion || '',
+        currentVersion: result.currentVersion || '',
+        reloadedCount: result.reloadedCount ?? 0,
+      });
+      if (client.subscribedAccountId) {
+        const session = this.accountManager.getSession(client.subscribedAccountId);
+        if (session) {
+          const sharedKey = session.getSharedStaticKey();
+          const { payload, cacheSeed } = session.buildPanelInitBundle({
+            omitSharedStatic: false,
+            seq,
+          });
+          client.lastStaticFingerprint = session.getStaticFingerprint();
+          client.tickCache = cacheSeed;
+          if (sharedKey) client.sentSharedStaticKeys.add(sharedKey);
+          this._sendTagged(client.ws, payload);
+        }
+      }
+    }
+    return seq;
+  }
+
+  /**
    * 路由分发所有 HTTP 请求：/vendor、/api/* 与静态资源服务。
    *
    * @param {http.IncomingMessage} req 请求对象
@@ -528,7 +576,7 @@ export class ControlServer {
       const bundle = buildBrowserVendorBundle(this.scriptPath);
       res.writeHead(200, {
         'Content-Type': 'application/javascript; charset=utf-8',
-        'Cache-Control': 'no-cache',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
       });
       res.end(bundle);
       return;
@@ -560,6 +608,42 @@ export class ControlServer {
    * @returns {Promise<void>}
    */
   async _handleApiRequest(method, pathname, searchParams, req, res) {
+    // GET /api/script/status（查询本地挂机脚本版本、体积与备份状态）
+    if (method === 'GET' && pathname === '/api/script/status') {
+      sendJson(res, 200, this.scriptUpdater.getStatus());
+      return;
+    }
+
+    // POST /api/script/check（在线检查上游挂机脚本最新版本，不修改本地文件）
+    if (method === 'POST' && pathname === '/api/script/check') {
+      const body = await readJsonBody(req);
+      const result = await this.scriptUpdater.checkForUpdate({
+        sourceUrl: body?.sourceUrl,
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    // POST /api/script/update（下载校验上游挂机脚本、自动备份并无感热重载全部账号）
+    if (method === 'POST' && pathname === '/api/script/update') {
+      const body = await readJsonBody(req);
+      const result = await this.scriptUpdater.applyUpdate({
+        sourceUrl: body?.sourceUrl,
+        force: Boolean(body?.force),
+      });
+      const seq = result.updated ? this._broadcastScriptReloaded(result) : this._stateSeq;
+      sendJson(res, 200, { ...result, seq });
+      return;
+    }
+
+    // POST /api/script/rollback（回滚至更新前备份版本并无感热重载全部账号）
+    if (method === 'POST' && pathname === '/api/script/rollback') {
+      const result = await this.scriptUpdater.rollback();
+      const seq = this._broadcastScriptReloaded(result);
+      sendJson(res, 200, { ...result, seq });
+      return;
+    }
+
     // GET /api/accounts
     if (method === 'GET' && pathname === '/api/accounts') {
       sendJson(res, 200, { accounts: this.accountManager.listSummaries(), seq: this._stateSeq });

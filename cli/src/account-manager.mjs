@@ -127,6 +127,8 @@ export class AccountManager extends EventEmitter {
     this.clientOptions = clientOptions;
     this.scriptPath = scriptPath;
     this.sessions = new Map();
+    this._autoConnectTimers = new Set();
+    this._shuttingDown = false;
 
     fs.mkdirSync(this.accountsRootDir, { recursive: true });
     this._loadPersistedAccounts();
@@ -179,6 +181,9 @@ export class AccountManager extends EventEmitter {
     session.on('credentialsUpdated', () => {
       this.saveAccountsSync();
       this.emit('accountsChanged', record.id);
+    });
+    session.on('configChanged', () => {
+      this.saveAccountsSync();
     });
 
     this.sessions.set(record.id, session);
@@ -290,6 +295,7 @@ export class AccountManager extends EventEmitter {
       password,
       sessionToken,
       autoConnect,
+      autopilotEnabled: input.autopilotEnabled === true,
       yieldAutoResumeMinutes: Math.max(0, yieldAutoResumeMinutes),
     };
 
@@ -329,6 +335,9 @@ export class AccountManager extends EventEmitter {
     }
     if (patch.autoConnect !== undefined) {
       nextPatch.autoConnect = Boolean(patch.autoConnect);
+    }
+    if (patch.autopilotEnabled !== undefined) {
+      nextPatch.autopilotEnabled = Boolean(patch.autopilotEnabled);
     }
     if (patch.yieldAutoResumeMinutes !== undefined) {
       const minutes = Number(patch.yieldAutoResumeMinutes);
@@ -592,7 +601,7 @@ export class AccountManager extends EventEmitter {
             }
           : {}),
         autoConnect: rec.autoConnect,
-        autopilotEnabled: Boolean(session.controller.enabled),
+        autopilotEnabled: Boolean(session.config.autopilotEnabled || session.controller.enabled),
         yieldAutoResumeMinutes: rec.yieldAutoResumeMinutes,
         prefs: session.getPrefs(),
       };
@@ -659,6 +668,9 @@ export class AccountManager extends EventEmitter {
           label: String(entry.label || '').trim() || existing.config.label,
           roleTag: entry.roleTag === 'main' ? 'main' : 'alt',
           autoConnect: entry.autoConnect !== undefined ? Boolean(entry.autoConnect) : existing.config.autoConnect,
+          ...(entry.autopilotEnabled !== undefined
+            ? { autopilotEnabled: Boolean(entry.autopilotEnabled) }
+            : {}),
           yieldAutoResumeMinutes:
             entry.yieldAutoResumeMinutes !== undefined
               ? Math.max(0, Number(entry.yieldAutoResumeMinutes) || 0)
@@ -732,25 +744,69 @@ export class AccountManager extends EventEmitter {
   }
 
   /**
-   * 对所有标记 autoConnect=true 的账号发起连接，供 CLI 启动时调用。
+   * 对所有标记 autoConnect=true 的账号发起错峰自动连接，供 CLI 启动时调用，避免多号同毫秒冲击登录。
    *
-   * @returns {number} 启动连接的账号数量
+   * @param {{ staggerMs?: number }} [options] 错峰间隔选项
+   * @returns {number} 调度启动连接的账号数量
    */
-  startAutoConnect() {
+  startAutoConnect({ staggerMs = 200 } = {}) {
+    const delayStep = Math.max(0, Math.floor(Number(staggerMs) || 0));
     let count = 0;
     for (const session of this.sessions.values()) {
-      if (session.config.autoConnect) {
+      if (!session.config.autoConnect) continue;
+      const delay = count * delayStep;
+      count += 1;
+      if (delay === 0) {
         session.connect();
-        count += 1;
+      } else {
+        const timer = setTimeout(() => {
+          this._autoConnectTimers.delete(timer);
+          if (
+            !this._shuttingDown &&
+            this.sessions.get(session.config.id) === session &&
+            session.config.autoConnect &&
+            session.connectionState === 'disconnected'
+          ) {
+            session.connect();
+          }
+        }, delay);
+        timer.unref?.();
+        this._autoConnectTimers.add(timer);
       }
     }
     return count;
   }
 
   /**
+   * 对全部运行中的账号无感热重载最新 tl-autopilot.user.js 运行时（不断开游戏 WebSocket）。
+   *
+   * @returns {Promise<{ total: number, reloadedCount: number, resumedCount: number }>} 热重载统计
+   */
+  async reloadAllRuntimes() {
+    let reloadedCount = 0;
+    let resumedCount = 0;
+    for (const session of this.sessions.values()) {
+      const res = await session.reloadRuntime();
+      if (res?.reloaded) reloadedCount += 1;
+      if (res?.resumedAutopilot) resumedCount += 1;
+    }
+    this.emit('accountsChanged');
+    return {
+      total: this.sessions.size,
+      reloadedCount,
+      resumedCount,
+    };
+  }
+
+  /**
    * 优雅关闭全部账号会话并同步落盘。
    */
   shutdown() {
+    this._shuttingDown = true;
+    for (const timer of this._autoConnectTimers) {
+      clearTimeout(timer);
+    }
+    this._autoConnectTimers.clear();
     for (const session of this.sessions.values()) {
       session.dispose();
     }

@@ -4,15 +4,30 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { after, describe, it } from 'node:test';
+import { after, before, describe, it } from 'node:test';
 import vm from 'node:vm';
 import WebSocket, { WebSocketServer } from 'ws';
 import { AccountManager } from '../src/account-manager.mjs';
 import { parseCliArgs } from '../src/index.mjs';
+import { DEFAULT_SCRIPT_PATH } from '../src/runtime-loader.mjs';
+import {
+  compareVersions,
+  DEFAULT_UPSTREAM_PAGE_URL,
+  DEFAULT_UPSTREAM_PROXY_RAW_URL,
+  DEFAULT_UPSTREAM_RAW_URL,
+  FALLBACK_CDN_URL,
+  normalizeUpstreamUrl,
+  ScriptUpdater,
+  UPSTREAM_GITHUB_PAGE_URL,
+} from '../src/script-updater.mjs';
 import { parseTagged, stringifyTagged } from '../src/serializer.mjs';
 import { ControlServer } from '../src/server.mjs';
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tl-cli-test-server-'));
+
+before(async () => {
+  await new ScriptUpdater({ scriptPath: DEFAULT_SCRIPT_PATH }).ensureScriptReady();
+});
 
 after(() => {
   fs.rmSync(tempRoot, { recursive: true, force: true });
@@ -483,11 +498,13 @@ describe('server.mjs REST API、/vendor 导出、/api/ws 实时流与克隆导�
         '--port=4321',
         '--data-dir',
         './custom-data',
+        '--script-url=https://v4.gh-proxy.org/https://github.com/YatsukiRenka/tl-idle-helper/blob/main/tl-autopilot.user.js',
         '--no-auto-connect',
       ]);
       assert.equal(parsed.host, '0.0.0.0');
       assert.equal(parsed.port, 4321);
       assert.equal(parsed.autoConnect, false);
+      assert.equal(parsed.scriptUrl, DEFAULT_UPSTREAM_PAGE_URL);
       assert.ok(parsed.dataDir.endsWith('custom-data'));
     } finally {
       await server.close();
@@ -876,6 +893,225 @@ describe('server.mjs REST API、/vendor 导出、/api/ws 实时流与克隆导�
       await server.close();
       manager.shutdown();
       await gameMock.close();
+    }
+  });
+
+  it('挂机脚本手动检查更新、安全编译校验拦截、自动备份、无感热重载与一键回滚全链路测试', async () => {
+    // 1. 单元测试 URL 规范化（支持代理前缀与原生 GitHub 链接）与版本号比较
+    const normDefault = normalizeUpstreamUrl(DEFAULT_UPSTREAM_PAGE_URL);
+    assert.equal(normDefault.primaryUrl, DEFAULT_UPSTREAM_PROXY_RAW_URL);
+    assert.deepEqual(normDefault.candidateUrls, [
+      DEFAULT_UPSTREAM_PROXY_RAW_URL,
+      FALLBACK_CDN_URL,
+      DEFAULT_UPSTREAM_RAW_URL,
+    ]);
+    const normGithub = normalizeUpstreamUrl(UPSTREAM_GITHUB_PAGE_URL);
+    assert.equal(normGithub.primaryUrl, DEFAULT_UPSTREAM_RAW_URL);
+    assert.deepEqual(normGithub.candidateUrls, [
+      DEFAULT_UPSTREAM_RAW_URL,
+      DEFAULT_UPSTREAM_PROXY_RAW_URL,
+      FALLBACK_CDN_URL,
+    ]);
+    const normCustomProxy = normalizeUpstreamUrl(
+      'https://mirror.example.com/https://github.com/foo/bar/blob/dev/tl-autopilot.user.js',
+    );
+    assert.equal(
+      normCustomProxy.primaryUrl,
+      'https://mirror.example.com/https://raw.githubusercontent.com/foo/bar/dev/tl-autopilot.user.js',
+    );
+    assert.equal(compareVersions('1.6.12', '1.6.11.2'), 1);
+    assert.equal(compareVersions('1.6.11.2', '1.6.11.2'), 0);
+    assert.equal(compareVersions('1.6.11', '1.6.11.2'), -1);
+
+    // 2. 准备临时脚本副本（绝不修改仓库根目录真实脚本）与本地 Mock 上游静态服务
+    const originalSource = fs.readFileSync(DEFAULT_SCRIPT_PATH, 'utf8');
+    const tempScriptPath = path.join(tempRoot, 'temp-tl-autopilot.user.js');
+    fs.writeFileSync(tempScriptPath, originalSource, 'utf8');
+
+    const upgradedSource = originalSource.replace(
+      /(\/\/\s*@version\s+)([^\r\n]+)/,
+      '$19.9.9',
+    ) + '\n// mock-upgraded-marker-9.9.9\n';
+    const brokenSyntaxSource = upgradedSource.replace('const TLPanel = (() => {', 'const TLPanel = (() => { {{{{');
+
+    const upstreamServer = http.createServer((req, res) => {
+      if (req.url === '/valid.user.js') {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end(upgradedSource);
+        return;
+      }
+      if (req.url === '/broken.html') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<html><body>Not a userscript</body></html>');
+        return;
+      }
+      if (req.url === '/syntax-err.user.js') {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end(brokenSyntaxSource);
+        return;
+      }
+      res.writeHead(404);
+      res.end('Not Found');
+    });
+    await new Promise((resolve) => upstreamServer.listen(0, '127.0.0.1', resolve));
+    const upstreamBase = `http://127.0.0.1:${upstreamServer.address().port}`;
+
+    const gameMock = await startTinyGameServer();
+    const dataDir = path.join(tempRoot, 'data-script-updater');
+    const manager = new AccountManager({
+      dataDir,
+      scriptPath: tempScriptPath,
+      clientOptions: { reconnectBaseMs: 80, reconnectMaxMs: 200 },
+    });
+    const server = new ControlServer({
+      accountManager: manager,
+      scriptPath: tempScriptPath,
+      snapshotIntervalMs: 5000,
+      panelTickIntervalMs: 5000,
+    });
+    const { url, port } = await server.listen({ host: '127.0.0.1', port: 0 });
+    const wsClients = [];
+
+    try {
+      // 创建一个在线且托管中的账号
+      const createRes = await fetch(`${url}/api/accounts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: '热重载测试号',
+          roleTag: 'alt',
+          serverUrl: gameMock.serverUrl,
+          authType: 'password',
+          username: 'hot_user',
+          password: 'pw',
+          autoConnect: false,
+          autopilotEnabled: true,
+        }),
+      });
+      const { account } = await createRes.json();
+      const session = manager.requireSession(account.id);
+      session.connect();
+      const deadline = Date.now() + 4000;
+      while (session.connectionState !== 'online' && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(session.connectionState, 'online');
+      await session.performAction('startAutopilot');
+      assert.equal(session.controller.enabled, true);
+
+      // 建立 /api/ws 连接并订阅该账号
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/api/ws`);
+      wsClients.push(ws);
+      await nextWsMessage(ws, (m) => m.type === 'ACCOUNTS_SNAPSHOT');
+      const initPromise = nextWsMessage(ws, (m) => m.type === 'ACCOUNT_PANEL_INIT');
+      ws.send(stringifyTagged({ type: 'SUBSCRIBE_ACCOUNT', accountId: account.id }));
+      await initPromise;
+
+      // 3. GET /api/script/status
+      const statusRes = await fetch(`${url}/api/script/status`);
+      assert.equal(statusRes.status, 200);
+      const status0 = await statusRes.json();
+      assert.equal(status0.hasBackup, false);
+      const initialVersion = status0.currentVersion;
+      assert.ok(initialVersion && initialVersion !== '9.9.9');
+
+      // 4. POST /api/script/check（只读检查，不改本地文件）
+      const checkRes = await fetch(`${url}/api/script/check`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sourceUrl: `${upstreamBase}/valid.user.js` }),
+      });
+      assert.equal(checkRes.status, 200);
+      const checkJson = await checkRes.json();
+      assert.equal(checkJson.hasUpdate, true);
+      assert.equal(checkJson.remoteVersion, '9.9.9');
+      assert.equal(checkJson.status.currentVersion, initialVersion);
+
+      // 5. 损坏 HTML 或 JS 语法错误的上游源必须被严格拦截且不损坏本地文件
+      const badHtmlRes = await fetch(`${url}/api/script/update`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sourceUrl: `${upstreamBase}/broken.html` }),
+      });
+      assert.equal(badHtmlRes.status, 502);
+
+      const badSyntaxRes = await fetch(`${url}/api/script/update`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sourceUrl: `${upstreamBase}/syntax-err.user.js` }),
+      });
+      assert.equal(badSyntaxRes.status, 502);
+      assert.equal(fs.readFileSync(tempScriptPath, 'utf8'), originalSource);
+
+      // 6. 合法更新 -> 落盘 + 创建 .bak + 清理缓存 + 热重载不断线 + 广播 SCRIPT_UPDATED
+      const wsUpdatePromise = nextWsMessage(ws, (m) => m.type === 'SCRIPT_UPDATED');
+      const updateRes = await fetch(`${url}/api/script/update`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sourceUrl: `${upstreamBase}/valid.user.js` }),
+      });
+      assert.equal(updateRes.status, 200);
+      const updateJson = await updateRes.json();
+      assert.equal(updateJson.updated, true);
+      assert.equal(updateJson.previousVersion, initialVersion);
+      assert.equal(updateJson.currentVersion, '9.9.9');
+      assert.equal(updateJson.reloadedCount, 1);
+      assert.equal(updateJson.resumedCount, 1);
+      assert.equal(updateJson.status.hasBackup, true);
+      assert.equal(updateJson.status.backupVersion, initialVersion);
+
+      const wsNotice = await wsUpdatePromise;
+      assert.equal(wsNotice.currentVersion, '9.9.9');
+
+      // 账号仍在线且仍在托管，且 VM 内已升级至 v9.9.9，/vendor 也返回新版源码
+      assert.equal(session.connectionState, 'online');
+      assert.equal(session.controller.enabled, true);
+      assert.equal(session.controller.updates.currentVersion, '9.9.9');
+      const vendorAfter = await (await fetch(`${url}/vendor/tl-autopilot-browser.js`)).text();
+      assert.ok(vendorAfter.includes('@version') && vendorAfter.includes('9.9.9'));
+
+      // 7. 再次更新相同源提示 alreadyLatest
+      const repeatRes = await fetch(`${url}/api/script/update`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sourceUrl: `${upstreamBase}/valid.user.js` }),
+      });
+      assert.equal(repeatRes.status, 200);
+      const repeatJson = await repeatRes.json();
+      assert.equal(repeatJson.updated, false);
+      assert.equal(repeatJson.alreadyLatest, true);
+
+      // 8. 一键回滚至旧版备份并验证在线热重载
+      const rollbackRes = await fetch(`${url}/api/script/rollback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(rollbackRes.status, 200);
+      const rollbackJson = await rollbackRes.json();
+      assert.equal(rollbackJson.rolledBack, true);
+      assert.equal(rollbackJson.currentVersion, initialVersion);
+      assert.equal(session.connectionState, 'online');
+      assert.equal(session.controller.enabled, true);
+      assert.equal(session.controller.updates.currentVersion, initialVersion);
+
+      // 9. 验证全新空目录首次冷启动 ensureScriptReady 自动从加速源下载并落盘
+      const coldScriptPath = path.join(tempRoot, 'cold-boot-data', 'tl-autopilot.user.js');
+      const coldUpdater = new ScriptUpdater({ scriptPath: coldScriptPath });
+      const coldRes = await coldUpdater.ensureScriptReady({
+        legacyPath: null,
+        sourceUrl: `${upstreamBase}/valid.user.js`,
+      });
+      assert.equal(coldRes.ready, true);
+      assert.equal(coldRes.action, 'downloaded');
+      assert.equal(coldRes.version, '9.9.9');
+      assert.equal(fs.existsSync(coldScriptPath), true);
+    } finally {
+      for (const client of wsClients) client.terminate();
+      await server.close();
+      manager.shutdown();
+      await gameMock.close();
+      await new Promise((resolve) => upstreamServer.close(resolve));
     }
   });
 });

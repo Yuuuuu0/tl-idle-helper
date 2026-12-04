@@ -3,11 +3,17 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { after, describe, it } from 'node:test';
+import { after, before, describe, it } from 'node:test';
 import { WebSocketServer } from 'ws';
 import { AccountSession } from '../src/account-session.mjs';
+import { DEFAULT_SCRIPT_PATH } from '../src/runtime-loader.mjs';
+import { ScriptUpdater } from '../src/script-updater.mjs';
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tl-cli-test-e2e-'));
+
+before(async () => {
+  await new ScriptUpdater({ scriptPath: DEFAULT_SCRIPT_PATH }).ensureScriptReady();
+});
 
 after(() => {
   fs.rmSync(tempRoot, { recursive: true, force: true });
@@ -1011,6 +1017,120 @@ describe('AccountSession 端到端协议与无头托管全链路测试', () => {
       // 再次未变更时不再重复携带
       const tickAgain = session.getPanelTickPayload();
       assert.equal('storageSnapshot' in tickAgain, false);
+    } finally {
+      session.dispose();
+      await mock.close();
+    }
+  });
+
+  it('登录握手超时强杀重连、临时拒登退避重试、超时自暂停看门狗自愈、安全暂停不误恢复与热重载不断线', async () => {
+    let loginAttempt = 0;
+    const mock = await createMockGameServer({
+      onMainMessage(ws, msg) {
+        if (msg.type === 'LOGIN') {
+          loginAttempt += 1;
+          // 第 1 次建连后模拟握手卡死（不返回 LOGIN_RESPONSE），验证 loginTimeoutMs 自动强杀重连
+          if (loginAttempt === 1) {
+            return true;
+          }
+          // 第 2 次返回临时性服务端维护报错，验证走退避重连而不锁死 auth_failed
+          if (loginAttempt === 2) {
+            ws.send(
+              JSON.stringify({
+                type: 'LOGIN_RESPONSE',
+                success: false,
+                message: '服务器正在维护重启，请稍后重试',
+                data: null,
+              }),
+            );
+            return true;
+          }
+        }
+        return false;
+      },
+    });
+
+    const accountDir = path.join(tempRoot, 'acc_autorecovery');
+    const session = new AccountSession({
+      config: {
+        id: 'acc_autorecovery',
+        label: '过夜保活测试号',
+        roleTag: 'alt',
+        serverUrl: mock.serverUrl,
+        authType: 'password',
+        username: 'night_alt',
+        password: 'pw',
+        autoConnect: true,
+        autopilotEnabled: true,
+        yieldAutoResumeMinutes: 15,
+      },
+      accountDir,
+      clientOptions: {
+        reconnectBaseMs: 60,
+        reconnectMaxMs: 120,
+        loginTimeoutMs: 220,
+        heartbeatIntervalMs: 0,
+        watchdogIntervalMs: 80,
+        recoveryCooldownMs: 120,
+        autoResumeSettleMs: 30,
+      },
+    });
+
+    try {
+      session.connect();
+
+      // 经历第1次握手超时 + 第2次临时拒登，最终第3次自动登录成功并自动启动托管
+      await waitFor(
+        () =>
+          loginAttempt >= 3 &&
+          session.connectionState === 'online' &&
+          session.controller.enabled === true,
+        6000,
+        '握手超时+临时拒登自动恢复上线并启动托管',
+      );
+      assert.equal(session.config.autopilotEnabled, true);
+
+      // 模拟在线期间发生网络超时自暂停（如服务器10分钟内3次无回应），验证看门狗主动重连并自动恢复托管
+      const loginsBeforeWatchdog = loginAttempt;
+      session.controller.pause('服务器 10 分钟内 3 次没有回应，请检查网络或游戏服务器后重新开始', false);
+      assert.equal(session.controller.enabled, false);
+      assert.equal(session.config.autopilotEnabled, true);
+
+      await waitFor(
+        () =>
+          loginAttempt > loginsBeforeWatchdog &&
+          session.connectionState === 'online' &&
+          session.controller.enabled === true,
+        5000,
+        '超时自暂停触发看门狗重连并自动恢复托管',
+      );
+
+      // 验证无感热重载 reloadRuntime() 不重新登录且保持在线与托管中
+      const loginsBeforeReload = loginAttempt;
+      const reloadRes = await session.reloadRuntime();
+      assert.equal(reloadRes.reloaded, true);
+      assert.equal(reloadRes.resumedAutopilot, true);
+      assert.equal(session.connectionState, 'online');
+      assert.equal(session.controller.enabled, true);
+      assert.equal(loginAttempt, loginsBeforeReload);
+
+      // 模拟阵亡次数达到策略限制的安全暂停：即使之后网络闪断重连，也不得误恢复托管
+      session.controller.pause('阵亡次数达到策略限制，请检查地图难度', false);
+      assert.equal(session.controller.enabled, false);
+      const loginsBeforeSafetyDrop = loginAttempt;
+      mock.getMainSocket().terminate();
+      await waitFor(
+        () => loginAttempt > loginsBeforeSafetyDrop && session.connectionState === 'online',
+        4000,
+        '安全暂停后网络闪断重连上线',
+      );
+      await new Promise((r) => setTimeout(r, 250));
+      assert.equal(session.controller.enabled, false);
+
+      // 用户手动恢复托管后，验证重新进入自动保活态
+      await session.performAction('startAutopilot');
+      assert.equal(session.controller.enabled, true);
+      assert.equal(session.config.autopilotEnabled, true);
     } finally {
       session.dispose();
       await mock.close();
