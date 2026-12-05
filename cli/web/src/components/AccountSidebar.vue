@@ -5,7 +5,9 @@
  */
 import { computed, ref, watch } from 'vue';
 import {
+  ArrowRight,
   Filter,
+  Gem,
   LayoutList,
   Pause,
   Play,
@@ -18,6 +20,8 @@ import {
   WifiOff,
 } from 'lucide-vue-next';
 import AccountCard from './AccountCard.vue';
+import { formatExactYuanbao } from '../utils/format.js';
+import { summarizeCollectableAltYuanbao } from '../utils/yuanbao-transfer.js';
 
 const props = defineProps({
   accounts: {
@@ -53,11 +57,13 @@ const props = defineProps({
 const emit = defineEmits([
   'select',
   'action',
+  'takeover',
   'batch-action',
   'edit',
   'delete',
   'refresh',
   'open-create',
+  'open-transfer-yuanbao',
   'update:externalFilter',
 ]);
 
@@ -115,6 +121,22 @@ const batchCounts = computed(() => {
     if (st !== 'disconnected') disconnectable += 1;
   }
   return { connectable, startable, pausable, disconnectable };
+});
+
+/** 统计当前可归集的在线小号元宝总额 */
+const collectableYuanbao = computed(() => summarizeCollectableAltYuanbao(props.accounts));
+
+const canTransferYuanbao = computed(() => props.accounts.length >= 2);
+
+const transferYuanbaoTooltip = computed(() => {
+  if (!canTransferYuanbao.value) {
+    return '至少需要 2 个账号才能执行小号元宝一键归集';
+  }
+  const { eligibleAltCount, totalGross, totalNet } = collectableYuanbao.value;
+  if (eligibleAltCount > 0) {
+    return `当前 ${eligibleAltCount} 个在线小号共有 ${formatExactYuanbao(totalGross)} 元宝可归集（扣除 1% 商会税预计净收 ${formatExactYuanbao(totalNet)} 元宝）`;
+  }
+  return '打开元宝归集弹窗，检查同区服小号元宝余额并一键归集给大号';
 });
 
 const filterOptions = computed(() => [
@@ -251,6 +273,38 @@ const filteredAccounts = computed(() => {
         </a-popconfirm>
       </div>
 
+      <!-- 小号元宝一键归集入口 -->
+      <a-tooltip v-if="accounts.length > 0" :title="transferYuanbaoTooltip">
+        <a-button
+          block
+          size="small"
+          class="yuanbao-gather-btn"
+          :class="{ 'yuanbao-gather-btn--ready': canTransferYuanbao && collectableYuanbao.totalGross > 0 }"
+          :disabled="!canTransferYuanbao"
+          @click="emit('open-transfer-yuanbao')"
+        >
+          <span class="gather-btn-left">
+            <Gem :size="13" class="gather-gem-icon" />
+            <span class="gather-btn-title">归集元宝</span>
+          </span>
+          <span class="gather-btn-right tabular-nums">
+            <template v-if="!canTransferYuanbao">
+              <span class="gather-muted">需至少 2 个账号</span>
+            </template>
+            <template v-else-if="collectableYuanbao.totalGross > 0">
+              <span class="gather-amount-pill">
+                可归集 {{ formatExactYuanbao(collectableYuanbao.totalGross) }} 元宝
+              </span>
+              <ArrowRight :size="12" class="gather-arrow" />
+            </template>
+            <template v-else>
+              <span class="gather-muted">暂无可归集元宝</span>
+              <ArrowRight :size="12" class="gather-arrow" />
+            </template>
+          </span>
+        </a-button>
+      </a-tooltip>
+
       <div class="roster-meta">
         <span class="roster-meta-label">
           <Users :size="12" />
@@ -286,6 +340,7 @@ const filteredAccounts = computed(() => {
           :now-tick="nowTick"
           @select="emit('select', $event)"
           @action="(id, act, payload) => emit('action', id, act, payload)"
+          @takeover="(id) => emit('takeover', id)"
           @edit="(target, opts) => emit('edit', target, opts)"
           @delete="(id, keepData) => emit('delete', id, keepData)"
         />
@@ -382,6 +437,69 @@ const filteredAccounts = computed(() => {
 .batch-icon-btn {
   flex-shrink: 0;
   padding-inline: 8px !important;
+}
+
+.yuanbao-gather-btn {
+  display: flex !important;
+  align-items: center;
+  justify-content: space-between !important;
+  height: 30px !important;
+  padding: 0 10px !important;
+  border-radius: 7px !important;
+  background: linear-gradient(135deg, rgba(28, 25, 19, 0.92) 0%, rgba(20, 21, 27, 0.96) 100%) !important;
+  border: 1px solid rgba(226, 189, 107, 0.24) !important;
+  color: var(--text-primary) !important;
+}
+
+.yuanbao-gather-btn--ready:not(:disabled) {
+  background: linear-gradient(135deg, rgba(226, 189, 107, 0.18) 0%, rgba(30, 27, 20, 0.94) 55%, rgba(21, 22, 28, 0.96) 100%) !important;
+  border-color: rgba(242, 211, 138, 0.5) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 244, 214, 0.16), 0 4px 14px rgba(0, 0, 0, 0.28);
+}
+
+.yuanbao-gather-btn:not(:disabled):hover {
+  border-color: rgba(242, 211, 138, 0.78) !important;
+  background: linear-gradient(135deg, rgba(226, 189, 107, 0.26) 0%, rgba(35, 31, 22, 0.95) 60%, rgba(24, 26, 33, 0.98) 100%) !important;
+}
+
+.gather-btn-left,
+.gather-btn-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.gather-gem-icon {
+  color: var(--gold-bright);
+  flex-shrink: 0;
+}
+
+.gather-btn-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #fff2ce;
+  letter-spacing: 0.02em;
+}
+
+.gather-amount-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  color: #161104;
+  background: linear-gradient(135deg, #f3d58c 0%, #dfb456 100%);
+  white-space: nowrap;
+}
+
+.gather-muted {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.gather-arrow {
+  color: var(--gold);
+  flex-shrink: 0;
 }
 
 .roster-meta-label {

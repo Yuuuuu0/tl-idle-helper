@@ -131,10 +131,11 @@ function hydrateForm() {
 }
 
 watch(
-  () => [props.open, props.editingAccount?.id],
+  [() => props.open, () => props.editingAccount?.id],
   ([visible]) => {
     if (visible) hydrateForm();
   },
+  { immediate: true },
 );
 
 /**

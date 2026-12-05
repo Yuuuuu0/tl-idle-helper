@@ -3,11 +3,17 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { compileScript, parse } from '@vue/compiler-sfc';
+import { computed, effectScope, nextTick, reactive, ref } from 'vue';
 import { parseTagged, stringifyTagged } from '../src/utils/serializer.js';
 import {
   formatCoins,
   formatCompactNumber,
   formatDuration,
+  formatExactYuanbao,
   formatFragmentRate,
   formatSectName,
   formatStatsCoins,
@@ -15,6 +21,21 @@ import {
 import { CLONE_SECTIONS, CONNECTION_STATE_META } from '../src/constants/matrix.js';
 import { RemoteControllerProxy } from '../src/bridge/remote-controller.js';
 import { parseGameSessionJson, resolveSessionJsonForSubmit } from '../src/utils/session-parser.js';
+import {
+  closeAccountTakeover,
+  startAccountTakeover,
+  transferMatrixYuanbao,
+} from '../src/services/api.js';
+import {
+  buildYuanbaoTransferPlan,
+  calcMarketYuanbaoFee,
+  pickDefaultMainAccountId,
+  summarizeCollectableAltYuanbao,
+} from '../src/utils/yuanbao-transfer.js';
+import {
+  buildTakeoverLoadingHtml,
+  createTakeoverWindowManager,
+} from '../src/utils/takeover-window.js';
 
 test('Tagged JSON 无损往返序列化嵌套 Map 与 Set', () => {
   const payload = {
@@ -569,4 +590,607 @@ test('pause() 飞行期间与滞后 seq 的旧 TICK 不会将托管状态回弹�
   proxy.syncSummary({ id: 'acc_pause', autopilotEnabled: true, reason: '批量启动' }, 12);
   assert.equal(proxy.enabled, true);
   assert.equal(proxy.status().enabled, true);
+});
+
+test('AccountFormModal 编辑/更新凭证期间收到 ACCOUNTS_SNAPSHOT 新对象引用不清空已识别的 sessionToken', async () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const modalPath = path.resolve(testDir, '../src/components/AccountFormModal.vue');
+  const src = fs.readFileSync(modalPath, 'utf8');
+  const { descriptor } = parse(src, { filename: modalPath });
+  const compiled = compileScript(descriptor, { id: 'account-form-modal-test' });
+  const rewritten = compiled.content
+    .replace(/from\s+['"]vue['"]/g, `from "${import.meta.resolve('vue')}"`)
+    .replace(
+      /from\s+['"]ant-design-vue['"]/g,
+      'from "data:text/javascript,export const message = { warning(){}, success(){} }"',
+    )
+    .replace(
+      /from\s+['"]lucide-vue-next['"]/g,
+      'from "data:text/javascript,export const Check={};export const CheckCircle2={};export const Copy={};export const Crown={};export const KeyRound={};export const Lock={};export const Terminal={};export const Users={}"',
+    )
+    .replace(
+      /from\s+['"](\.[^'"]+)['"]/g,
+      (_m, rel) => `from "${pathToFileURL(path.resolve(path.dirname(modalPath), rel)).href}"`,
+    );
+
+  const mod = await import(
+    `data:text/javascript;base64,${Buffer.from(rewritten, 'utf8').toString('base64')}`
+  );
+
+  const accounts = ref([
+    {
+      id: 'acc_main',
+      label: '大号-逍遥',
+      roleTag: 'main',
+      serverUrl: 'https://tl2.jayczee.top:11212',
+      authType: 'session',
+      username: 'hero01',
+      hasSessionToken: true,
+      connectionState: 'auth_failed',
+    },
+  ]);
+  const open = ref(false);
+  const editingAccount = computed(() => accounts.value.find((a) => a.id === 'acc_main') || null);
+  const props = reactive({
+    get open() {
+      return open.value;
+    },
+    get editingAccount() {
+      return editingAccount.value;
+    },
+    focusCredentials: true,
+    submitting: false,
+  });
+
+  const submitted = [];
+  const scope = effectScope();
+  let bindings;
+  scope.run(() => {
+    bindings = mod.default.setup(props, {
+      expose() {},
+      emit(event, payload) {
+        if (event === 'submit') submitted.push(payload);
+      },
+    });
+  });
+
+  try {
+    open.value = true;
+    await nextTick();
+    assert.equal(bindings.form.sessionToken, '');
+    assert.equal(bindings.form.reconnectNow, true);
+
+    // 用户粘贴新获取的 game_session JSON 自动识别回填
+    const rawSession = JSON.stringify({ username: 'hero01', sessionToken: 'tok_refreshed_8888' });
+    bindings.form.sessionJson = rawSession;
+    bindings.handleSessionJsonInput(rawSession);
+    assert.equal(bindings.form.sessionToken, 'tok_refreshed_8888');
+    assert.deepEqual(bindings.parsedSessionInfo.value, { username: 'hero01', tokenLength: 18 });
+
+    // 模拟弹窗打开期间 WebSocket 连续推送 ACCOUNTS_SNAPSHOT 替换同 ID 账号对象引用
+    accounts.value = [{ ...accounts.value[0], incomePerHour: { exp: 12000, gold: 5000 } }];
+    await nextTick();
+    accounts.value = [{ ...accounts.value[0], battleStage: 'fighting' }];
+    await nextTick();
+
+    assert.equal(bindings.form.sessionToken, 'tok_refreshed_8888');
+    assert.equal(bindings.form.sessionJson, rawSession);
+    assert.deepEqual(bindings.parsedSessionInfo.value, { username: 'hero01', tokenLength: 18 });
+
+    await bindings.handleOk();
+    assert.equal(submitted.length, 1);
+    assert.equal(submitted[0].mode, 'edit');
+    assert.equal(submitted[0].id, 'acc_main');
+    assert.equal(submitted[0].payload.sessionToken, 'tok_refreshed_8888');
+    assert.equal(submitted[0].payload.reconnectNow, true);
+
+    // 关闭弹窗再次打开时，应重新重置为空以等待下一次输入
+    open.value = false;
+    await nextTick();
+    open.value = true;
+    await nextTick();
+    assert.equal(bindings.form.sessionToken, '');
+    assert.equal(bindings.form.sessionJson, '');
+    assert.equal(bindings.parsedSessionInfo.value, null);
+  } finally {
+    scope.stop();
+  }
+});
+
+test('新增弹窗接管与元宝归集 REST API 路径与载荷严格对齐 api-contract-v2.md', async () => {
+  const originalFetch = globalThis.fetch;
+  const requests = [];
+  globalThis.fetch = async (url, options = {}) => {
+    requests.push({ url, method: options.method, headers: options.headers, body: options.body });
+    if (url.endsWith('/takeover')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            ok: true,
+            playUrl: '/play/acc%2Fmain?ticket=abc123',
+            ticket: 'abc123',
+            account: { id: 'acc/main', connectionState: 'yielded', takeoverActive: true },
+            seq: 10,
+          }),
+      };
+    }
+    if (url.endsWith('/takeover/close')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            ok: true,
+            account: { id: 'acc/main', connectionState: 'online', takeoverActive: false },
+            seq: 11,
+          }),
+      };
+    }
+    if (url === '/api/accounts/transfer-yuanbao') {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            ok: true,
+            mainAccountId: 'acc_main',
+            totalGross: 1500,
+            totalFee: 15,
+            totalNet: 1485,
+            claimedYuanbao: 1485,
+            autoSupply: { withdrawnFromWarehouse: 0, boughtFromShop: 2 },
+            results: [],
+            accounts: [],
+            seq: 15,
+          }),
+      };
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  try {
+    const startRes = await startAccountTakeover('acc/main');
+    assert.equal(startRes.ok, true);
+    assert.equal(startRes.playUrl, '/play/acc%2Fmain?ticket=abc123');
+    assert.equal(startRes.account.takeoverActive, true);
+    assert.equal(requests[0].url, '/api/accounts/acc%2Fmain/takeover');
+    assert.equal(requests[0].method, 'POST');
+    assert.equal(requests[0].body, '{}');
+
+    const closeRes = await closeAccountTakeover('acc/main');
+    assert.equal(closeRes.ok, true);
+    assert.equal(closeRes.account.takeoverActive, false);
+    assert.equal(requests[1].url, '/api/accounts/acc%2Fmain/takeover/close');
+    assert.equal(requests[1].method, 'POST');
+    assert.deepEqual(JSON.parse(requests[1].body), { reason: 'window_closed' });
+
+    const transferPayload = {
+      mainAccountId: 'acc_main',
+      altAccountIds: ['acc_alt1', 'acc_alt2'],
+      reserveYuanbao: 10,
+    };
+    const transferRes = await transferMatrixYuanbao(transferPayload);
+    assert.equal(transferRes.claimedYuanbao, 1485);
+    assert.equal(requests[2].url, '/api/accounts/transfer-yuanbao');
+    assert.equal(requests[2].method, 'POST');
+    assert.deepEqual(JSON.parse(requests[2].body), transferPayload);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('精确元宝格式化与小号元宝归集 1% 商会税、过滤、汇总计算准确', () => {
+  assert.equal(formatExactYuanbao(0), '0');
+  assert.equal(formatExactYuanbao(123456), '123,456');
+  assert.equal(formatExactYuanbao(null), '0');
+
+  assert.equal(calcMarketYuanbaoFee(0), 0);
+  assert.equal(calcMarketYuanbaoFee(1), 1);
+  assert.equal(calcMarketYuanbaoFee(2), 1);
+  assert.equal(calcMarketYuanbaoFee(100), 1);
+  assert.equal(calcMarketYuanbaoFee(101), 2);
+  assert.equal(calcMarketYuanbaoFee(1000), 10);
+  assert.equal(calcMarketYuanbaoFee(2800), 28);
+
+  const accounts = [
+    {
+      id: 'acc_main_off',
+      label: '大号离线',
+      roleTag: 'main',
+      serverUrl: 'https://tl2.jayczee.top:11212',
+      connectionState: 'disconnected',
+      role: null,
+    },
+    {
+      id: 'acc_main_on',
+      label: '主力大号',
+      roleTag: 'main',
+      serverUrl: 'https://tl2.jayczee.top:11212/',
+      connectionState: 'online',
+      role: { id: 1001, nickname: '乔峰', sect: 3, level: 88, yuanbao: 5000 },
+    },
+    {
+      id: 'acc_alt_1',
+      label: '小号一号',
+      roleTag: 'alt',
+      serverUrl: 'https://tl2.jayczee.top:11212',
+      connectionState: 'online',
+      role: { id: 2001, nickname: '虚竹', sect: 1, level: 70, yuanbao: 1000 },
+    },
+    {
+      id: 'acc_alt_2',
+      label: '小号二号',
+      roleTag: 'alt',
+      serverUrl: 'https://tl2.jayczee.top:11212',
+      connectionState: 'online',
+      role: { id: 2002, nickname: '段誉', sect: 7, level: 70, yuanbao: 101 },
+    },
+    {
+      id: 'acc_alt_off',
+      label: '离线小号',
+      roleTag: 'alt',
+      serverUrl: 'https://tl2.jayczee.top:11212',
+      connectionState: 'disconnected',
+      role: { id: 2003, nickname: '阿朱', sect: 5, level: 65, yuanbao: 3000 },
+    },
+    {
+      id: 'acc_alt_zero',
+      label: '零元宝小号',
+      roleTag: 'alt',
+      serverUrl: 'https://tl2.jayczee.top:11212',
+      connectionState: 'online',
+      role: { id: 2004, nickname: '木婉清', sect: 8, level: 65, yuanbao: 0 },
+    },
+    {
+      id: 'acc_alt_other_srv',
+      label: '跨服小号',
+      roleTag: 'alt',
+      serverUrl: 'https://tl3.jayczee.top:11212',
+      connectionState: 'online',
+      role: { id: 3001, nickname: '王语嫣', sect: 9, level: 68, yuanbao: 9999 },
+    },
+  ];
+
+  // 默认应选中在线大号
+  assert.equal(pickDefaultMainAccountId(accounts), 'acc_main_on');
+
+  // 侧边栏统计应只汇总同区服在线且 >= 2 元宝的小号（1000 + 101 = 1101；税 10 + 2 = 12；净 1089）
+  const sidebarStats = summarizeCollectableAltYuanbao(accounts);
+  assert.deepEqual(sidebarStats, { eligibleAltCount: 2, totalGross: 1101, totalNet: 1089 });
+
+  // 保留 100 元宝时：acc_alt_1 可转 900（税 9，实收 891），acc_alt_2 仅余 1 元宝（不可选）
+  const plan = buildYuanbaoTransferPlan({
+    accounts,
+    mainAccountId: 'acc_main_on',
+    reserveYuanbao: 100,
+    selectedAltIds: ['acc_alt_1', 'acc_alt_2', 'acc_alt_off'],
+  });
+  assert.equal(plan.mainOnlineReady, true);
+  assert.equal(plan.otherServerAltCount, 1);
+  assert.deepEqual(plan.eligibleAltIds, ['acc_alt_1']);
+  assert.deepEqual(plan.checkedAltIds, ['acc_alt_1']);
+  assert.equal(plan.summary.selectedCount, 1);
+  assert.equal(plan.summary.totalGross, 900);
+  assert.equal(plan.summary.totalFee, 9);
+  assert.equal(plan.summary.totalNet, 891);
+  assert.equal(plan.summary.projectedMainYuanbao, 5891);
+
+  const rowAlt2 = plan.altRows.find((r) => r.accountId === 'acc_alt_2');
+  assert.equal(rowAlt2.eligible, false);
+  assert.equal(rowAlt2.disabledReason, '≤1 元宝扣税后实收为 0');
+
+  const rowOff = plan.altRows.find((r) => r.accountId === 'acc_alt_off');
+  assert.equal(rowOff.eligible, false);
+  assert.equal(rowOff.disabledReason, '未在线');
+
+  const rowZero = plan.altRows.find((r) => r.accountId === 'acc_alt_zero');
+  assert.equal(rowZero.eligible, false);
+  assert.equal(rowZero.disabledReason, '无可用元宝');
+});
+
+test('弹窗接管管理器同步开窗防拦截、失败自动关窗、轮询关闭自动恢复与手动恢复同步关窗', async () => {
+  const html = buildTakeoverLoadingHtml({ label: '<script>xss</script>', roleName: '萧峰' });
+  assert.ok(html.includes('正在停战让位并注入会话连接角色…'));
+  assert.ok(html.includes('&lt;script&gt;xss&lt;/script&gt;'));
+  assert.equal(html.includes('<script>xss</script>'), false);
+
+  const events = [];
+  const notices = [];
+  let intervalCallback = null;
+  let intervalActive = false;
+
+  const accountMap = new Map([
+    [
+      'acc_1',
+      { id: 'acc_1', label: '主号', connectionState: 'online', takeoverActive: false, role: { nickname: '萧峰' } },
+    ],
+  ]);
+
+  function makeFakeWindow() {
+    const win = {
+      closed: false,
+      focusedCount: 0,
+      replacedUrls: [],
+      writtenHtml: '',
+      document: {
+        open() {},
+        write(content) {
+          win.writtenHtml += content;
+        },
+        close() {},
+      },
+      location: {
+        replace(url) {
+          win.replacedUrls.push(url);
+        },
+      },
+      focus() {
+        win.focusedCount += 1;
+      },
+      close() {
+        win.closed = true;
+      },
+    };
+    return win;
+  }
+
+  let nextWindowToReturn = makeFakeWindow();
+  let startShouldFail = false;
+
+  const manager = createTakeoverWindowManager({
+    openWindow(url, name, features) {
+      events.push({ step: 'openWindow', url, name, features });
+      return nextWindowToReturn;
+    },
+    async startTakeover(id) {
+      events.push({ step: 'startTakeover', id });
+      if (startShouldFail) throw new Error('无有效凭证');
+      return {
+        ok: true,
+        playUrl: `/play/${id}?ticket=tok_1`,
+        account: { ...accountMap.get(id), connectionState: 'yielded', takeoverActive: true },
+        seq: 20,
+      };
+    },
+    async closeTakeover(id, reason) {
+      events.push({ step: 'closeTakeover', id, reason });
+      return {
+        ok: true,
+        account: { ...accountMap.get(id), connectionState: 'online', takeoverActive: false },
+        seq: 21,
+      };
+    },
+    getAccount(id) {
+      return accountMap.get(id);
+    },
+    onAccountUpdated(account) {
+      accountMap.set(account.id, account);
+    },
+    notify(type, text) {
+      notices.push({ type, text });
+    },
+    setIntervalFn(cb) {
+      intervalCallback = cb;
+      intervalActive = true;
+      return 1;
+    },
+    clearIntervalFn() {
+      intervalActive = false;
+      intervalCallback = null;
+    },
+  });
+
+  // 1. 首次接管：必须在 startTakeover 之前同步调用 window.open
+  const firstPopup = nextWindowToReturn;
+  const openPromise = manager.openForAccount('acc_1');
+  assert.equal(events[0].step, 'openWindow');
+  assert.equal(events[0].url, 'about:blank');
+  assert.equal(events[0].name, 'tl_takeover_acc_1');
+  assert.ok(firstPopup.writtenHtml.includes('正在停战让位并注入会话连接角色…'));
+
+  assert.equal(await openPromise, true);
+  assert.equal(events[1].step, 'startTakeover');
+  assert.deepEqual(firstPopup.replacedUrls, ['/play/acc_1?ticket=tok_1']);
+  assert.equal(intervalActive, true);
+  assert.equal(accountMap.get('acc_1').takeoverActive, true);
+
+  // 2. 已打开且处于接管态时再次触发 -> 直接聚焦复用，不重复 openWindow 或调用 startTakeover
+  const prevEventsLen = events.length;
+  assert.equal(await manager.openForAccount('acc_1'), true);
+  assert.equal(events.length, prevEventsLen);
+  assert.ok(firstPopup.focusedCount >= 2);
+
+  // 3. 模拟用户关闭游戏弹窗 -> 轮询检测到 win.closed === true 后立即自动恢复
+  firstPopup.closed = true;
+  intervalCallback();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(intervalActive, false);
+  assert.equal(events.at(-1).step, 'closeTakeover');
+  assert.equal(events.at(-1).reason, 'window_closed');
+  assert.ok(notices.some((n) => n.text.includes('接管窗口已关闭，正在自动恢复挂机托管')));
+  assert.equal(accountMap.get('acc_1').takeoverActive, false);
+
+  // 4. 接口报错时自动关闭刚开的空白弹窗并清理 Map
+  const errPopup = makeFakeWindow();
+  nextWindowToReturn = errPopup;
+  startShouldFail = true;
+  assert.equal(await manager.openForAccount('acc_1'), false);
+  assert.equal(errPopup.closed, true);
+  assert.equal(manager.windows.size, 0);
+  assert.equal(intervalActive, false);
+
+  // 5. 浏览器拦截弹窗（openWindow 返回 null）时直接中止，不发起让位请求
+  startShouldFail = false;
+  nextWindowToReturn = null;
+  const lenBeforeBlocked = events.length;
+  assert.equal(await manager.openForAccount('acc_1'), false);
+  assert.equal(events.length, lenBeforeBlocked + 1); // 仅有 openWindow，没有 startTakeover
+
+  // 6. 手动恢复（closeForAccount）应同步关闭弹窗，且不再触发重复 closeTakeover
+  const manualPopup = makeFakeWindow();
+  nextWindowToReturn = manualPopup;
+  assert.equal(await manager.openForAccount('acc_1'), true);
+  const closeCallsBefore = events.filter((e) => e.step === 'closeTakeover').length;
+  assert.equal(manager.closeForAccount('acc_1'), true);
+  assert.equal(manualPopup.closed, true);
+  assert.equal(manager.windows.size, 0);
+  manager.checkClosedWindows();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(events.filter((e) => e.step === 'closeTakeover').length, closeCallsBefore);
+});
+
+test('YuanbaoTransferModal 默认勾选同区服在线可转小号、快照刷新不重置勾选并完整展示执行结果', async () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const modalPath = path.resolve(testDir, '../src/components/YuanbaoTransferModal.vue');
+  const src = fs.readFileSync(modalPath, 'utf8');
+  const { descriptor } = parse(src, { filename: modalPath });
+  const compiled = compileScript(descriptor, { id: 'yuanbao-transfer-modal-test' });
+  const iconNames = [
+    'AlertTriangle',
+    'ArrowRight',
+    'CheckCircle2',
+    'Crown',
+    'Gem',
+    'Info',
+    'Loader2',
+    'Package',
+    'RefreshCw',
+    'Server',
+    'ShieldCheck',
+    'Users',
+    'XCircle',
+  ];
+  const rewritten = compiled.content
+    .replace(/from\s+['"]vue['"]/g, `from "${import.meta.resolve('vue')}"`)
+    .replace(
+      /from\s+['"]ant-design-vue['"]/g,
+      'from "data:text/javascript,export const message = { warning(){}, success(){}, error(){} }"',
+    )
+    .replace(
+      /from\s+['"]lucide-vue-next['"]/g,
+      `from "data:text/javascript,${iconNames.map((n) => `export const ${n}={}`).join(';')}"`,
+    )
+    .replace(
+      /from\s+['"](\.[^'"]+)['"]/g,
+      (_m, rel) => `from "${pathToFileURL(path.resolve(path.dirname(modalPath), rel)).href}"`,
+    );
+
+  const mod = await import(
+    `data:text/javascript;base64,${Buffer.from(rewritten, 'utf8').toString('base64')}`
+  );
+
+  const accounts = ref([
+    {
+      id: 'acc_main',
+      label: '大号-逍遥',
+      roleTag: 'main',
+      serverUrl: 'https://tl2.jayczee.top:11212',
+      connectionState: 'online',
+      role: { id: 1, nickname: '段誉', sect: 9, level: 88, yuanbao: 2000 },
+    },
+    {
+      id: 'acc_alt1',
+      label: '小号1',
+      roleTag: 'alt',
+      serverUrl: 'https://tl2.jayczee.top:11212',
+      connectionState: 'online',
+      role: { id: 2, nickname: '虚竹', sect: 1, level: 70, yuanbao: 1000 },
+    },
+    {
+      id: 'acc_alt2',
+      label: '小号2',
+      roleTag: 'alt',
+      serverUrl: 'https://tl2.jayczee.top:11212',
+      connectionState: 'online',
+      role: { id: 3, nickname: '阿紫', sect: 6, level: 70, yuanbao: 50 },
+    },
+    {
+      id: 'acc_alt_off',
+      label: '离线小号',
+      roleTag: 'alt',
+      serverUrl: 'https://tl2.jayczee.top:11212',
+      connectionState: 'disconnected',
+      role: { id: 4, nickname: '王语嫣', sect: 5, level: 60, yuanbao: 800 },
+    },
+  ]);
+
+  const executedPayloads = [];
+  const open = ref(false);
+  const props = reactive({
+    get open() {
+      return open.value;
+    },
+    get accounts() {
+      return accounts.value;
+    },
+    async executor(payload) {
+      executedPayloads.push(payload);
+      return {
+        ok: true,
+        mainAccountId: payload.mainAccountId,
+        totalGross: 950,
+        totalFee: 10,
+        totalNet: 940,
+        claimedYuanbao: 940,
+        autoSupply: { withdrawnFromWarehouse: 1, boughtFromShop: 1 },
+        results: [
+          {
+            accountId: 'acc_alt1',
+            label: '小号1',
+            roleName: '虚竹',
+            status: 'ok',
+            grossYuanbao: 950,
+            feeYuanbao: 10,
+            netYuanbao: 940,
+            reason: '',
+          },
+        ],
+      };
+    },
+  });
+
+  const scope = effectScope();
+  let bindings;
+  scope.run(() => {
+    bindings = mod.default.setup(props, { expose() {}, emit() {} });
+  });
+
+  try {
+    open.value = true;
+    await nextTick();
+    assert.equal(bindings.mainAccountId.value, 'acc_main');
+    assert.deepEqual(bindings.selectedAltIds.value, ['acc_alt1', 'acc_alt2']);
+
+    // 模拟 WS 推送替换 accounts 数组引用，不得重置用户勾选
+    accounts.value = accounts.value.map((a) => ({ ...a }));
+    await nextTick();
+    assert.deepEqual(bindings.selectedAltIds.value, ['acc_alt1', 'acc_alt2']);
+
+    // 将保留元宝设为 50：acc_alt2 可转元宝归 0，应自动从已选项剔除，仅剩 acc_alt1（可转 950，税 10，净收 940）
+    bindings.reserveYuanbao.value = 50;
+    await nextTick();
+    assert.deepEqual(bindings.selectedAltIds.value, ['acc_alt1']);
+    assert.equal(bindings.plan.value.summary.totalGross, 950);
+    assert.equal(bindings.plan.value.summary.totalFee, 10);
+    assert.equal(bindings.plan.value.summary.totalNet, 940);
+
+    // 提交归集并切换结果明细视图
+    await bindings.handleExecuteTransfer();
+    assert.equal(executedPayloads.length, 1);
+    assert.deepEqual(executedPayloads[0], {
+      mainAccountId: 'acc_main',
+      altAccountIds: ['acc_alt1'],
+      reserveYuanbao: 50,
+    });
+    assert.equal(bindings.resultMeta.value.okCount, 1);
+    assert.equal(bindings.resultMeta.value.failedCount, 0);
+    assert.equal(
+      bindings.resultMeta.value.supplyText,
+      '从大号仓库取出 1 个首乌丹，从商店铜币补买 1 个首乌丹',
+    );
+  } finally {
+    scope.stop();
+  }
 });

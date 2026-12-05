@@ -19,6 +19,7 @@ import {
   Segmented,
   Select,
   Switch,
+  Tag,
   Tooltip,
 } from 'ant-design-vue';
 import 'ant-design-vue/dist/reset.css';
@@ -45,6 +46,7 @@ for (const plugin of [
   Select,
   Dropdown,
   Menu,
+  Tag,
 ]) {
   app.use(plugin);
 }

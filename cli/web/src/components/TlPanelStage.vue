@@ -7,11 +7,13 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import {
   AlertTriangle,
+  AppWindow,
   ArrowRightLeft,
   Clock,
   Copy,
   Crown,
   Download,
+  ExternalLink,
   KeyRound,
   Layers,
   Loader2,
@@ -61,6 +63,7 @@ const props = defineProps({
 
 const emit = defineEmits([
   'action',
+  'takeover',
   'edit',
   'open-create',
   'open-clone',
@@ -98,10 +101,18 @@ const isConnecting = computed(
     props.account?.connectionState === 'reconnecting',
 );
 const isYielded = computed(() => props.account?.connectionState === 'yielded');
+const isTakeoverActive = computed(() => isYielded.value && Boolean(props.account?.takeoverActive));
 const isAuthFailed = computed(() => props.account?.connectionState === 'auth_failed');
+
+const stateBadgeLabel = computed(() => {
+  return isTakeoverActive.value ? '弹窗接管' : stateMeta.value.label;
+});
 
 const yieldCounterLabel = computed(() => {
   if (!isYielded.value || !props.account) return '';
+  if (isTakeoverActive.value) {
+    return '弹窗接管中 · 关闭游戏窗口自动恢复托管';
+  }
   const elapsed = props.account.yieldedAt
     ? `已让位 ${formatDuration(Math.max(0, props.nowTick - props.account.yieldedAt))}`
     : '顶号让位中';
@@ -258,24 +269,56 @@ onBeforeUnmount(() => {
           <span>{{ formatServerHost(account.serverUrl) }}</span>
         </span>
 
-        <span class="stage-state-pill" :class="`stage-state-pill--${stateMeta.tone}`">
+        <span
+          class="stage-state-pill"
+          :class="isTakeoverActive ? 'stage-state-pill--takeover' : `stage-state-pill--${stateMeta.tone}`"
+        >
           <Loader2 v-if="isConnecting" :size="11" class="icon-spin" />
           <ShieldAlert v-else-if="isAuthFailed" :size="11" />
+          <AppWindow v-else-if="isTakeoverActive" :size="11" />
           <ArrowRightLeft v-else-if="isYielded" :size="11" />
           <WifiOff v-else-if="account.connectionState === 'disconnected'" :size="11" />
           <span v-else class="status-beacon" :class="`status-beacon--${stateMeta.tone}`"></span>
-          <span>{{ stateMeta.label }}</span>
+          <span>{{ stateBadgeLabel }}</span>
         </span>
 
-        <span v-if="isYielded" class="stage-yield-timer tabular-nums">
-          <Clock :size="12" />
+        <span
+          v-if="isYielded"
+          class="stage-yield-timer tabular-nums"
+          :class="{ 'stage-yield-timer--takeover': isTakeoverActive }"
+        >
+          <AppWindow v-if="isTakeoverActive" :size="12" />
+          <Clock v-else :size="12" />
           <span>{{ yieldCounterLabel }}</span>
         </span>
       </div>
 
       <div class="stage-actions">
+        <template v-if="isTakeoverActive">
+          <a-tooltip title="聚焦已打开的游戏窗口，若窗口丢失将重新打开">
+            <a-button
+              size="small"
+              class="stage-takeover-btn"
+              :loading="busy"
+              @click="emit('takeover', account.id)"
+            >
+              <ExternalLink :size="13" />
+              <span>聚焦 / 重开窗口</span>
+            </a-button>
+          </a-tooltip>
+          <a-button
+            type="primary"
+            size="small"
+            :loading="busy"
+            @click="emit('action', account.id, 'resume')"
+          >
+            <RotateCcw :size="13" />
+            <span>立即收回托管</span>
+          </a-button>
+        </template>
+
         <a-button
-          v-if="isYielded"
+          v-else-if="isYielded"
           type="primary"
           size="small"
           :loading="busy"
@@ -308,14 +351,17 @@ onBeforeUnmount(() => {
             <span>{{ account.autopilotEnabled ? '暂停托管' : '开始托管' }}</span>
           </a-button>
 
-          <a-button
-            size="small"
-            :loading="busy"
-            @click="emit('action', account.id, 'yield')"
-          >
-            <ArrowRightLeft :size="13" />
-            <span>让位给浏览器</span>
-          </a-button>
+          <a-tooltip title="停战让位并免登弹窗打开游戏，关闭窗口后自动恢复挂机托管">
+            <a-button
+              size="small"
+              class="stage-takeover-btn"
+              :loading="busy"
+              @click="emit('takeover', account.id)"
+            >
+              <AppWindow :size="13" />
+              <span>弹窗接管</span>
+            </a-button>
+          </a-tooltip>
 
           <a-tooltip title="断开此账号的游戏连接">
             <a-button
@@ -563,6 +609,12 @@ onBeforeUnmount(() => {
   background: var(--amber-soft);
 }
 
+.stage-state-pill--takeover {
+  color: #ffe3a3;
+  background: linear-gradient(135deg, rgba(255, 180, 84, 0.24), rgba(226, 189, 107, 0.14));
+  border: 1px solid rgba(242, 211, 138, 0.45);
+}
+
 .stage-state-pill--err {
   color: var(--cinnabar);
   background: var(--cinnabar-soft);
@@ -583,6 +635,23 @@ onBeforeUnmount(() => {
   border: 1px solid rgba(255, 180, 84, 0.34);
   color: #ffd399;
   font-size: 11.5px;
+}
+
+.stage-yield-timer--takeover {
+  background: linear-gradient(135deg, rgba(255, 180, 84, 0.18), rgba(226, 189, 107, 0.08));
+  border-color: rgba(242, 211, 138, 0.44);
+  color: #ffe6b0;
+}
+
+.stage-takeover-btn:not(:disabled) {
+  border-color: rgba(226, 189, 107, 0.38) !important;
+  color: #f6e4b6 !important;
+}
+
+.stage-takeover-btn:not(:disabled):hover {
+  border-color: rgba(242, 211, 138, 0.72) !important;
+  background: rgba(226, 189, 107, 0.18) !important;
+  color: #fff6dc !important;
 }
 
 .stage-actions {

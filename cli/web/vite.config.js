@@ -18,11 +18,52 @@ export default defineConfig({
         ws: true,
         changeOrigin: true,
       },
+      '/api/play-ws': {
+        target: 'ws://127.0.0.1:3210',
+        ws: true,
+        changeOrigin: true,
+      },
       '/api': {
         target: 'http://127.0.0.1:3210',
         changeOrigin: true,
       },
+      '/play': {
+        target: 'http://127.0.0.1:3210',
+        changeOrigin: true,
+      },
       '/vendor': {
+        target: 'http://127.0.0.1:3210',
+        changeOrigin: true,
+      },
+      '/appearance': {
+        target: 'http://127.0.0.1:3210',
+        changeOrigin: true,
+      },
+      '/gems': {
+        target: 'http://127.0.0.1:3210',
+        changeOrigin: true,
+      },
+      '/skill-hits': {
+        target: 'http://127.0.0.1:3210',
+        changeOrigin: true,
+      },
+      '/fonts': {
+        target: 'http://127.0.0.1:3210',
+        changeOrigin: true,
+      },
+      '/battlefield': {
+        target: 'http://127.0.0.1:3210',
+        changeOrigin: true,
+      },
+      '/models': {
+        target: 'http://127.0.0.1:3210',
+        changeOrigin: true,
+      },
+      '/audio': {
+        target: 'http://127.0.0.1:3210',
+        changeOrigin: true,
+      },
+      '/art-manifest.json': {
         target: 'http://127.0.0.1:3210',
         changeOrigin: true,
       },

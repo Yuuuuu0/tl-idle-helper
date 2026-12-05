@@ -1,5 +1,5 @@
 /**
- * 多账号矩阵后端 REST API 客户端（100% 对齐 Contract v1）。
+ * 多账号矩阵后端 REST API 客户端（100% 对齐 Contract v1 / v2）。
  */
 import { parseTagged } from '../utils/serializer.js';
 
@@ -186,7 +186,7 @@ export function importMatrixBundle(bundle, mode = 'merge') {
 }
 
 /**
- * 查询本地挂机脚本 tl-autopilot.user.js 的当前版本、文件状态与历史备份信息。
+ * 查询本地挂机脚本 tl-autopilot.user.js 的当前版本、文件状态、Releases 链接与历史备份信息。
  * @returns {Promise<object>} 脚本状态摘要
  */
 export function fetchScriptStatus() {
@@ -194,14 +194,21 @@ export function fetchScriptStatus() {
 }
 
 /**
- * 在线检查上游仓库的挂机脚本最新版本与差异（不修改本地文件）。
- * @param {{ sourceUrl?: string }} [payload] 可选自定义上游链接
- * @returns {Promise<object>} 检查结果
+ * 在线检查上游仓库的挂机脚本最新版本、内容差异与 GitHub Releases 结构化变更说明（不修改本地文件）。
+ * @param {{ sourceUrl?: string, auto?: boolean }} [payload] 可选自定义上游链接与开页自动检测标记
+ * @returns {Promise<object>} 检查结果（含本地/远程版本、对比结论、releases 与 status）
  */
 export function checkScriptUpdate(payload = {}) {
+  const body = {};
+  if (typeof payload?.sourceUrl === 'string' && payload.sourceUrl.trim()) {
+    body.sourceUrl = payload.sourceUrl.trim();
+  }
+  if (typeof payload?.auto === 'boolean') {
+    body.auto = payload.auto;
+  }
   return request('/api/script/check', {
     method: 'POST',
-    body: JSON.stringify(payload),
+    body: JSON.stringify(body),
   });
 }
 
@@ -225,5 +232,53 @@ export function rollbackScriptUpdate() {
   return request('/api/script/rollback', {
     method: 'POST',
     body: JSON.stringify({}),
+  });
+}
+
+/**
+ * 启动指定账号的弹窗接管会话（自动停战让位、挂起自动托管并签发短期接管票据与游戏地址）。
+ * @param {string} id 账号实例 ID
+ * @returns {Promise<{ ok: boolean, playUrl: string, ticket: string, account: object, seq?: number }>}
+ */
+export function startAccountTakeover(id) {
+  return request(`/api/accounts/${encodeURIComponent(id)}/takeover`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+/**
+ * 通知后端接管游戏窗口已关闭，立即回收代理连接并恢复无头挂机托管（幂等）。
+ * @param {string} id 账号实例 ID
+ * @param {string} [reason='window_closed'] 结束接管原因
+ * @returns {Promise<{ ok: boolean, account: object, seq?: number }>}
+ */
+export function closeAccountTakeover(id, reason = 'window_closed') {
+  return request(`/api/accounts/${encodeURIComponent(id)}/takeover/close`, {
+    method: 'POST',
+    body: JSON.stringify({ reason }),
+  });
+}
+
+/**
+ * 执行小号元宝一键归集给大号（大号自动备齐首乌丹并逐一定向挂单，小号购买领回后大号统一收款）。
+ * @param {{ mainAccountId: string, altAccountIds?: string[], reserveYuanbao?: number }} payload 归集参数
+ * @returns {Promise<{
+ *   ok: boolean,
+ *   mainAccountId: string,
+ *   totalGross: number,
+ *   totalFee: number,
+ *   totalNet: number,
+ *   claimedYuanbao: number,
+ *   autoSupply?: { withdrawnFromWarehouse?: number, boughtFromShop?: number },
+ *   results: Array<object>,
+ *   accounts?: Array<object>,
+ *   seq?: number
+ * }>}
+ */
+export function transferMatrixYuanbao(payload) {
+  return request('/api/accounts/transfer-yuanbao', {
+    method: 'POST',
+    body: JSON.stringify(payload),
   });
 }

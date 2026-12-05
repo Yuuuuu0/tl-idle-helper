@@ -7,11 +7,14 @@
 import { computed, ref } from 'vue';
 import {
   AlertTriangle,
+  AppWindow,
   ArrowRightLeft,
   Clock,
   Coins,
   Crown,
   Edit3,
+  ExternalLink,
+  Gem,
   KeyRound,
   Loader2,
   MapPin,
@@ -31,6 +34,7 @@ import {
   formatCoins,
   formatCompactNumber,
   formatDuration,
+  formatExactYuanbao,
   formatFragmentRate,
   formatSectName,
   formatServerHost,
@@ -60,7 +64,7 @@ const props = defineProps({
   },
 });
 
-const emit = defineEmits(['select', 'action', 'edit', 'delete']);
+const emit = defineEmits(['select', 'action', 'takeover', 'edit', 'delete']);
 
 const keepDataOnDelete = ref(false);
 
@@ -73,7 +77,20 @@ const isConnecting = computed(
   () => props.account.connectionState === 'connecting' || props.account.connectionState === 'reconnecting',
 );
 const isYielded = computed(() => props.account.connectionState === 'yielded');
+const isTakeoverActive = computed(() => isYielded.value && Boolean(props.account.takeoverActive));
 const isAuthFailed = computed(() => props.account.connectionState === 'auth_failed');
+
+const stateBadgeLabel = computed(() => {
+  return isTakeoverActive.value ? '弹窗接管' : stateMeta.value.label;
+});
+
+const exactYuanbaoText = computed(() => {
+  return formatExactYuanbao(props.account.role?.yuanbao);
+});
+
+const hasYuanbao = computed(() => {
+  return Math.floor(Number(props.account.role?.yuanbao) || 0) > 0;
+});
 
 const roleHeadline = computed(() => {
   const role = props.account.role;
@@ -152,23 +169,31 @@ function handleConfirmDelete() {
         </div>
       </div>
 
-      <span class="state-pill" :class="`state-pill--${stateMeta.tone}`">
+      <span
+        class="state-pill"
+        :class="isTakeoverActive ? 'state-pill--takeover' : `state-pill--${stateMeta.tone}`"
+      >
         <Loader2 v-if="isConnecting" :size="11" class="icon-spin" />
         <ShieldAlert v-else-if="isAuthFailed" :size="11" />
+        <AppWindow v-else-if="isTakeoverActive" :size="11" />
         <ArrowRightLeft v-else-if="isYielded" :size="11" />
         <WifiOff v-else-if="account.connectionState === 'disconnected'" :size="11" />
         <span v-else class="status-beacon" :class="`status-beacon--${stateMeta.tone}`"></span>
-        <span>{{ stateMeta.label }}</span>
+        <span>{{ stateBadgeLabel }}</span>
       </span>
     </div>
 
-    <!-- 行 2：角色身份与当前地图 -->
+    <!-- 行 2：角色身份、精确元宝徽标（标准与紧凑模式均可见）与当前地图 -->
     <div v-if="account.role" class="role-meta">
       <div class="role-meta-top">
         <span class="role-headline" :title="roleHeadline">{{ roleHeadline }}</span>
-        <span v-if="account.role.combatPower" class="combat-power tabular-nums" title="当前战力">
-          <Swords :size="11" />
-          {{ formatCompactNumber(account.role.combatPower) }}
+        <span
+          class="yuanbao-badge tabular-nums"
+          :class="{ 'yuanbao-badge--zero': !hasYuanbao }"
+          :title="`当前角色精确元宝：${exactYuanbaoText} 元宝`"
+        >
+          <Gem :size="11" class="yuanbao-badge-icon" />
+          <span>{{ exactYuanbaoText }} 元宝</span>
         </span>
       </div>
       <div class="role-meta-sub">
@@ -182,6 +207,10 @@ function handleConfirmDelete() {
           :class="battleStageLabel === '战斗中' ? 'stage-tag--active' : ''"
         >
           {{ battleStageLabel }}
+        </span>
+        <span v-if="account.role.combatPower" class="combat-power tabular-nums" title="当前战力">
+          <Swords :size="10" />
+          {{ formatCompactNumber(account.role.combatPower) }}
         </span>
         <span class="server-tag" :title="account.serverUrl">{{ formatServerHost(account.serverUrl) }}</span>
       </div>
@@ -199,8 +228,39 @@ function handleConfirmDelete() {
       </div>
     </div>
 
+    <!-- 弹窗接管醒目控制条 -->
+    <div v-if="isTakeoverActive" class="tactical-banner tactical-banner--takeover" @click.stop>
+      <div class="tactical-banner-info">
+        <AppWindow :size="13" class="banner-icon" />
+        <span>弹窗接管中 · 关闭游戏窗口自动恢复托管</span>
+      </div>
+      <div class="tactical-banner-actions">
+        <a-tooltip title="聚焦已打开的游戏窗口，若窗口丢失将自动重新打开">
+          <a-button
+            size="small"
+            class="takeover-reopen-btn"
+            :loading="busy"
+            @click="emit('takeover', account.id)"
+          >
+            <ExternalLink :size="12" />
+            <span>聚焦 / 重开窗口</span>
+          </a-button>
+        </a-tooltip>
+        <a-button
+          size="small"
+          type="primary"
+          class="yield-resume-btn"
+          :loading="busy"
+          @click="emit('action', account.id, 'resume')"
+        >
+          <RotateCcw :size="12" />
+          <span>立即收回托管</span>
+        </a-button>
+      </div>
+    </div>
+
     <!-- 顶号让位醒目控制条 -->
-    <div v-if="isYielded" class="tactical-banner tactical-banner--yield" @click.stop>
+    <div v-else-if="isYielded" class="tactical-banner tactical-banner--yield" @click.stop>
       <div class="tactical-banner-info">
         <Clock :size="13" class="banner-icon" />
         <span class="tabular-nums">{{ yieldStatusText }}</span>
@@ -254,12 +314,17 @@ function handleConfirmDelete() {
     <!-- 资产与单号每小时收益摘要（标准视图展示） -->
     <div v-if="!compact" class="metrics-grid tabular-nums">
       <div class="metric-box">
-        <span class="metric-key">金币 / 元宝</span>
+        <span class="metric-key">金币 / 精确元宝</span>
         <span class="metric-val" :title="account.role ? formatCoins(account.role.money) : '—'">
           {{ account.role ? formatStatsCoins(account.role.money) : '—' }}
         </span>
-        <span class="metric-sub">
-          {{ account.role ? `${formatCompactNumber(account.role.yuanbao)} 元宝` : '未登录' }}
+        <span
+          class="metric-sub"
+          :class="{ 'metric-sub--yuanbao': account.role && hasYuanbao }"
+          :title="account.role ? `${exactYuanbaoText} 元宝` : '未登录'"
+        >
+          <Gem v-if="account.role" :size="10" class="inline-coin-icon" />
+          <span>{{ account.role ? `${exactYuanbaoText} 元宝` : '未登录' }}</span>
         </span>
       </div>
 
@@ -302,15 +367,20 @@ function handleConfirmDelete() {
           </a-button>
         </a-tooltip>
 
-        <a-button
+        <a-tooltip
           v-if="isOnline || isConnecting"
-          size="small"
-          :loading="busy"
-          @click="emit('action', account.id, 'yield')"
+          title="停战让位并免登弹窗打开游戏，关闭游戏窗口自动恢复托管"
         >
-          <ArrowRightLeft :size="12" />
-          <span>让位</span>
-        </a-button>
+          <a-button
+            size="small"
+            class="takeover-trigger-btn"
+            :loading="busy"
+            @click="emit('takeover', account.id)"
+          >
+            <AppWindow :size="12" />
+            <span>弹窗接管</span>
+          </a-button>
+        </a-tooltip>
         <a-button
           v-else-if="isYielded"
           size="small"
@@ -318,7 +388,7 @@ function handleConfirmDelete() {
           @click="emit('action', account.id, 'resume')"
         >
           <RotateCcw :size="12" />
-          <span>恢复接管</span>
+          <span>{{ isTakeoverActive ? '收回托管' : '恢复接管' }}</span>
         </a-button>
         <a-button
           v-else-if="isAuthFailed"
@@ -536,6 +606,13 @@ function handleConfirmDelete() {
   border: 1px solid rgba(255, 180, 84, 0.42);
 }
 
+.state-pill--takeover {
+  color: #ffe3a3;
+  background: linear-gradient(135deg, rgba(255, 180, 84, 0.24), rgba(226, 189, 107, 0.14));
+  border: 1px solid rgba(242, 211, 138, 0.5);
+  box-shadow: 0 0 12px rgba(255, 180, 84, 0.14);
+}
+
 .state-pill--err {
   color: var(--cinnabar);
   background: var(--cinnabar-soft);
@@ -579,9 +656,43 @@ function handleConfirmDelete() {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--gold);
   flex-shrink: 0;
+}
+
+.yuanbao-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: #fff1c7;
+  background: linear-gradient(135deg, rgba(242, 211, 138, 0.22) 0%, rgba(212, 171, 83, 0.1) 100%);
+  border: 1px solid rgba(242, 211, 138, 0.44);
+  box-shadow: inset 0 1px 0 rgba(255, 246, 219, 0.18);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.yuanbao-badge-icon {
+  color: var(--gold-bright);
+  flex-shrink: 0;
+}
+
+.yuanbao-badge--zero {
+  color: var(--text-muted);
+  font-weight: 500;
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.08);
+  box-shadow: none;
+}
+
+.yuanbao-badge--zero .yuanbao-badge-icon {
+  color: var(--text-muted);
 }
 
 .role-meta-sub {
@@ -641,6 +752,40 @@ function handleConfirmDelete() {
   background: linear-gradient(90deg, rgba(255, 180, 84, 0.16), rgba(255, 180, 84, 0.06));
   border: 1px solid rgba(255, 180, 84, 0.36);
   color: #ffd399;
+}
+
+.tactical-banner--takeover {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+  padding: 8px 10px;
+  background: linear-gradient(135deg, rgba(255, 180, 84, 0.18) 0%, rgba(226, 189, 107, 0.07) 100%);
+  border: 1px solid rgba(242, 211, 138, 0.44);
+  color: #ffe2a8;
+  box-shadow: inset 0 1px 0 rgba(255, 240, 198, 0.12);
+}
+
+.tactical-banner--takeover .tactical-banner-info span {
+  white-space: normal;
+  line-height: 1.35;
+}
+
+.tactical-banner-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.takeover-reopen-btn {
+  border-color: rgba(242, 211, 138, 0.38) !important;
+  background: rgba(22, 20, 16, 0.65) !important;
+  color: #fff1c7 !important;
+}
+
+.takeover-reopen-btn:hover {
+  border-color: rgba(242, 211, 138, 0.72) !important;
+  background: rgba(226, 189, 107, 0.18) !important;
 }
 
 .tactical-banner--err {
@@ -760,9 +905,25 @@ function handleConfirmDelete() {
   text-overflow: ellipsis;
 }
 
+.metric-sub--yuanbao {
+  color: var(--gold-bright);
+  font-weight: 500;
+}
+
 .inline-coin-icon {
   color: var(--gold);
   flex-shrink: 0;
+}
+
+.takeover-trigger-btn:not(:disabled) {
+  border-color: rgba(226, 189, 107, 0.36) !important;
+  color: #f6e4b6 !important;
+}
+
+.takeover-trigger-btn:not(:disabled):hover {
+  border-color: rgba(242, 211, 138, 0.72) !important;
+  background: rgba(226, 189, 107, 0.16) !important;
+  color: #fff6dc !important;
 }
 
 /* 底部快捷控制 */

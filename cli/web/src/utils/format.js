@@ -15,6 +15,17 @@ export function formatSectName(sectId) {
 }
 
 /**
+ * 将元宝数量格式化为精确中文千分位整数字符串。
+ * @param {number|null|undefined} value 元宝余额
+ * @returns {string} 千分位整数文本（如 "12,345"）
+ */
+export function formatExactYuanbao(value) {
+  const n = Number(value);
+  const safe = Number.isFinite(n) ? Math.trunc(n) : 0;
+  return safe.toLocaleString('zh-CN');
+}
+
+/**
  * 将大数值格式化为中文紧凑读数（万 / 亿），与 TLPolicy.statsNumber 保持一致。
  * @param {number|null|undefined} value 数值
  * @returns {string} 格式化后的字符串

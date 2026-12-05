@@ -39,6 +39,18 @@ const props = defineProps({
     type: Number,
     default: 0,
   },
+  scriptUpdate: {
+    type: Object,
+    default: () => ({
+      checking: false,
+      hasUpdate: false,
+      currentVersion: '',
+      remoteVersion: '',
+      hasImportantUpdate: false,
+      releaseCount: 0,
+      comparison: 0,
+    }),
+  },
 });
 
 const emit = defineEmits(['open-create', 'open-clone', 'open-backup', 'open-script-update', 'quick-filter']);
@@ -57,6 +69,40 @@ const netGoldTooltip = computed(() => {
   const gross = formatStatsCoins(props.metrics.totalGrossGoldPerHour);
   const potion = formatStatsCoins(props.metrics.totalPotionCostPerHour);
   return `全矩阵毛金币 ${gross}/时 − 药费 ${potion}/时`;
+});
+
+/** 顶栏「更新脚本」按钮的新版本胶囊文案 */
+const scriptUpdateBadgeText = computed(() => {
+  const info = props.scriptUpdate;
+  if (!info?.hasUpdate) return '';
+  if (info.remoteVersion) {
+    return `v${info.remoteVersion}`;
+  }
+  return '有更新';
+});
+
+/** 顶栏「更新脚本」按钮的动态提示文案 */
+const scriptUpdateTooltip = computed(() => {
+  const info = props.scriptUpdate || {};
+  if (info.hasUpdate) {
+    const remote = info.remoteVersion ? `v${info.remoteVersion}` : '最新版本';
+    const current = info.currentVersion ? `（当前 v${info.currentVersion}）` : '';
+    const countHint = info.releaseCount > 1 ? `，共 ${info.releaseCount} 个版本变更` : '';
+    if (info.hasImportantUpdate) {
+      return `发现含重要变更的新版本 ${remote}${current}${countHint}，点击查看变更说明并无感热重载`;
+    }
+    if (info.comparison === 0) {
+      return `发现同版本 ${remote} 上游代码修订${current}，点击查看详情并无感热重载`;
+    }
+    return `发现新版本 ${remote}${current}${countHint}，点击查看变更说明并无感热重载`;
+  }
+  if (info.checking) {
+    return '正在后台检查上游挂机脚本最新版本…';
+  }
+  if (info.currentVersion) {
+    return `当前挂机脚本 v${info.currentVersion}，点击检查或更新上游脚本（无感热重载不断线）`;
+  }
+  return '从上游 GitHub 检查并更新 tl-autopilot.user.js 挂机脚本（无感热重载不断线）';
 });
 </script>
 
@@ -173,10 +219,34 @@ const netGoldTooltip = computed(() => {
 
     <!-- 右侧矩阵级主操作按钮 -->
     <div class="header-actions">
-      <a-tooltip title="从上游 GitHub 手动检查并更新 tl-autopilot.user.js 挂机脚本（无感热重载不断线）">
-        <a-button @click="emit('open-script-update')">
-          <RefreshCw :size="14" />
+      <a-tooltip :title="scriptUpdateTooltip">
+        <a-button
+          class="script-update-btn"
+          :class="{
+            'script-update-btn--available': scriptUpdate?.hasUpdate && !scriptUpdate?.hasImportantUpdate,
+            'script-update-btn--important': scriptUpdate?.hasUpdate && scriptUpdate?.hasImportantUpdate,
+          }"
+          @click="emit('open-script-update')"
+        >
+          <span
+            v-if="scriptUpdate?.hasUpdate"
+            class="update-beacon"
+            :class="scriptUpdate?.hasImportantUpdate ? 'update-beacon--important' : 'update-beacon--gold'"
+            aria-hidden="true"
+          ></span>
+          <RefreshCw
+            v-else
+            :size="14"
+            :class="{ 'icon-spin': scriptUpdate?.checking }"
+          />
           <span>更新脚本</span>
+          <span
+            v-if="scriptUpdate?.hasUpdate && scriptUpdateBadgeText"
+            class="version-pill tabular-nums"
+            :class="{ 'version-pill--important': scriptUpdate?.hasImportantUpdate }"
+          >
+            {{ scriptUpdateBadgeText }}
+          </span>
         </a-button>
       </a-tooltip>
       <a-tooltip title="导出全矩阵编队与策略备份，或从备份文件批量恢复">
@@ -438,6 +508,109 @@ const netGoldTooltip = computed(() => {
   align-items: center;
   gap: 8px;
   flex-shrink: 0;
+}
+
+.script-update-btn.ant-btn-default.script-update-btn--available:not(:disabled) {
+  background: linear-gradient(180deg, rgba(226, 189, 107, 0.17) 0%, rgba(226, 189, 107, 0.08) 100%);
+  border-color: rgba(226, 189, 107, 0.48);
+  color: #fff4d6;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 0 14px rgba(226, 189, 107, 0.14);
+}
+
+.script-update-btn.ant-btn-default.script-update-btn--available:not(:disabled):hover {
+  background: linear-gradient(180deg, rgba(226, 189, 107, 0.24) 0%, rgba(226, 189, 107, 0.13) 100%);
+  border-color: rgba(242, 211, 138, 0.72);
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 0 18px rgba(226, 189, 107, 0.26);
+}
+
+.script-update-btn.ant-btn-default.script-update-btn--important:not(:disabled) {
+  background: linear-gradient(180deg, rgba(255, 180, 84, 0.2) 0%, rgba(255, 107, 122, 0.12) 100%);
+  border-color: rgba(255, 180, 84, 0.58);
+  color: #fff1dc;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 0 16px rgba(255, 140, 152, 0.18);
+}
+
+.script-update-btn.ant-btn-default.script-update-btn--important:not(:disabled):hover {
+  background: linear-gradient(180deg, rgba(255, 180, 84, 0.28) 0%, rgba(255, 107, 122, 0.18) 100%);
+  border-color: rgba(255, 180, 84, 0.8);
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 0 20px rgba(255, 180, 84, 0.3);
+}
+
+.update-beacon {
+  position: relative;
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.update-beacon--gold {
+  background: var(--gold-bright);
+  box-shadow: 0 0 8px rgba(242, 211, 138, 0.75);
+}
+
+.update-beacon--gold::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(242, 211, 138, 0.65);
+  animation: update-beacon-pulse 2.1s var(--ease-out-expo) infinite;
+}
+
+.update-beacon--important {
+  background: var(--amber);
+  box-shadow: 0 0 9px rgba(255, 180, 84, 0.85);
+}
+
+.update-beacon--important::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 140, 152, 0.75);
+  animation: update-beacon-pulse 1.65s var(--ease-out-expo) infinite;
+}
+
+.version-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--gold-bright);
+  background: rgba(226, 189, 107, 0.2);
+  border: 1px solid rgba(226, 189, 107, 0.38);
+}
+
+.version-pill--important {
+  color: #ffe8c8;
+  background: rgba(255, 140, 152, 0.24);
+  border-color: rgba(255, 180, 84, 0.55);
+}
+
+@keyframes update-beacon-pulse {
+  0% {
+    transform: scale(0.85);
+    opacity: 0.92;
+  }
+  70%,
+  100% {
+    transform: scale(2.05);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .update-beacon::after {
+    animation: none !important;
+  }
 }
 
 @media (max-width: 1220px) {

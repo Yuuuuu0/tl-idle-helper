@@ -7,6 +7,7 @@ import { message } from 'ant-design-vue';
 import {
   batchAccountAction,
   cloneAccountConfig,
+  closeAccountTakeover,
   createAccount,
   deleteAccount,
   exportAccountData,
@@ -15,18 +16,22 @@ import {
   importAccountData,
   importMatrixBundle,
   sendAccountAction,
+  startAccountTakeover,
+  transferMatrixYuanbao,
   updateAccount,
 } from '../services/api.js';
 import { MatrixWsClient } from '../services/ws-client.js';
 import { RemoteControllerProxy } from '../bridge/remote-controller.js';
+import { createTakeoverWindowManager } from '../utils/takeover-window.js';
 
 const SELECTED_STORAGE_KEY = 'tl-matrix:selected-account-id';
 
 /**
  * 创建多账号矩阵控制台的状态管理实例。
+ * @param {{ onScriptUpdated?: (msg: object) => void }} [options] 可选生命周期钩子
  * @returns {object} 响应式状态与业务操作集合
  */
-export function useMatrixStore() {
+export function useMatrixStore(options = {}) {
   const accounts = ref([]);
   const loadingAccounts = ref(false);
   const selectedAccountId = ref(null);
@@ -36,6 +41,24 @@ export function useMatrixStore() {
   const batchBusy = ref(false);
   /** 服务端状态单调版本号，用于丢弃慢速隧道上滞后到达的旧 ACCOUNTS_SNAPSHOT */
   let lastAccountsSeq = 0;
+  /** WebSocket SCRIPT_UPDATED 广播回调集合 */
+  const scriptUpdatedListeners = new Set();
+  if (typeof options?.onScriptUpdated === 'function') {
+    scriptUpdatedListeners.add(options.onScriptUpdated);
+  }
+
+  /**
+   * 订阅服务端广播的 SCRIPT_UPDATED 消息，返回取消订阅函数。
+   * @param {(msg: object) => void} listener 回调函数
+   * @returns {() => void} 取消订阅句柄
+   */
+  function onScriptUpdated(listener) {
+    if (typeof listener !== 'function') return () => {};
+    scriptUpdatedListeners.add(listener);
+    return () => {
+      scriptUpdatedListeners.delete(listener);
+    };
+  }
 
   /**
    * 推进已知服务端状态版本号。
@@ -172,6 +195,14 @@ export function useMatrixStore() {
         controllerProxy.applyTick(msg);
       } else if (msg.type === 'ACCOUNT_PREVIEW_RESULT') {
         controllerProxy.applyPreviewResult(msg);
+      } else if (msg.type === 'SCRIPT_UPDATED') {
+        for (const listener of scriptUpdatedListeners) {
+          try {
+            listener(msg);
+          } catch {
+            // 忽略单个监听者异常，避免中断 WebSocket 消息循环
+          }
+        }
       }
     },
   });
@@ -188,6 +219,29 @@ export function useMatrixStore() {
       advanceAccountsSeq(seq);
       upsertAccountSummary(account);
     },
+  });
+
+  /** 弹窗接管窗口管理器（维护 Map<accountId, Window> 与 500ms 关闭监测轮询） */
+  const takeoverManager = createTakeoverWindowManager({
+    startTakeover: startAccountTakeover,
+    closeTakeover: closeAccountTakeover,
+    getAccount(id) {
+      return accounts.value.find((item) => item.id === id) || null;
+    },
+    onAccountUpdated(account, seq) {
+      advanceAccountsSeq(seq);
+      upsertAccountSummary(account);
+      if (selectedAccountId.value === account?.id) {
+        controllerProxy.syncSummary(account, seq);
+      }
+    },
+    setAccountBusy,
+    notify(type, text) {
+      if (typeof message[type] === 'function') {
+        message[type](text);
+      }
+    },
+    pollMs: 500,
   });
 
   /**
@@ -311,6 +365,7 @@ export function useMatrixStore() {
    * @returns {Promise<void>}
    */
   async function handleDeleteAccount(id, keepData = false) {
+    takeoverManager.closeForAccount(id);
     setAccountBusy(id, true);
     try {
       const res = await deleteAccount(id, { keepData });
@@ -326,6 +381,31 @@ export function useMatrixStore() {
   }
 
   /**
+   * 发起或聚焦指定账号的弹窗接管（同步开窗防浏览器拦截，关闭窗口自动恢复托管）。
+   * @param {string} id 账号 ID
+   * @returns {Promise<boolean>} 是否成功打开或聚焦游戏窗口
+   */
+  function handleTakeoverAccount(id) {
+    return takeoverManager.openForAccount(id);
+  }
+
+  /**
+   * 执行小号元宝一键归集给大号，并在完成后同步刷新全矩阵账号余额。
+   * @param {{ mainAccountId: string, altAccountIds?: string[], reserveYuanbao?: number }} payload 归集请求参数
+   * @returns {Promise<object>} 归集汇总与逐号明细
+   */
+  async function handleTransferYuanbao(payload) {
+    const res = await transferMatrixYuanbao(payload);
+    advanceAccountsSeq(res?.seq);
+    if (Array.isArray(res?.accounts)) {
+      applyAccountsSnapshot(res.accounts, res.seq);
+    } else {
+      await refreshAccounts({ silent: true });
+    }
+    return res;
+  }
+
+  /**
    * 对指定账号执行连接、断开、让位、恢复接管或启停托管动作。
    * @param {string} id 账号 ID
    * @param {string} action 动作名
@@ -333,6 +413,9 @@ export function useMatrixStore() {
    * @returns {Promise<void>}
    */
   async function handleAccountAction(id, action, payload = {}) {
+    if (action === 'resume' || action === 'disconnect' || action === 'connect' || action === 'yield') {
+      takeoverManager.closeForAccount(id);
+    }
     setAccountBusy(id, true);
     const toastLabels = {
       connect: '正在建立连接',
@@ -385,6 +468,9 @@ export function useMatrixStore() {
    * @returns {Promise<object|null>}
    */
   async function handleBatchAction(action, options = {}) {
+    if (action === 'resume' || action === 'disconnect' || action === 'connect' || action === 'yield') {
+      takeoverManager.closeMany(options.accountIds);
+    }
     batchBusy.value = true;
     const actionNames = {
       startAutopilot: '启动托管',
@@ -552,6 +638,8 @@ export function useMatrixStore() {
 
   onBeforeUnmount(() => {
     if (clockTimer) clearInterval(clockTimer);
+    scriptUpdatedListeners.clear();
+    takeoverManager.destroy();
     wsClient.close();
     controllerProxy.destroy();
   });
@@ -568,12 +656,15 @@ export function useMatrixStore() {
     matrixMetrics,
     wsClient,
     controllerProxy,
+    onScriptUpdated,
     selectAccount,
     refreshAccounts,
     handleCreateAccount,
     handleUpdateAccount,
     handleDeleteAccount,
     handleAccountAction,
+    handleTakeoverAccount,
+    handleTransferYuanbao,
     handleBatchAction,
     handleCloneConfig,
     handleExportSingleAccount,
