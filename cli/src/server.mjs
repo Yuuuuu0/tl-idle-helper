@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { WebSocketServer } from 'ws';
+import WebSocket, { WebSocketServer } from 'ws';
 import { buildBrowserVendorBundle } from './runtime-loader.mjs';
 import { ScriptUpdater } from './script-updater.mjs';
 import { parseTagged, stringifyTagged } from './serializer.mjs';
@@ -13,6 +13,36 @@ const DEFAULT_WEB_DIST_DIR = path.resolve(__dirname, '../web/dist');
 const MAX_BODY_BYTES = 20 * 1024 * 1024;
 /** 单连接 WebSocket 发送缓冲背压阈值（超过则跳过周期性快照/心跳推送，防止慢速隧道积压旧帧） */
 const WS_BACKPRESSURE_LIMIT_BYTES = 256 * 1024;
+const CHROME_USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const TAKEOVER_PASSWORD_PROXY_TOKEN = '__CLI_PASSWORD_PROXY__';
+const UPSTREAM_FETCH_TIMEOUT_MS = 15000;
+const PLAY_HTML_CACHE_TTL_MS = 60000;
+const MAX_PENDING_PROXY_MESSAGES = 256;
+const MAX_ASSET_CACHE_ENTRIES = 256;
+const MAX_ASSET_CACHE_ITEM_BYTES = 512 * 1024;
+const DEFAULT_GAME_SERVER_URL = 'https://tl2.jayczee.top:11212';
+
+const GAME_ASSET_PREFIXES = [
+  '/appearance/',
+  '/gems/',
+  '/skill-hits/',
+  '/fonts/',
+  '/battlefield/',
+  '/src/',
+  '/models/',
+  '/audio/',
+  '/assets/',
+];
+
+const GAME_ASSET_EXACT_PATHS = new Set([
+  '/art-manifest.json',
+  '/favicon.png',
+  '/favicon.ico',
+]);
+
+const GAME_ASSET_EXT_RE =
+  /\.(?:png|jpe?g|webp|gif|svg|ico|woff2?|ttf|otf|eot|css|m?js|json|mp3|wav|ogg|glb|wasm)$/i;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -25,10 +55,18 @@ const MIME_TYPES = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
+  '.gif': 'image/gif',
   '.ico': 'image/x-icon',
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
   '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.eot': 'application/vnd.ms-fontobject',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.glb': 'model/gltf-binary',
+  '.wasm': 'application/wasm',
   '.map': 'application/json; charset=utf-8',
 };
 
@@ -74,6 +112,328 @@ function sendJson(res, statusCode, payload) {
     'Cache-Control': 'no-store',
   });
   res.end(body);
+}
+
+/**
+ * 读取可选 JSON 或纯文本请求体（兼容空体与 navigator.sendBeacon 的 text/plain 负载）。
+ *
+ * @param {http.IncomingMessage} req HTTP 请求对象
+ * @returns {Promise<object>} 解析后的对象
+ */
+function readOptionalJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let total = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > MAX_BODY_BYTES) {
+        const err = new Error('请求体超过允许大小上限');
+        err.statusCode = 413;
+        reject(err);
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const text = Buffer.concat(chunks).toString('utf8').trim();
+      if (!text) return resolve({});
+      try {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return resolve(parsed);
+        }
+        return resolve({ reason: String(parsed ?? '') });
+      } catch {
+        return resolve({ reason: text });
+      }
+    });
+    req.on('error', (err) => reject(err));
+  });
+}
+
+/**
+ * 判断 WebSocket 关闭码是否可安全主动发送（排除 1005/1006/1015 等协议保留状态码）。
+ *
+ * @param {number} code WebSocket 关闭状态码
+ * @returns {boolean} 是否可传入 ws.close(code)
+ */
+function isValidWsCloseCode(code) {
+  if (!Number.isInteger(code)) return false;
+  if (code === 1000) return true;
+  if (code >= 1001 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006) return true;
+  if (code >= 3000 && code <= 4999) return true;
+  return false;
+}
+
+/**
+ * 安全关闭 WebSocket 连接，规避非法 close code 或超长 reason 导致抛出异常。
+ *
+ * @param {import('ws').WebSocket} ws 目标连接
+ * @param {number} [code] 原始关闭码
+ * @param {string} [reason=''] 关闭说明
+ */
+function safeCloseWs(ws, code, reason = '') {
+  if (!ws || ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED) return;
+  try {
+    if (isValidWsCloseCode(code)) {
+      let reasonText = typeof reason === 'string' ? reason : '';
+      if (Buffer.byteLength(reasonText, 'utf8') > 120) {
+        reasonText = Buffer.from(reasonText, 'utf8').subarray(0, 120).toString('utf8');
+      }
+      ws.close(code, reasonText);
+    } else {
+      ws.close();
+    }
+  } catch {
+    try {
+      ws.terminate();
+    } catch {
+      // 忽略终止异常
+    }
+  }
+}
+
+/**
+ * 转义内联 `<script>` 中的 JSON 字符串，防止 `</script>` 注入。
+ *
+ * @param {unknown} value 待序列化值
+ * @returns {string} 安全 JSON 文本
+ */
+function safeJsonForInlineScript(value) {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+/**
+ * 对 HTML 文本做基础实体转义。
+ *
+ * @param {string} text 原始文本
+ * @returns {string} 转义后的安全 HTML 文本
+ */
+function escapeHtml(text) {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/**
+ * 生成深色风格的弹窗接管友好提示页（用于票据失效或上游拉取异常）。
+ *
+ * @param {string} title 标题文案
+ * @param {string} description 详细提示文案
+ * @returns {string} 完整 HTML 页面
+ */
+function buildTakeoverErrorHtml(title, description) {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(title)}</title>
+  <style>
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif; background: #0d1016; color: #e8dec5; display: grid; place-items: center; min-height: 100vh; }
+    main { max-width: 460px; padding: 28px 30px; background: #151a24; border: 1px solid #3c3322; border-radius: 10px; line-height: 1.7; text-align: center; }
+    h1 { margin: 0 0 12px; font-size: 19px; color: #f0d684; }
+    p { margin: 0 0 20px; color: #c7bda6; font-size: 14px; }
+    button { background: #c59b43; color: #12151d; border: none; border-radius: 6px; padding: 8px 20px; font-size: 14px; font-weight: 600; cursor: pointer; }
+    button:hover { background: #d9b056; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>${escapeHtml(title)}</h1>
+    <p>${escapeHtml(description)}</p>
+    <button type="button" onclick="window.close()">关闭窗口</button>
+  </main>
+</body>
+</html>`;
+}
+
+/**
+ * 生成指定账号专属的接管票据 Cookie 名称（仅含 ASCII 安全字符，供弹窗 F5 刷新在已清理 URL 查询串后鉴权）。
+ *
+ * @param {string} accountId 账号 ID
+ * @returns {string} Cookie 键名
+ */
+function getTakeoverCookieName(accountId) {
+  const hex = Buffer.from(String(accountId || ''), 'utf8').toString('hex').slice(0, 32);
+  return `tl_tk_${hex || 'default'}`;
+}
+
+/**
+ * 从 HTTP Cookie 请求头中提取指定键的值。
+ *
+ * @param {string | undefined} cookieHeader 原始 Cookie 请求头
+ * @param {string} targetName 目标 Cookie 名
+ * @returns {string} 解码后的 Cookie 值（不存在时返回空字符串）
+ */
+function readCookieValue(cookieHeader, targetName) {
+  if (!cookieHeader || typeof cookieHeader !== 'string' || !targetName) return '';
+  const pairs = cookieHeader.split(';');
+  for (const rawPair of pairs) {
+    const eqIdx = rawPair.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = rawPair.slice(0, eqIdx).trim();
+    if (key !== targetName) continue;
+    const rawVal = rawPair.slice(eqIdx + 1).trim();
+    try {
+      return decodeURIComponent(rawVal);
+    } catch {
+      return rawVal;
+    }
+  }
+  return '';
+}
+
+/**
+ * 从 URL 查询参数（优先 `tk`，兼容 `ticket`）或同路径 HttpOnly Cookie 中提取弹窗接管票据。
+ *
+ * @param {URLSearchParams} searchParams 查询参数对象
+ * @param {http.IncomingMessage | undefined} req HTTP 请求对象
+ * @param {string} accountId 账号 ID
+ * @returns {string} 提取到的票据字符串
+ */
+function extractTakeoverTicket(searchParams, req, accountId) {
+  const fromQuery = searchParams.get('tk') || searchParams.get('ticket');
+  if (fromQuery) return fromQuery;
+  return readCookieValue(req?.headers?.cookie, getTakeoverCookieName(accountId));
+}
+
+/**
+ * 判断本地未命中的静态路径是否属于上游游戏客户端资源（纹理、图标、字体、脚本、样式或清单）。
+ *
+ * @param {string} decodedPath 已解码的请求路径
+ * @returns {boolean} 是否应回源代理至游戏服务器
+ */
+function isProxyableGameAssetPath(decodedPath) {
+  if (
+    !decodedPath ||
+    decodedPath === '/' ||
+    decodedPath.includes('\0') ||
+    decodedPath.includes('\\') ||
+    decodedPath.includes('://') ||
+    decodedPath.split('/').some((seg) => seg === '..')
+  ) {
+    return false;
+  }
+  if (GAME_ASSET_EXACT_PATHS.has(decodedPath)) return true;
+  if (GAME_ASSET_PREFIXES.some((prefix) => decodedPath.startsWith(prefix))) return true;
+  return GAME_ASSET_EXT_RE.test(decodedPath);
+}
+
+/**
+ * 从上游游戏首页 HTML 的 `<meta name="tlbb-static-cdn">` 中提取官方静态 CDN 源站地址。
+ *
+ * @param {string} rawHtml 上游原始 HTML
+ * @param {string} fallbackOrigin 未配置 CDN 时的游戏服源站地址
+ * @returns {string} 静态资源直连源站（无末尾斜杠）
+ */
+function extractStaticCdnOrigin(rawHtml, fallbackOrigin) {
+  const html = String(rawHtml || '');
+  const match =
+    /<meta\b[^>]*\bname=["']tlbb-static-cdn["'][^>]*\bcontent=["']([^"']+)["']/i.exec(html) ||
+    /<meta\b[^>]*\bcontent=["']([^"']+)["'][^>]*\bname=["']tlbb-static-cdn["']/i.exec(html);
+  if (match && match[1]) {
+    try {
+      const parsed = new URL(match[1].trim());
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return parsed.origin;
+      }
+    } catch {
+      // 忽略异常 meta，回退至游戏服源站
+    }
+  }
+  return String(fallbackOrigin || '').replace(/\/+$/, '');
+}
+
+/**
+ * 构造注入游戏首页 `<head>` 顶部的纯本地直连引导脚本：
+ * 1. 预置免登会话并强制切至 `#/` 游戏主界面（规避登录页 OAuth 回调误判）；
+ * 2. 将游戏内根路径静态资源重写至官方 CDN / 游戏服源站由本地浏览器直连加载（全账号共享同一份浏览器缓存、零服务器流量）；
+ * 3. 将 `/ws` 直接重写至目标游戏服 `wss://.../ws` 由本地浏览器直连通信（零中转延迟），并在 token 轮换或关窗时异步通知控制端。
+ *
+ * @param {object} params 引导参数
+ * @param {string} params.accountId 账号 ID
+ * @param {string} params.ticket 接管票据
+ * @param {string} params.username 登录用户名
+ * @param {string} params.sessionToken 会话令牌或密码代理占位符
+ * @param {string} params.label 账号备注名
+ * @param {string} [params.assetOrigin] 静态资源直连源站（优先官方 CDN）
+ * @param {string} [params.directWsBaseUrl] 游戏服 WebSocket 直连地址（如 wss://tl2.jayczee.top:11212/ws）
+ * @returns {string} `<script>` HTML 标签文本
+ */
+function buildTakeoverBootstrapScript({
+  accountId,
+  ticket,
+  username,
+  sessionToken,
+  label,
+  assetOrigin = '',
+  directWsBaseUrl = '',
+}) {
+  const encodedId = encodeURIComponent(accountId);
+  const titleText = `[接管中] ${label || username || accountId}`;
+  const effectiveToken = sessionToken || TAKEOVER_PASSWORD_PROXY_TOKEN;
+  const sessionPayload = {
+    username: username || '',
+    sessionToken: effectiveToken,
+  };
+  const credsPayload = { username: username || '' };
+  const tabMetaPayload = { title: titleText };
+  const cleanAssetOrigin = String(assetOrigin || '').replace(/\/+$/, '');
+  const cleanDirectWs =
+    effectiveToken !== TAKEOVER_PASSWORD_PROXY_TOKEN ? String(directWsBaseUrl || '').trim() : '';
+
+  return `<script data-tl-takeover-bootstrap="1">(function(){var titleText=${safeJsonForInlineScript(titleText)};var accountIdEnc=${safeJsonForInlineScript(encodedId)};var ticketVal=${safeJsonForInlineScript(ticket)};var initTokenVal=${safeJsonForInlineScript(effectiveToken)};var assetOriginVal=${safeJsonForInlineScript(cleanAssetOrigin)};var directWsVal=${safeJsonForInlineScript(cleanDirectWs)};try{sessionStorage.setItem('game_session',${safeJsonForInlineScript(JSON.stringify(sessionPayload))});if(typeof sessionStorage.removeItem==='function'){sessionStorage.removeItem('account_logout_notice');}if(typeof localStorage.removeItem==='function'){localStorage.removeItem('tlbb-static-cache-enabled');}localStorage.setItem('game_creds',${safeJsonForInlineScript(JSON.stringify(credsPayload))});localStorage.setItem('tlbb_custom_tab_meta',${safeJsonForInlineScript(JSON.stringify(tabMetaPayload))});document.title=titleText;if(!window.location.hash||window.location.hash.indexOf('#/login')!==-1||window.location.search){if(window.history&&typeof window.history.replaceState==='function'){window.history.replaceState(null,titleText,window.location.pathname+'#/');}else{window.location.hash='#/';}}}catch(e){}var assetPrefixRe=/^\\/(?:appearance|gems|skill-hits|fonts|battlefield|models|audio|assets|src)\\//;function rewriteAssetUrl(raw){if(typeof raw!=='string'||!assetOriginVal)return raw;if(assetPrefixRe.test(raw)||raw==='/art-manifest.json'||raw==='/favicon.png'||raw==='/favicon.ico'){return assetOriginVal+raw;}return raw;}if(assetOriginVal){if(typeof window.fetch==='function'){var nativeFetch=window.fetch;window.fetch=function(input,init){var nextInput=typeof input==='string'?rewriteAssetUrl(input):input;return arguments.length>1?nativeFetch.call(this,nextInput,init):nativeFetch.call(this,nextInput);};}if(typeof Element!=='undefined'&&Element.prototype&&typeof Element.prototype.setAttribute==='function'){var nativeSetAttr=Element.prototype.setAttribute;Element.prototype.setAttribute=function(name,val){var nextVal=(name==='src'||name==='href')&&typeof val==='string'?rewriteAssetUrl(val):val;return nativeSetAttr.call(this,name,nextVal);};}if(typeof HTMLImageElement!=='undefined'&&HTMLImageElement.prototype){var imgDesc=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'src');if(imgDesc&&typeof imgDesc.set==='function'){try{Object.defineProperty(HTMLImageElement.prototype,'src',{configurable:true,enumerable:imgDesc.enumerable,get:imgDesc.get,set:function(v){return imgDesc.set.call(this,typeof v==='string'?rewriteAssetUrl(v):v);}});}catch(e){}}}}if(typeof window.addEventListener==='function'){window.addEventListener('pagehide',function(){try{if(typeof navigator!=='undefined'&&typeof navigator.sendBeacon==='function'){navigator.sendBeacon('/api/accounts/'+accountIdEnc+'/takeover/unload?tk='+encodeURIComponent(ticketVal),'pagehide');}}catch(e){}});}var NativeWebSocket=window.WebSocket;if(typeof NativeWebSocket!=='function')return;function rewriteWsUrl(rawUrl){try{var parsed=new URL(String(rawUrl),window.location.href);if(parsed.pathname==='/ws'){if(directWsVal){var directTarget=new URL(directWsVal);parsed.searchParams.forEach(function(val,key){if(key!=='tk'&&key!=='ticket')directTarget.searchParams.append(key,val);});return{url:directTarget.toString(),isGameWs:true};}var proto=window.location.protocol==='https:'?'wss:':'ws:';var proxyTarget=new URL(proto+'//'+window.location.host+'/api/play-ws/'+accountIdEnc);parsed.searchParams.forEach(function(val,key){if(key!=='tk'&&key!=='ticket')proxyTarget.searchParams.append(key,val);});proxyTarget.searchParams.set('tk',ticketVal);return{url:proxyTarget.toString(),isGameWs:true};}}catch(e){}return{url:rawUrl,isGameWs:false};}function ProxyWebSocket(url,protocols){var resolved=rewriteWsUrl(url);var rewritten=resolved.url;var sock=arguments.length>1?new NativeWebSocket(rewritten,protocols):new NativeWebSocket(rewritten);if(directWsVal&&resolved.isGameWs&&String(rewritten).indexOf('lane=')===-1&&typeof sock.addEventListener==='function'){var onLoginMsg=function(ev){if(!ev||typeof ev.data!=='string')return;if(ev.data.indexOf('LOGIN_RESPONSE')===-1&&ev.data.indexOf('ENTER_GAME_RESPONSE')===-1)return;try{var pkt=JSON.parse(ev.data);if(pkt&&pkt.type==='LOGIN_RESPONSE'){if(pkt.success){sock.removeEventListener('message',onLoginMsg);var nextTok=pkt.data&&typeof pkt.data.sessionToken==='string'?pkt.data.sessionToken.trim():'';if(nextTok&&nextTok!==initTokenVal&&typeof window.fetch==='function'){initTokenVal=nextTok;window.fetch('/api/accounts/'+accountIdEnc+'/takeover/sync-token?tk='+encodeURIComponent(ticketVal),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionToken:nextTok})}).catch(function(){});}}}else if(pkt&&pkt.type==='ENTER_GAME_RESPONSE'){sock.removeEventListener('message',onLoginMsg);}}catch(e){}};sock.addEventListener('message',onLoginMsg);}return sock;}ProxyWebSocket.prototype=NativeWebSocket.prototype;ProxyWebSocket.CONNECTING=NativeWebSocket.CONNECTING;ProxyWebSocket.OPEN=NativeWebSocket.OPEN;ProxyWebSocket.CLOSING=NativeWebSocket.CLOSING;ProxyWebSocket.CLOSED=NativeWebSocket.CLOSED;try{Object.setPrototypeOf(ProxyWebSocket,NativeWebSocket);}catch(e){}window.WebSocket=ProxyWebSocket;})();</script>`;
+}
+
+/**
+ * 重写游戏首页 HTML：将根路径 `/assets/` 直接指向官方静态 CDN / 游戏源站（不经 CLI 服务器中转），并在 `<head>` 最前面注入纯直连引导脚本。
+ *
+ * @param {string} rawHtml 上游原始 HTML
+ * @param {object} params 引导注入参数
+ * @returns {string} 重写后的 HTML
+ */
+function rewritePlayHtml(rawHtml, params) {
+  const encodedId = encodeURIComponent(params.accountId);
+  const serverOrigin = String(params.serverOrigin || '').replace(/\/+$/, '');
+  const assetOrigin = String(params.assetOrigin || serverOrigin).replace(/\/+$/, '');
+  const sameOriginProxyAssets = `/api/play-proxy/${encodedId}/assets/`;
+  let rewritten = String(rawHtml || '')
+    .replace(
+      /data-tlbb-fallback=(["'])\/assets\//g,
+      (_match, quote) => `data-tlbb-fallback=${quote}${sameOriginProxyAssets}`,
+    )
+    .replace(
+      /(\.src\s*=\s*)(["'])\/assets\//g,
+      (_match, lhs, quote) => `${lhs}${quote}${sameOriginProxyAssets}`,
+    );
+  if (assetOrigin) {
+    rewritten = rewritten.replace(
+      /(["'])\/assets\//g,
+      (_match, quote) => `${quote}${assetOrigin}/assets/`,
+    );
+  }
+  const bootstrapScript =
+    '<meta name="referrer" content="same-origin" />' +
+    buildTakeoverBootstrapScript({
+      ...params,
+      assetOrigin,
+    });
+  const headMatch = /<head(?:\s[^>]*)?>/i.exec(rewritten);
+  if (headMatch) {
+    const insertPos = headMatch.index + headMatch[0].length;
+    rewritten = rewritten.slice(0, insertPos) + bootstrapScript + rewritten.slice(insertPos);
+  } else {
+    rewritten = bootstrapScript + rewritten;
+  }
+  return rewritten;
 }
 
 /**
@@ -162,7 +522,14 @@ export class ControlServer {
         threshold: 1024,
       },
     });
+    this.playWss = new WebSocketServer({
+      noServer: true,
+    });
     this.clients = new Set();
+    this.playProxyPairs = new Set();
+    this._assetCache = new Map();
+    this._playHtmlCache = new Map();
+    this._cdnOriginByServerOrigin = new Map();
     this._stateSeq = 0;
     this._snapshotTimer = null;
     this._panelTimer = null;
@@ -174,25 +541,51 @@ export class ControlServer {
   }
 
   /**
-   * 配置 `/api/ws` 路径的 WebSocket 升级处理与消息监听。
+   * 配置 `/api/ws` 与 `/api/play-ws/:id` 路径的 WebSocket 升级处理与消息监听。
    */
   _setupWebSocketUpgrade() {
     this.httpServer.on('upgrade', (req, socket, head) => {
-      let pathname = '/';
+      let parsedUrl;
       try {
-        pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
+        parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
       } catch {
         socket.destroy();
         return;
       }
-      if (pathname !== '/api/ws') {
-        socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
-        socket.destroy();
+      const pathname = parsedUrl.pathname;
+
+      if (pathname === '/api/ws') {
+        this.wss.handleUpgrade(req, socket, head, (ws) => {
+          this.wss.emit('connection', ws, req);
+        });
         return;
       }
-      this.wss.handleUpgrade(req, socket, head, (ws) => {
-        this.wss.emit('connection', ws, req);
-      });
+
+      const playWsMatch = pathname.match(/^\/api\/play-ws\/([^/]+)$/);
+      if (playWsMatch) {
+        let accountId;
+        try {
+          accountId = decodeURIComponent(playWsMatch[1]);
+        } catch {
+          socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        const ticket = extractTakeoverTicket(parsedUrl.searchParams, req, accountId);
+        const session = this.accountManager.getSession(accountId);
+        if (!session || !session.isValidTakeoverTicket(ticket)) {
+          socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        this.playWss.handleUpgrade(req, socket, head, (ws) => {
+          this._handlePlayWsConnection(ws, session, parsedUrl);
+        });
+        return;
+      }
+
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
     });
 
     this.wss.on('connection', (ws) => {
@@ -560,7 +953,448 @@ export class ControlServer {
   }
 
   /**
-   * 路由分发所有 HTTP 请求：/vendor、/api/* 与静态资源服务。
+   * 处理单条弹窗接管 `/api/play-ws/:id` 代理连接：双向转发消息、替换密码占位符并实时同步最新 sessionToken。
+   *
+   * @param {import('ws').WebSocket} clientWs 浏览器弹窗侧 WebSocket
+   * @param {import('./account-session.mjs').AccountSession} session 对应账号会话
+   * @param {URL} parsedUrl 请求 URL（含原始查询参数）
+   */
+  _handlePlayWsConnection(clientWs, session, parsedUrl) {
+    let serverParsed;
+    try {
+      serverParsed = new URL(session.config.serverUrl);
+    } catch {
+      safeCloseWs(clientWs, 1011, 'invalid_server_url');
+      return;
+    }
+
+    const wsProto = serverParsed.protocol === 'https:' ? 'wss:' : 'ws:';
+    const upstreamUrl = new URL(`${wsProto}//${serverParsed.host}/ws`);
+    for (const [key, val] of parsedUrl.searchParams.entries()) {
+      if (key === 'tk' || key === 'ticket') continue;
+      upstreamUrl.searchParams.append(key, val);
+    }
+
+    const pendingMessages = [];
+    let upstreamWs = null;
+    let pair = null;
+    let closed = false;
+
+    const teardown = (fromSide, code, reasonBuf) => {
+      if (closed) return;
+      closed = true;
+      pendingMessages.length = 0;
+      if (pair) {
+        this.playProxyPairs.delete(pair);
+      }
+      session.unregisterTakeoverSocket(clientWs);
+      const reasonText = Buffer.isBuffer(reasonBuf)
+        ? reasonBuf.toString('utf8')
+        : String(reasonBuf || '');
+      if (fromSide === 'client') {
+        if (upstreamWs) safeCloseWs(upstreamWs, code, reasonText);
+      } else if (fromSide === 'upstream') {
+        safeCloseWs(clientWs, code, reasonText);
+      } else {
+        safeCloseWs(clientWs, code, reasonText);
+        if (upstreamWs) safeCloseWs(upstreamWs, code, reasonText);
+      }
+    };
+
+    if (!session.registerTakeoverSocket(clientWs, () => teardown('server', 1000, 'takeover_closed'))) {
+      safeCloseWs(clientWs, 1008, 'takeover_inactive');
+      return;
+    }
+
+    upstreamWs = new WebSocket(upstreamUrl.toString(), {
+      headers: {
+        Origin: serverParsed.origin,
+        'User-Agent': CHROME_USER_AGENT,
+      },
+    });
+    pair = { clientWs, upstreamWs };
+    this.playProxyPairs.add(pair);
+
+    upstreamWs.on('open', () => {
+      if (closed) {
+        safeCloseWs(upstreamWs, 1000, 'takeover_closed');
+        return;
+      }
+      while (pendingMessages.length > 0 && upstreamWs.readyState === WebSocket.OPEN) {
+        const item = pendingMessages.shift();
+        try {
+          upstreamWs.send(item.data, { binary: item.isBinary });
+        } catch {
+          break;
+        }
+      }
+    });
+
+    clientWs.on('message', (raw, isBinary) => {
+      if (closed) return;
+      let outgoing = raw;
+      if (!isBinary) {
+        const text = typeof raw === 'string' ? raw : raw.toString('utf8');
+        outgoing = text;
+        try {
+          const packet = JSON.parse(text);
+          if (
+            packet &&
+            packet.type === 'LOGIN' &&
+            packet.payload &&
+            packet.payload.sessionToken === TAKEOVER_PASSWORD_PROXY_TOKEN &&
+            session.config.password
+          ) {
+            outgoing = JSON.stringify({
+              ...packet,
+              payload: {
+                username: session.config.username,
+                password: session.config.password,
+              },
+            });
+          }
+        } catch {
+          // 非 JSON 帧直接透传
+        }
+      }
+
+      if (upstreamWs.readyState === WebSocket.OPEN) {
+        try {
+          upstreamWs.send(outgoing, { binary: Boolean(isBinary) });
+        } catch {
+          teardown('upstream', 1011, 'upstream_send_failed');
+        }
+      } else if (
+        upstreamWs.readyState === WebSocket.CONNECTING &&
+        pendingMessages.length < MAX_PENDING_PROXY_MESSAGES
+      ) {
+        pendingMessages.push({ data: outgoing, isBinary: Boolean(isBinary) });
+      }
+    });
+
+    upstreamWs.on('message', (raw, isBinary) => {
+      if (closed) return;
+      if (!isBinary) {
+        const text = typeof raw === 'string' ? raw : raw.toString('utf8');
+        try {
+          const packet = JSON.parse(text);
+          if (
+            packet &&
+            packet.type === 'LOGIN_RESPONSE' &&
+            packet.success &&
+            typeof packet.data?.sessionToken === 'string' &&
+            packet.data.sessionToken
+          ) {
+            session.syncTakeoverToken(packet.data.sessionToken);
+          }
+        } catch {
+          // 忽略非 JSON 消息
+        }
+      }
+
+      if (clientWs.readyState === WebSocket.OPEN) {
+        try {
+          clientWs.send(raw, { binary: Boolean(isBinary) });
+        } catch {
+          teardown('client', 1011, 'client_send_failed');
+        }
+      }
+    });
+
+    clientWs.on('close', (code, reasonBuf) => teardown('client', code, reasonBuf));
+    clientWs.on('error', () => teardown('client', 1011, 'client_error'));
+    upstreamWs.on('close', (code, reasonBuf) => teardown('upstream', code, reasonBuf));
+    upstreamWs.on('error', () => teardown('upstream', 1011, 'upstream_error'));
+  }
+
+  /**
+   * 渲染弹窗接管免登入口页面 `/play/:id?tk=...#/`：校验票据、写入同路径刷新 Cookie、拉取游戏首页 HTML 并注入免登与 WS 代理脚本。
+   *
+   * @param {string} accountId 账号 ID
+   * @param {URLSearchParams} searchParams 查询参数
+   * @param {boolean} headOnly 是否仅响应头
+   * @param {http.IncomingMessage} req HTTP 请求
+   * @param {http.ServerResponse} res HTTP 响应
+   * @returns {Promise<void>}
+   */
+  async _handlePlayPage(accountId, searchParams, headOnly, req, res) {
+    const ticket = extractTakeoverTicket(searchParams, req, accountId);
+    const session = this.accountManager.getSession(accountId);
+    if (!session || !session.isValidTakeoverTicket(ticket)) {
+      const html = buildTakeoverErrorHtml(
+        '接管会话已失效',
+        '当前游戏接管票据无效或已结束（可能已恢复自动托管）。请关闭此窗口，并在控制台重新点击接管进入游戏。',
+      );
+      res.writeHead(403, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      if (!headOnly) res.end(html);
+      else res.end();
+      return;
+    }
+
+    let serverParsed;
+    let upstreamUrl;
+    try {
+      serverParsed = new URL(session.config.serverUrl);
+      upstreamUrl = new URL('/', serverParsed).toString();
+    } catch {
+      const html = buildTakeoverErrorHtml('区服地址无效', '当前账号配置的区服地址格式无效，请检查账号设置。');
+      res.writeHead(502, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      if (!headOnly) res.end(html);
+      else res.end();
+      return;
+    }
+
+    session.markTakeoverPageLoaded();
+
+    let upstreamHtml;
+    const cachedPlayHtml = this._playHtmlCache.get(upstreamUrl);
+    if (cachedPlayHtml && Date.now() - cachedPlayHtml.at < PLAY_HTML_CACHE_TTL_MS) {
+      upstreamHtml = cachedPlayHtml.html;
+    } else {
+      try {
+        const upstreamRes = await fetch(upstreamUrl, {
+          method: 'GET',
+          headers: {
+            'User-Agent': CHROME_USER_AGENT,
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          },
+          signal: AbortSignal.timeout(UPSTREAM_FETCH_TIMEOUT_MS),
+        });
+        if (!upstreamRes.ok) {
+          throw new Error(`上游返回状态码 ${upstreamRes.status}`);
+        }
+        upstreamHtml = await upstreamRes.text();
+        this._playHtmlCache.set(upstreamUrl, { html: upstreamHtml, at: Date.now() });
+      } catch (err) {
+        const html = buildTakeoverErrorHtml(
+          '无法加载游戏页面',
+          `拉取目标区服首页失败（${err?.message || '网络异常'}），请检查区服连通性后关闭并重试。`,
+        );
+        res.writeHead(502, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+        });
+        if (!headOnly) res.end(html);
+        else res.end();
+        return;
+      }
+    }
+
+    const serverOrigin = serverParsed.origin;
+    const assetOrigin = extractStaticCdnOrigin(upstreamHtml, serverOrigin);
+    if (assetOrigin) {
+      this._cdnOriginByServerOrigin.set(serverOrigin, assetOrigin);
+    }
+    const wsProto = serverParsed.protocol === 'https:' ? 'wss:' : 'ws:';
+    const directWsBaseUrl = `${wsProto}//${serverParsed.host}/ws`;
+
+    // startTakeover() 已为账密与 Session 账号备妥最新有效 sessionToken，优先注入真实 token 实现本地浏览器纯直连；仅当无 token 时回退密码代理
+    const effectiveSessionToken = session.config.sessionToken || TAKEOVER_PASSWORD_PROXY_TOKEN;
+
+    const html = rewritePlayHtml(upstreamHtml, {
+      accountId,
+      ticket,
+      username: session.config.username,
+      sessionToken: effectiveSessionToken,
+      label: session.config.label,
+      serverOrigin,
+      assetOrigin,
+      directWsBaseUrl,
+    });
+    const encodedId = encodeURIComponent(accountId);
+    const cookieHeader = `${getTakeoverCookieName(accountId)}=${encodeURIComponent(ticket)}; Path=/play/${encodedId}; HttpOnly; SameSite=Lax`;
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'same-origin',
+      'Set-Cookie': cookieHeader,
+    });
+    if (!headOnly) res.end(html);
+    else res.end();
+  }
+
+  /**
+   * 根据请求 Referer 或当前活跃账号解析回源游戏静态资源的区服地址。
+   *
+   * @param {http.IncomingMessage} req HTTP 请求
+   * @returns {string} 区服基础 URL
+   */
+  _resolveGameServerUrlForAsset(req) {
+    const referer = typeof req.headers?.referer === 'string' ? req.headers.referer : '';
+    if (referer) {
+      try {
+        const refUrl = new URL(referer, 'http://127.0.0.1');
+        const playRefMatch =
+          refUrl.pathname.match(/^\/play\/([^/?#]+)/) ||
+          refUrl.pathname.match(/^\/api\/play-proxy\/([^/?#]+)\//);
+        if (playRefMatch) {
+          const refAccountId = decodeURIComponent(playRefMatch[1]);
+          const refSession = this.accountManager.getSession(refAccountId);
+          if (refSession?.config?.serverUrl) {
+            return refSession.config.serverUrl;
+          }
+        }
+      } catch {
+        // 忽略异常 Referer，继续走会话兜底
+      }
+    }
+
+    if (this.accountManager?.sessions) {
+      for (const session of this.accountManager.sessions.values()) {
+        if (session?.takeoverActive && session.config?.serverUrl) {
+          return session.config.serverUrl;
+        }
+      }
+      for (const session of this.accountManager.sessions.values()) {
+        if (session?.config?.serverUrl) {
+          return session.config.serverUrl;
+        }
+      }
+    }
+    return DEFAULT_GAME_SERVER_URL;
+  }
+
+  /**
+   * 向上游游戏区服透明代理单个静态资源（带同源校验、超时保护与有界内存缓存）。
+   *
+   * @param {string} serverUrl 目标游戏区服地址
+   * @param {string} subpath 不含前导斜杠的相对路径
+   * @param {string} rawSearch 原始查询串
+   * @param {string} method HTTP 方法（GET 或 HEAD）
+   * @param {http.IncomingMessage} req HTTP 请求
+   * @param {http.ServerResponse} res HTTP 响应
+   * @returns {Promise<void>}
+   */
+  async _proxyUpstreamGameAsset(serverUrl, subpath, rawSearch, method, req, res) {
+    let decodedSubpath;
+    try {
+      decodedSubpath = decodeURIComponent(subpath);
+    } catch {
+      sendJson(res, 400, { error: '静态资源路径编码无效' });
+      return;
+    }
+    if (
+      !decodedSubpath ||
+      decodedSubpath.includes('\0') ||
+      decodedSubpath.includes('\\') ||
+      decodedSubpath.startsWith('/') ||
+      decodedSubpath.includes('://') ||
+      decodedSubpath.split('/').some((seg) => seg === '..')
+    ) {
+      sendJson(res, 400, { error: '静态资源路径不合法' });
+      return;
+    }
+
+    let serverOrigin;
+    let targetUrl;
+    try {
+      const serverParsed = new URL(serverUrl);
+      serverOrigin = serverParsed.origin;
+      targetUrl = new URL(`/${subpath}${rawSearch || ''}`, serverOrigin);
+    } catch {
+      sendJson(res, 400, { error: '上游区服静态资源地址无效' });
+      return;
+    }
+    if (targetUrl.origin !== serverOrigin) {
+      sendJson(res, 400, { error: '禁止跨源代理静态资源' });
+      return;
+    }
+
+    const cacheKey = targetUrl.toString();
+    const cached = this._assetCache.get(cacheKey);
+    if (cached) {
+      // 刷新 LRU 访问顺序
+      this._assetCache.delete(cacheKey);
+      this._assetCache.set(cacheKey, cached);
+      const outHeaders = { ...cached.headers, 'content-length': cached.body.length };
+      res.writeHead(200, outHeaders);
+      if (method === 'HEAD') res.end();
+      else res.end(cached.body);
+      return;
+    }
+
+    let upstreamRes;
+    try {
+      upstreamRes = await fetch(cacheKey, {
+        method,
+        redirect: 'manual',
+        headers: {
+          'User-Agent': CHROME_USER_AGENT,
+          ...(req.headers.accept ? { Accept: req.headers.accept } : {}),
+        },
+        signal: AbortSignal.timeout(UPSTREAM_FETCH_TIMEOUT_MS),
+      });
+    } catch (err) {
+      sendJson(res, 502, { error: `代理上游静态资源失败：${err?.message || '网络异常'}` });
+      return;
+    }
+
+    const headers = {};
+    for (const key of ['content-type', 'cache-control', 'etag', 'last-modified']) {
+      const val = upstreamRes.headers.get(key);
+      if (val) headers[key] = val;
+    }
+    const contentType = String(headers['content-type'] || '').toLowerCase();
+    const isHtmlPayload = contentType.includes('text/html');
+    if (upstreamRes.status === 200 && !isHtmlPayload && !headers['cache-control']) {
+      headers['cache-control'] = 'public, max-age=86400';
+    }
+
+    if (method === 'HEAD') {
+      res.writeHead(upstreamRes.status, headers);
+      res.end();
+      return;
+    }
+
+    const bodyBuf = Buffer.from(await upstreamRes.arrayBuffer());
+    if (
+      upstreamRes.status === 200 &&
+      !isHtmlPayload &&
+      bodyBuf.length > 0 &&
+      bodyBuf.length <= MAX_ASSET_CACHE_ITEM_BYTES
+    ) {
+      if (this._assetCache.has(cacheKey)) {
+        this._assetCache.delete(cacheKey);
+      } else if (this._assetCache.size >= MAX_ASSET_CACHE_ENTRIES) {
+        const oldestKey = this._assetCache.keys().next().value;
+        if (oldestKey !== undefined) this._assetCache.delete(oldestKey);
+      }
+      this._assetCache.set(cacheKey, { headers: { ...headers }, body: bodyBuf });
+    }
+
+    headers['content-length'] = bodyBuf.length;
+    res.writeHead(upstreamRes.status, headers);
+    res.end(bodyBuf);
+  }
+
+  /**
+   * 安全透明代理上游区服静态资源 `/api/play-proxy/:id/*`（仅允许 GET / HEAD，带同源与超时保护）。
+   *
+   * @param {string} accountId 账号 ID
+   * @param {string} subpath 资源相对路径
+   * @param {string} rawSearch 原始查询串
+   * @param {string} method HTTP 方法
+   * @param {http.IncomingMessage} req HTTP 请求
+   * @param {http.ServerResponse} res HTTP 响应
+   * @returns {Promise<void>}
+   */
+  async _handlePlayAssetProxy(accountId, subpath, rawSearch, method, req, res) {
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendJson(res, 405, { error: '静态资源代理仅支持 GET 或 HEAD 请求' });
+      return;
+    }
+    const session = this.accountManager.requireSession(accountId);
+    await this._proxyUpstreamGameAsset(session.config.serverUrl, subpath, rawSearch, method, req, res);
+  }
+
+  /**
+   * 路由分发所有 HTTP 请求：/vendor、/play/:id、/api/* 与静态资源服务。
    *
    * @param {http.IncomingMessage} req 请求对象
    * @param {http.ServerResponse} res 响应对象
@@ -582,15 +1416,31 @@ export class ControlServer {
       return;
     }
 
-    // 2. REST API 路由
-    if (pathname.startsWith('/api/')) {
-      await this._handleApiRequest(method, pathname, parsedUrl.searchParams, req, res);
+    // 2. 弹窗接管免登入口页面 GET /play/:id?tk=...#/
+    const playMatch = pathname.match(/^\/play\/([^/]+)\/?$/);
+    if (playMatch && (method === 'GET' || method === 'HEAD')) {
+      let accountId;
+      try {
+        accountId = decodeURIComponent(playMatch[1]);
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        if (method !== 'HEAD') res.end(buildTakeoverErrorHtml('参数无效', '账号 ID 编码无效。'));
+        else res.end();
+        return;
+      }
+      await this._handlePlayPage(accountId, parsedUrl.searchParams, method === 'HEAD', req, res);
       return;
     }
 
-    // 3. 前端静态构建产物托管与 SPA fallback
+    // 3. REST API 与静态资源代理路由
+    if (pathname.startsWith('/api/')) {
+      await this._handleApiRequest(method, pathname, parsedUrl.searchParams, parsedUrl.search, req, res);
+      return;
+    }
+
+    // 4. 前端静态构建产物托管、游戏根路径静态资源回源代理与 SPA fallback
     if (method === 'GET' || method === 'HEAD') {
-      this._serveStatic(pathname, method === 'HEAD', res);
+      await this._serveStatic(pathname, parsedUrl.search, method, req, res);
       return;
     }
 
@@ -598,16 +1448,30 @@ export class ControlServer {
   }
 
   /**
-   * 分发 `/api/...` REST 契约接口。
+   * 分发 `/api/...` REST 契约接口与 `/api/play-proxy/:id/*` 静态代理。
    *
    * @param {string} method HTTP 方法
    * @param {string} pathname 请求路径
    * @param {URLSearchParams} searchParams 查询参数
+   * @param {string} rawSearch 原始查询字符串
    * @param {http.IncomingMessage} req HTTP 请求
    * @param {http.ServerResponse} res HTTP 响应
    * @returns {Promise<void>}
    */
-  async _handleApiRequest(method, pathname, searchParams, req, res) {
+  async _handleApiRequest(method, pathname, searchParams, rawSearch, req, res) {
+    // GET/HEAD /api/play-proxy/:id/*（透明代理目标区服静态资源）
+    const playProxyMatch = pathname.match(/^\/api\/play-proxy\/([^/]+)\/(.+)$/);
+    if (playProxyMatch) {
+      let proxyAccountId;
+      try {
+        proxyAccountId = decodeURIComponent(playProxyMatch[1]);
+      } catch {
+        sendJson(res, 400, { error: '账号 ID 编码无效' });
+        return;
+      }
+      await this._handlePlayAssetProxy(proxyAccountId, playProxyMatch[2], rawSearch, method, req, res);
+      return;
+    }
     // GET /api/script/status（查询本地挂机脚本版本、体积与备份状态）
     if (method === 'GET' && pathname === '/api/script/status') {
       sendJson(res, 200, this.scriptUpdater.getStatus());
@@ -619,6 +1483,7 @@ export class ControlServer {
       const body = await readJsonBody(req);
       const result = await this.scriptUpdater.checkForUpdate({
         sourceUrl: body?.sourceUrl,
+        auto: Boolean(body?.auto),
       });
       sendJson(res, 200, result);
       return;
@@ -686,6 +1551,22 @@ export class ControlServer {
       return;
     }
 
+    // POST /api/accounts/transfer-yuanbao（必须在 /api/accounts/:id 之前匹配）
+    if (method === 'POST' && pathname === '/api/accounts/transfer-yuanbao') {
+      const body = await readJsonBody(req);
+      const result = await this.accountManager.transferYuanbao(body || {});
+      const seq = this._bumpSeq();
+      this.broadcastAccountsSnapshot({ force: true });
+      this.pushPanelTick(result.mainAccountId, { force: true });
+      for (const item of result.results || []) {
+        if (item?.accountId) {
+          this.pushPanelTick(item.accountId, { force: true });
+        }
+      }
+      sendJson(res, 200, { ...result, seq });
+      return;
+    }
+
     // GET /api/matrix/export?includeCredentials=1
     if (method === 'GET' && pathname === '/api/matrix/export') {
       const raw = searchParams.get('includeCredentials');
@@ -711,8 +1592,8 @@ export class ControlServer {
       return;
     }
 
-    // 匹配 /api/accounts/:id 或 /api/accounts/:id/<subroute>
-    const match = pathname.match(/^\/api\/accounts\/([^/]+)(?:\/([^/]+))?$/);
+    // 匹配 /api/accounts/:id、/api/accounts/:id/<subroute> 或 /api/accounts/:id/<subroute>/<subsub>
+    const match = pathname.match(/^\/api\/accounts\/([^/]+)(?:\/([^/]+)(?:\/([^/]+))?)?$/);
     if (!match) {
       sendJson(res, 404, { error: '接口不存在' });
       return;
@@ -725,7 +1606,7 @@ export class ControlServer {
       sendJson(res, 400, { error: '账号 ID 编码无效' });
       return;
     }
-    const subRoute = match[2] || '';
+    const subRoute = match[2] ? (match[3] ? `${match[2]}/${match[3]}` : match[2]) : '';
 
     // PATCH /api/accounts/:id
     if (method === 'PATCH' && !subRoute) {
@@ -745,6 +1626,68 @@ export class ControlServer {
       const seq = this._bumpSeq();
       this.broadcastAccountsSnapshot({ force: true });
       sendJson(res, 200, { ok: true, seq });
+      return;
+    }
+
+    // POST /api/accounts/:id/takeover
+    if (method === 'POST' && subRoute === 'takeover') {
+      const session = this.accountManager.requireSession(accountId);
+      await readOptionalJsonBody(req);
+      const { ticket } = await session.startTakeover();
+      const playUrl = `/play/${encodeURIComponent(accountId)}?tk=${encodeURIComponent(ticket)}#/`;
+      const account = session.getSummary();
+      const seq = this._bumpSeq();
+      this.broadcastAccountsSnapshot({ force: true });
+      this.pushPanelTick(accountId, { force: true });
+      sendJson(res, 200, { ok: true, playUrl, ticket, account, seq });
+      return;
+    }
+
+    // POST /api/accounts/:id/takeover/sync-token（直连模式下弹窗收到新 sessionToken 后异步同步回后端）
+    if (method === 'POST' && subRoute === 'takeover/sync-token') {
+      const session = this.accountManager.requireSession(accountId);
+      const ticket = extractTakeoverTicket(searchParams, req, accountId);
+      if (!session.isValidTakeoverTicket(ticket)) {
+        sendJson(res, 403, { error: '接管票据无效或已过期' });
+        return;
+      }
+      const body = await readOptionalJsonBody(req);
+      const nextToken = typeof body?.sessionToken === 'string' ? body.sessionToken.trim() : '';
+      if (nextToken && nextToken !== TAKEOVER_PASSWORD_PROXY_TOKEN) {
+        session.syncTakeoverToken(nextToken);
+      }
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    // POST /api/accounts/:id/takeover/unload（弹窗 pagehide 信标：启动 F5 安全的断连宽限期，若未刷新则自动恢复托管）
+    if (method === 'POST' && subRoute === 'takeover/unload') {
+      const session = this.accountManager.requireSession(accountId);
+      const ticket = extractTakeoverTicket(searchParams, req, accountId);
+      if (!session.isValidTakeoverTicket(ticket)) {
+        sendJson(res, 403, { error: '接管票据无效或已过期' });
+        return;
+      }
+      await readOptionalJsonBody(req);
+      session.scheduleTakeoverUnloadGrace();
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    // POST /api/accounts/:id/takeover/close
+    if (method === 'POST' && subRoute === 'takeover/close') {
+      const session = this.accountManager.requireSession(accountId);
+      const body = await readOptionalJsonBody(req);
+      const reasonText =
+        typeof body?.reason === 'string' && body.reason.trim() ? body.reason.trim() : 'window_closed';
+      const changed = session.finishTakeover(`弹窗接管已关闭（${reasonText}），正在恢复无头托管`);
+      const account = session.getSummary();
+      const seq = changed ? this._bumpSeq() : this._stateSeq;
+      if (changed) {
+        this.broadcastAccountsSnapshot({ force: true });
+        this.pushPanelTick(accountId, { force: true });
+      }
+      sendJson(res, 200, { ok: true, account, seq });
       return;
     }
 
@@ -827,13 +1770,18 @@ export class ControlServer {
   }
 
   /**
-   * 托管前端静态文件（带目录穿越防护与 SPA index.html 回退）；未构建时返回友好中文说明页。
+   * 托管前端静态文件（带目录穿越防护）；若本地构建产物不存在且匹配游戏根路径静态资源（如 `/appearance/*`、`/gems/*`、`/fonts/*` 等），
+   * 自动回源代理至对应游戏服务器，否则按 SPA 规则回退至 `index.html` 或未构建提示页。
    *
    * @param {string} pathname URL 路径
-   * @param {boolean} headOnly 是否仅响应头
+   * @param {string} rawSearch 原始查询字符串
+   * @param {string} method HTTP 方法（GET 或 HEAD）
+   * @param {http.IncomingMessage} req HTTP 请求
    * @param {http.ServerResponse} res HTTP 响应
+   * @returns {Promise<void>}
    */
-  _serveStatic(pathname, headOnly, res) {
+  async _serveStatic(pathname, rawSearch, method, req, res) {
+    const headOnly = method === 'HEAD';
     let decodedPath;
     try {
       decodedPath = decodeURIComponent(pathname);
@@ -846,6 +1794,85 @@ export class ControlServer {
       return;
     }
 
+    // 显式拦截上游根域 Service Worker 注册请求，防止接管弹窗在本地控制域安装根级 SW 劫持控制台
+    const swHeader = String(req.headers?.['service-worker'] || '').toLowerCase();
+    const fetchDest = String(req.headers?.['sec-fetch-dest'] || '').toLowerCase();
+    if (
+      decodedPath === '/static-cache-sw.js' ||
+      swHeader === 'script' ||
+      fetchDest === 'serviceworker'
+    ) {
+      res.writeHead(404, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      if (!headOnly) res.end('Not Found');
+      else res.end();
+      return;
+    }
+
+    const relative = decodedPath.replace(/^\/+/, '');
+    const safePrefix = this.webDistDir.endsWith(path.sep)
+      ? this.webDistDir
+      : this.webDistDir + path.sep;
+
+    if (relative) {
+      const candidate = path.resolve(this.webDistDir, relative);
+      if (
+        (candidate === this.webDistDir || candidate.startsWith(safePrefix)) &&
+        fs.existsSync(candidate) &&
+        fs.statSync(candidate).isFile()
+      ) {
+        const ext = path.extname(candidate).toLowerCase();
+        const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+        const content = fs.readFileSync(candidate);
+        const cacheControl =
+          ext === '.html'
+            ? 'no-cache, no-store, must-revalidate'
+            : relative.startsWith('assets/')
+              ? 'public, max-age=31536000, immutable'
+              : 'no-cache';
+        res.writeHead(200, {
+          'Content-Type': contentType,
+          'Content-Length': content.length,
+          'Cache-Control': cacheControl,
+        });
+        if (!headOnly) res.end(content);
+        else res.end();
+        return;
+      }
+
+      // 本地构建目录未命中时，若属于游戏静态资源路径（如内联 CSS url(/appearance/...) 漏网请求），直接 302 重定向至官方 CDN / 游戏源站由本地浏览器直连拉取（零服务器字节中转）
+      if (isProxyableGameAssetPath(decodedPath)) {
+        const serverUrl = this._resolveGameServerUrlForAsset(req);
+        let serverOrigin = '';
+        try {
+          serverOrigin = new URL(serverUrl).origin;
+        } catch {
+          sendJson(res, 400, { error: '上游区服静态资源地址无效' });
+          return;
+        }
+        const redirectOrigin = this._cdnOriginByServerOrigin.get(serverOrigin) || serverOrigin;
+        let redirectTarget;
+        try {
+          redirectTarget = new URL(`/${pathname.replace(/^\/+/, '')}${rawSearch || ''}`, redirectOrigin);
+        } catch {
+          sendJson(res, 400, { error: '静态资源重定向地址无效' });
+          return;
+        }
+        if (redirectTarget.origin !== redirectOrigin) {
+          sendJson(res, 400, { error: '禁止跨源重定向静态资源' });
+          return;
+        }
+        res.writeHead(302, {
+          Location: redirectTarget.toString(),
+          'Cache-Control': 'no-store',
+        });
+        res.end();
+        return;
+      }
+    }
+
     const indexPath = path.join(this.webDistDir, 'index.html');
     if (!fs.existsSync(indexPath)) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -854,34 +1881,11 @@ export class ControlServer {
       return;
     }
 
-    const relative = decodedPath.replace(/^\/+/, '');
-    const candidate = path.resolve(this.webDistDir, relative || 'index.html');
-    const safePrefix = this.webDistDir.endsWith(path.sep)
-      ? this.webDistDir
-      : this.webDistDir + path.sep;
-
-    let targetFile = indexPath;
-    if (
-      (candidate === this.webDistDir || candidate.startsWith(safePrefix)) &&
-      fs.existsSync(candidate) &&
-      fs.statSync(candidate).isFile()
-    ) {
-      targetFile = candidate;
-    }
-
-    const ext = path.extname(targetFile).toLowerCase();
-    const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-    const content = fs.readFileSync(targetFile);
-    const cacheControl =
-      ext === '.html'
-        ? 'no-cache, no-store, must-revalidate'
-        : relative.startsWith('assets/')
-          ? 'public, max-age=31536000, immutable'
-          : 'no-cache';
+    const content = fs.readFileSync(indexPath);
     res.writeHead(200, {
-      'Content-Type': contentType,
+      'Content-Type': 'text/html; charset=utf-8',
       'Content-Length': content.length,
-      'Cache-Control': cacheControl,
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
     });
     if (!headOnly) res.end(content);
     else res.end();
@@ -939,6 +1943,21 @@ export class ControlServer {
     }
     this.clients.clear();
 
+    for (const pair of [...this.playProxyPairs]) {
+      try {
+        pair.clientWs.terminate();
+      } catch {
+        // 忽略关闭异常
+      }
+      try {
+        pair.upstreamWs.terminate();
+      } catch {
+        // 忽略关闭异常
+      }
+    }
+    this.playProxyPairs.clear();
+
+    await new Promise((resolve) => this.playWss.close(() => resolve()));
     await new Promise((resolve) => this.wss.close(() => resolve()));
     if (this.httpServer.listening) {
       await new Promise((resolve) => this.httpServer.close(() => resolve()));

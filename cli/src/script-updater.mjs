@@ -14,9 +14,47 @@ import { atomicWriteFileSync } from './storage.mjs';
 export const UPSTREAM_GITHUB_PAGE_URL =
   'https://github.com/YatsukiRenka/tl-idle-helper/blob/main/tl-autopilot.user.js';
 
+/** 上游原版挂机脚本 GitHub Releases 页面地址 */
+export const UPSTREAM_RELEASES_URL =
+  'https://github.com/YatsukiRenka/tl-idle-helper/releases';
+
 /** 默认加速更新链接（通过 GitHub 加速代理直连上游仓库） */
 export const DEFAULT_UPSTREAM_PAGE_URL =
   'https://v4.gh-proxy.org/https://github.com/YatsukiRenka/tl-idle-helper/blob/main/tl-autopilot.user.js';
+
+/** 默认加速代理源站地址 */
+const DEFAULT_PROXY_ORIGIN = 'https://v4.gh-proxy.org';
+
+/** 默认自动检查缓存有效期（5 分钟） */
+const DEFAULT_AUTO_CHECK_TTL_MS = 300000;
+
+/** Releases 单次请求超时上限（8 秒） */
+const MAX_RELEASES_FETCH_TIMEOUT_MS = 8000;
+
+/** Releases 多渠道回退总时间预算上限（12 秒） */
+const MAX_RELEASES_TOTAL_BUDGET_MS = 12000;
+
+/** Releases 响应体最大允许字节数（2 MB） */
+const MAX_RELEASES_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+/** 仅保留油猴脚本正式版本号 Tag（如 v2.3.0、1.6.11.2），排除 cli-v* 与预发布后缀 */
+const USERSCRIPT_TAG_RE = /^v?\d+(?:\.\d+)+$/i;
+
+/** 常用 HTML/XML 命名实体映射表 */
+const HTML_ENTITY_MAP = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  mdash: '—',
+  ndash: '–',
+  hellip: '…',
+  copy: '©',
+  rarr: '→',
+  larr: '←',
+};
 
 /** 默认加速代理对应的 Raw 直链 */
 export const DEFAULT_UPSTREAM_PROXY_RAW_URL =
@@ -149,6 +187,600 @@ export function compareVersions(versionA, versionB) {
 }
 
 /**
+ * 判断传入的源地址是否为空或等价默认上游地址。
+ *
+ * @param {string} [rawUrl] 用户输入的上游地址
+ * @returns {boolean} 是否命中默认源
+ */
+function isDefaultSourceUrl(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  return !trimmed || trimmed === DEFAULT_UPSTREAM_PAGE_URL;
+}
+
+/**
+ * 从脚本源地址解析 GitHub 仓库信息与可选加速代理源站；非 GitHub 地址返回 null。
+ *
+ * @param {string} [rawUrl] 上游脚本地址（留空取默认源）
+ * @returns {{ owner: string, repo: string, proxyOrigin: string | null } | null} 仓库解析结果
+ */
+export function parseGitHubRepoInfo(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  const inputUrl = trimmed || DEFAULT_UPSTREAM_PAGE_URL;
+  let parsed;
+  try {
+    parsed = new URL(inputUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+
+  let proxyOrigin = null;
+  let target = parsed;
+  const proxyEmbeddedMatch = parsed.pathname.match(/^\/(https?:\/\/.+)$/);
+  if (proxyEmbeddedMatch) {
+    try {
+      target = new URL(proxyEmbeddedMatch[1]);
+      proxyOrigin = parsed.origin;
+    } catch {
+      return null;
+    }
+  }
+
+  const host = target.hostname.toLowerCase();
+  let owner = '';
+  let repo = '';
+  if (host === 'github.com' || host === 'www.github.com') {
+    const match = target.pathname.match(/^\/([^/]+)\/([^/]+)(?:\/|$)/);
+    if (!match) return null;
+    owner = match[1];
+    repo = match[2].replace(/\.git$/i, '');
+  } else if (host === 'raw.githubusercontent.com') {
+    const match = target.pathname.match(/^\/([^/]+)\/([^/]+)\/.+/);
+    if (!match) return null;
+    owner = match[1];
+    repo = match[2];
+  } else if (host === 'cdn.jsdelivr.net') {
+    const match = target.pathname.match(/^\/gh\/([^/]+)\/([^/@]+)(?:@[^/]+)?(?:\/|$)/);
+    if (!match) return null;
+    owner = match[1];
+    repo = match[2];
+  } else {
+    return null;
+  }
+
+  if (!/^[A-Za-z0-9._-]+$/.test(owner) || !/^[A-Za-z0-9._-]+$/.test(repo)) {
+    return null;
+  }
+  return { owner, repo, proxyOrigin };
+}
+
+/**
+ * 单遍解码 HTML/XML 实体（支持命名实体与十进制/十六进制字符引用，避免二次解码）。
+ *
+ * @param {string} text 原始文本
+ * @returns {string} 解码后文本
+ */
+function decodeHtmlEntities(text) {
+  return String(text || '').replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (match, entity) => {
+    if (entity[0] === '#') {
+      const code =
+        entity[1] === 'x' || entity[1] === 'X'
+          ? Number.parseInt(entity.slice(2), 16)
+          : Number.parseInt(entity.slice(1), 10);
+      if (Number.isFinite(code) && code >= 0 && code <= 0x10ffff) {
+        try {
+          return String.fromCodePoint(code);
+        } catch {
+          return match;
+        }
+      }
+      return match;
+    }
+    const lower = entity.toLowerCase();
+    return Object.prototype.hasOwnProperty.call(HTML_ENTITY_MAP, lower)
+      ? HTML_ENTITY_MAP[lower]
+      : match;
+  });
+}
+
+/**
+ * 清理行内 Markdown 链接与冗余空白，保留可读文本。
+ *
+ * @param {string} text 原始行内 Markdown
+ * @returns {string} 简化后的可读文本
+ */
+function cleanInlineMarkdown(text) {
+  return String(text || '')
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .trim();
+}
+
+/**
+ * 从单条列表文案中提取是否带有 `【重要】` 标记，并返回去除前缀后的纯文本。
+ *
+ * @param {string} rawText 原始条目文本
+ * @returns {{ text: string, important: boolean }} 标准化条目结果
+ */
+function parseImportantItemText(rawText) {
+  let text = cleanInlineMarkdown(rawText);
+  let important = false;
+  text = text.replace(/^\*\*【重要】\s*([^*]*?)\*\*/, '【重要】$1');
+  const importantMatch = text.match(/^(?:\*\*)?【重要】(?:\*\*)?\s*/);
+  if (importantMatch) {
+    important = true;
+    text = text.slice(importantMatch[0].length).trim();
+  }
+  return { text, important };
+}
+
+/**
+ * 校验并净化 Release 页面外链地址，仅放行 http/https 协议并兼容 GitHub 相对路径，阻断 javascript: 等伪协议。
+ *
+ * @param {string} rawUrl 原始外链
+ * @param {string} fallbackUrl 安全兜底链接
+ * @returns {string} 安全的 http/https 链接
+ */
+function sanitizeReleaseHtmlUrl(rawUrl, fallbackUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return fallbackUrl;
+  try {
+    const parsed = trimmed.startsWith('/')
+      ? new URL(trimmed, 'https://github.com')
+      : new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    // 非法 URL 走安全兜底链接
+  }
+  return fallbackUrl;
+}
+
+/**
+ * 将 Release Notes Markdown 解析为按小节与条目分组的结构化数据。
+ *
+ * @param {string} body Release Notes Markdown 正文
+ * @returns {{ sections: Array<{ title: string, items: Array<{ text: string, important: boolean, children: Array<string> }> }>, important: boolean }} 结构化变更说明
+ */
+export function parseReleaseNotes(body) {
+  const lines = String(body || '').replace(/\r\n?/g, '\n').split('\n');
+  const sections = [];
+  const fallbackParagraphs = [];
+  let currentSection = null;
+  let lastItem = null;
+  let inCodeFence = false;
+
+  const ensureSection = (title = '更新说明') => {
+    if (!currentSection) {
+      currentSection = { title, items: [] };
+      sections.push(currentSection);
+    }
+    return currentSection;
+  };
+
+  for (const rawLine of lines) {
+    const trimmedLine = rawLine.trim();
+    if (/^```/.test(trimmedLine)) {
+      inCodeFence = !inCodeFence;
+      continue;
+    }
+    if (inCodeFence || !trimmedLine) continue;
+
+    // 识别 ## / ### 小节标题
+    const headingMatch = trimmedLine.match(/^#{2,3}\s+(.+)$/);
+    if (headingMatch) {
+      const title = cleanInlineMarkdown(headingMatch[1].replace(/\s+#+$/, '').trim()) || '更新说明';
+      currentSection = { title, items: [] };
+      sections.push(currentSection);
+      lastItem = null;
+      continue;
+    }
+
+    // 将行首制表符折算为 2 个空格以兼容不同缩进风格，同时支持无序与有序列表
+    const expandedLine = rawLine.replace(/^\t+/, (tabs) => '  '.repeat(tabs.length));
+    const listMatch = expandedLine.match(/^( *)(?:[-*+]|\d+[.)])\s+(.+)$/);
+    if (listMatch) {
+      const indent = listMatch[1].length;
+      const rawContent = listMatch[2].trim();
+      if (indent >= 2 && lastItem) {
+        const childText = cleanInlineMarkdown(rawContent);
+        if (childText) {
+          lastItem.children.push(childText);
+        }
+        continue;
+      }
+      const { text, important } = parseImportantItemText(rawContent);
+      if (text) {
+        const item = { text, important, children: [] };
+        ensureSection('更新说明').items.push(item);
+        lastItem = item;
+      }
+      continue;
+    }
+
+    // 忽略水平分隔线与 GitHub 自动附加的 Full Changelog 对比链接
+    if (/^(?:[-*_]){3,}$/.test(trimmedLine)) continue;
+    if (/^(?:\*\*)?Full Changelog(?:\*\*)?\s*:/i.test(trimmedLine)) continue;
+    if (/^#\s+/.test(trimmedLine)) continue;
+
+    fallbackParagraphs.push({
+      sectionTitle: currentSection?.title || '更新说明',
+      text: trimmedLine,
+    });
+  }
+
+  const nonEmptySections = sections.filter((sec) => sec.items.length > 0);
+  if (fallbackParagraphs.length > 0) {
+    const includeAllParagraphs = nonEmptySections.length === 0;
+    const byTitle = new Map(nonEmptySections.map((sec) => [sec.title, sec]));
+    for (const para of fallbackParagraphs) {
+      const { text, important } = parseImportantItemText(para.text);
+      if (!text || (!includeAllParagraphs && !important)) continue;
+      let sec = byTitle.get(para.sectionTitle);
+      if (!sec) {
+        sec = { title: para.sectionTitle, items: [] };
+        byTitle.set(para.sectionTitle, sec);
+        nonEmptySections.unshift(sec);
+      }
+      if (includeAllParagraphs) {
+        sec.items.push({ text, important, children: [] });
+      } else {
+        sec.items.unshift({ text, important, children: [] });
+      }
+    }
+  }
+
+  const important = nonEmptySections.some((sec) => sec.items.some((item) => item.important));
+  return {
+    sections: nonEmptySections,
+    important,
+  };
+}
+
+/**
+ * 将 GitHub Releases Atom 中的 HTML 正文还原为等价 Markdown，以便复用同一套结构化解析逻辑。
+ *
+ * @param {string} html 已解开 XML 转义的 HTML 内容
+ * @returns {string} 还原后的 Markdown 文本
+ */
+function htmlToMarkdown(html) {
+  const cleaned = String(html || '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/\r\n?/g, '\n');
+
+  const tokens = cleaned.split(/(<\/?[a-zA-Z][a-zA-Z0-9]*(?:\s[^<>]*?)?\/?>)/g);
+  let out = '';
+  let listDepth = 0;
+  let inPre = false;
+  let justOpenedListItem = false;
+  let activeLink = null;
+
+  const appendRaw = (chunk) => {
+    if (!chunk) return;
+    if (activeLink) {
+      activeLink.parts.push(chunk);
+    } else {
+      out += chunk;
+    }
+  };
+
+  const currentTail = () => (activeLink ? activeLink.parts.join('') : out);
+
+  for (const token of tokens) {
+    if (!token) continue;
+    if (token.startsWith('<') && token.endsWith('>')) {
+      const tagMatch = token.match(/^<\s*(\/?)\s*([a-zA-Z][a-zA-Z0-9]*)([^>]*)>$/);
+      if (!tagMatch) continue;
+      const isClosing = tagMatch[1] === '/';
+      const tag = tagMatch[2].toLowerCase();
+      const attrs = tagMatch[3] || '';
+
+      if (tag === 'ul' || tag === 'ol') {
+        if (!isClosing) {
+          listDepth += 1;
+          justOpenedListItem = false;
+          appendRaw('\n');
+        } else {
+          listDepth = Math.max(0, listDepth - 1);
+          justOpenedListItem = false;
+          appendRaw('\n');
+        }
+        continue;
+      }
+
+      if (tag === 'li') {
+        if (!isClosing) {
+          const indent = '  '.repeat(Math.max(0, listDepth - 1));
+          appendRaw(`\n${indent}- `);
+          justOpenedListItem = true;
+        } else {
+          justOpenedListItem = false;
+          appendRaw('\n');
+        }
+        continue;
+      }
+
+      if (tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'h4') {
+        if (!isClosing) {
+          const hashes = tag === 'h1' ? '#' : tag === 'h2' ? '##' : '###';
+          justOpenedListItem = false;
+          appendRaw(`\n\n${hashes} `);
+        } else {
+          appendRaw('\n');
+        }
+        continue;
+      }
+
+      if (tag === 'p' || tag === 'div') {
+        if (!isClosing) {
+          if (!justOpenedListItem) {
+            appendRaw('\n');
+          }
+        } else {
+          justOpenedListItem = false;
+          appendRaw('\n');
+        }
+        continue;
+      }
+
+      if (tag === 'br') {
+        justOpenedListItem = false;
+        appendRaw('\n');
+        continue;
+      }
+
+      if (tag === 'pre') {
+        if (!isClosing) {
+          inPre = true;
+          justOpenedListItem = false;
+          appendRaw('\n```\n');
+        } else {
+          inPre = false;
+          appendRaw('\n```\n');
+        }
+        continue;
+      }
+
+      if (tag === 'code') {
+        if (!inPre) {
+          justOpenedListItem = false;
+          appendRaw('`');
+        }
+        continue;
+      }
+
+      if (tag === 'a') {
+        if (!isClosing) {
+          const hrefMatch = attrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+          const href = decodeHtmlEntities(hrefMatch?.[1] || hrefMatch?.[2] || '').trim();
+          activeLink = { href, parts: [] };
+        } else if (activeLink) {
+          const label = activeLink.parts.join('').trim();
+          const href = activeLink.href;
+          activeLink = null;
+          if (label) {
+            justOpenedListItem = false;
+            if (/^https?:\/\//i.test(href)) {
+              appendRaw(`[${label}](${href})`);
+            } else {
+              appendRaw(label);
+            }
+          }
+        }
+        continue;
+      }
+
+      continue;
+    }
+
+    // 处理普通文本节点
+    const decoded = decodeHtmlEntities(token);
+    if (inPre) {
+      appendRaw(decoded);
+      continue;
+    }
+    let normalized = decoded.replace(/[\r\n\t]+/g, ' ').replace(/ {2,}/g, ' ');
+    const tail = currentTail();
+    if (!tail || /(?:^|\n)(?: *-\s*|#{2,3}\s*)$/.test(tail) || tail.endsWith('\n')) {
+      normalized = normalized.replace(/^ +/, '');
+    }
+    if (!normalized) continue;
+    justOpenedListItem = false;
+    appendRaw(normalized);
+  }
+
+  if (activeLink) {
+    const label = activeLink.parts.join('').trim();
+    if (label) out += label;
+  }
+
+  return out
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+$/, ''))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * 提取 XML 元素正文，自动兼容 CDATA 包裹与实体转义内容。
+ *
+ * @param {string} xmlFragment XML 片段
+ * @param {string} tagName 标签名
+ * @returns {{ raw: string, isCdata: boolean } | null} 提取结果
+ */
+function extractXmlTagContent(xmlFragment, tagName) {
+  const re = new RegExp(`<${tagName}\\b[^>]*>([\\s\\S]*?)<\\/${tagName}>`, 'i');
+  const match = re.exec(xmlFragment);
+  if (!match) return null;
+  const inner = match[1];
+  const cdataMatch = inner.match(/^\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*$/);
+  if (cdataMatch) {
+    return { raw: cdataMatch[1], isCdata: true };
+  }
+  return { raw: inner, isCdata: false };
+}
+
+/**
+ * 解析 GitHub `releases.atom` XML 订阅源为统一的原始 Release 列表。
+ *
+ * @param {string} xmlText Atom XML 文本
+ * @param {{ owner: string, repo: string }} repoInfo 仓库信息
+ * @returns {Array<{ tagName: string, name: string, publishedAt: string | null, htmlUrl: string, body: string, draft: boolean, prerelease: boolean }>}
+ */
+function parseReleasesAtomXml(xmlText, repoInfo) {
+  const xml = String(xmlText || '');
+  if (!/<feed\b/i.test(xml) || !/<\/feed>/i.test(xml)) {
+    throw new Error('上游返回的不是有效的 Atom XML 订阅源');
+  }
+
+  const results = [];
+  const entryRe = /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi;
+  let match;
+  while ((match = entryRe.exec(xml)) !== null) {
+    const entryXml = match[1];
+
+    // 提取 <link href="...">，优先 rel="alternate"
+    let htmlUrl = '';
+    const linkRe = /<link\b([^>]*?)\/?>/gi;
+    let linkMatch;
+    while ((linkMatch = linkRe.exec(entryXml)) !== null) {
+      const attrs = linkMatch[1];
+      const hrefMatch = attrs.match(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+      const href = decodeHtmlEntities(hrefMatch?.[1] || hrefMatch?.[2] || '').trim();
+      if (!href) continue;
+      if (!htmlUrl || /\brel\s*=\s*(?:"alternate"|'alternate')/i.test(attrs)) {
+        htmlUrl = href;
+        if (/\brel\s*=\s*(?:"alternate"|'alternate')/i.test(attrs)) break;
+      }
+    }
+
+    const idNode = extractXmlTagContent(entryXml, 'id');
+    const idText = idNode ? (idNode.isCdata ? idNode.raw : decodeHtmlEntities(idNode.raw)).trim() : '';
+
+    let tagName = '';
+    const linkTagMatch = htmlUrl.match(/\/releases\/tag\/([^/?#]+)/);
+    if (linkTagMatch) {
+      try {
+        tagName = decodeURIComponent(linkTagMatch[1]);
+      } catch {
+        tagName = linkTagMatch[1];
+      }
+    } else if (idText) {
+      const seg = idText.split('/').pop() || '';
+      try {
+        tagName = decodeURIComponent(seg);
+      } catch {
+        tagName = seg;
+      }
+    }
+    tagName = tagName.trim();
+    if (!tagName) continue;
+
+    const titleNode = extractXmlTagContent(entryXml, 'title');
+    const name =
+      (titleNode ? (titleNode.isCdata ? titleNode.raw : decodeHtmlEntities(titleNode.raw)).trim() : '') ||
+      tagName;
+
+    const updatedNode = extractXmlTagContent(entryXml, 'updated') || extractXmlTagContent(entryXml, 'published');
+    const publishedAt = updatedNode
+      ? (updatedNode.isCdata ? updatedNode.raw : decodeHtmlEntities(updatedNode.raw)).trim() || null
+      : null;
+
+    const contentNode = extractXmlTagContent(entryXml, 'content');
+    let body = '';
+    if (contentNode) {
+      const htmlBody = contentNode.isCdata ? contentNode.raw : decodeHtmlEntities(contentNode.raw);
+      body = htmlToMarkdown(htmlBody);
+    }
+
+    const fallbackHtmlUrl = `https://github.com/${repoInfo.owner}/${repoInfo.repo}/releases/tag/${encodeURIComponent(tagName)}`;
+    results.push({
+      tagName,
+      name,
+      publishedAt,
+      htmlUrl: sanitizeReleaseHtmlUrl(htmlUrl, fallbackHtmlUrl),
+      body,
+      draft: false,
+      prerelease: false,
+    });
+  }
+
+  return results;
+}
+
+/**
+ * 过滤并按版本区间聚合脚本正式 Release 列表，输出接口契约定义的结构化数组。
+ *
+ * @param {Array<{ tagName: string, name: string, publishedAt: string | null, htmlUrl: string, body: string, draft: boolean, prerelease: boolean }>} rawReleases 原始 Release 列表
+ * @param {{ localVersion: string, remoteVersion: string, comparison: number, hasUpdate: boolean }} versionContext 版本比对上下文
+ * @returns {Array<object>} 按版本降序排列的聚合 Release 列表
+ */
+function filterAndFormatReleases(rawReleases, { localVersion, remoteVersion, comparison, hasUpdate }) {
+  const seenTags = new Set();
+  const validScriptReleases = [];
+
+  for (const rel of rawReleases) {
+    if (!rel || rel.draft || rel.prerelease) continue;
+    const tagName = String(rel.tagName || '').trim();
+    if (!USERSCRIPT_TAG_RE.test(tagName)) continue;
+    if (seenTags.has(tagName)) continue;
+    seenTags.add(tagName);
+
+    const version = tagName.replace(/^v/i, '');
+    validScriptReleases.push({
+      tagName,
+      version,
+      name: String(rel.name || '').trim() || tagName,
+      publishedAt: rel.publishedAt || null,
+      htmlUrl: String(rel.htmlUrl || '').trim(),
+      body: String(rel.body || ''),
+    });
+  }
+
+  validScriptReleases.sort((a, b) => compareVersions(b.version, a.version));
+
+  let matched = [];
+  if (comparison > 0) {
+    const hasValidLocalVersion =
+      Boolean(localVersion) && localVersion !== '0.0.0' && localVersion !== '未知';
+    if (hasValidLocalVersion) {
+      matched = validScriptReleases
+        .filter(
+          (rel) =>
+            compareVersions(rel.version, localVersion) > 0 &&
+            compareVersions(rel.version, remoteVersion) <= 0,
+        )
+        .slice(0, 10);
+    } else {
+      matched = validScriptReleases
+        .filter((rel) => compareVersions(rel.version, remoteVersion) <= 0)
+        .slice(0, 3);
+    }
+  } else if (comparison === 0 && hasUpdate) {
+    matched = validScriptReleases
+      .filter((rel) => compareVersions(rel.version, remoteVersion) === 0)
+      .slice(0, 1);
+  }
+
+  return matched.map((rel) => {
+    const parsedNotes = parseReleaseNotes(rel.body);
+    return {
+      tagName: rel.tagName,
+      version: rel.version,
+      name: rel.name,
+      publishedAt: rel.publishedAt,
+      htmlUrl: rel.htmlUrl,
+      important: parsedNotes.important,
+      body: rel.body,
+      sections: parsedNotes.sections,
+    };
+  });
+}
+
+/**
  * 挂机脚本在线检查更新、安全校验、备份回滚与热重载管理器。
  */
 export class ScriptUpdater {
@@ -160,20 +792,29 @@ export class ScriptUpdater {
    * @param {Function} [options.onUpdated] 脚本落盘并清理缓存后的热重载回调
    * @param {Function} [options.fetchImpl] 可注入的 fetch 实现（便于单元测试）
    * @param {number} [options.timeoutMs=15000] 单次上游下载超时毫秒数
+   * @param {number} [options.autoCheckTtlMs=300000] 自动检查更新结果缓存有效期（毫秒）
    */
   constructor({
     scriptPath = DEFAULT_SCRIPT_PATH,
     onUpdated = null,
     fetchImpl = globalThis.fetch,
     timeoutMs = 15000,
+    autoCheckTtlMs = DEFAULT_AUTO_CHECK_TTL_MS,
   } = {}) {
     this.scriptPath = path.resolve(scriptPath || DEFAULT_SCRIPT_PATH);
     this.backupPath = `${this.scriptPath}.bak`;
     this.onUpdated = typeof onUpdated === 'function' ? onUpdated : null;
     this.fetchImpl = fetchImpl;
     this.timeoutMs = timeoutMs;
+    this.autoCheckTtlMs =
+      Number.isFinite(autoCheckTtlMs) && autoCheckTtlMs >= 0
+        ? autoCheckTtlMs
+        : DEFAULT_AUTO_CHECK_TTL_MS;
     this.busy = false;
     this.lastCheck = null;
+    this._lastCheckMeta = null;
+    this._autoCheckPromise = null;
+    this._mutationEpoch = 0;
   }
 
   /**
@@ -197,6 +838,7 @@ export class ScriptUpdater {
       defaultSourceUrl: DEFAULT_UPSTREAM_PAGE_URL,
       upstreamRepoUrl: UPSTREAM_GITHUB_PAGE_URL,
       defaultRawUrl: DEFAULT_UPSTREAM_PROXY_RAW_URL,
+      releasesUrl: UPSTREAM_RELEASES_URL,
       busy: this.busy,
       lastCheck: this.lastCheck,
     };
@@ -338,19 +980,169 @@ export class ScriptUpdater {
   }
 
   /**
-   * 在线检查上游挂机脚本是否有新版本或内容变更（仅拉取比对，不修改本地文件）。
+   * 按 `gh-proxy JSON API → 直连 JSON API → gh-proxy Atom XML → 直连 Atom XML` 回退链拉取并筛选 GitHub Releases。
+   * 任意或全部渠道失败均不抛出异常，而是通过 `releasesError` 返回简短中文提示。
    *
-   * @param {{ sourceUrl?: string }} [options] 检查选项
-   * @returns {Promise<object>} 检查对比结果与最新状态
+   * @param {{ owner: string, repo: string, proxyOrigin: string | null }} repoInfo GitHub 仓库信息
+   * @param {{ localVersion: string, remoteVersion: string, comparison: number, hasUpdate: boolean }} versionContext 版本比对上下文
+   * @returns {Promise<{ releases: Array<object>, releasesError: string | null }>} Releases 拉取结果
    */
-  async checkForUpdate({ sourceUrl } = {}) {
+  async _fetchGitHubReleases(repoInfo, versionContext) {
+    const { owner, repo, proxyOrigin } = repoInfo;
+    const proxyBase = (proxyOrigin || DEFAULT_PROXY_ORIGIN).replace(/\/+$/, '');
+    const releaseTimeoutMs = Math.min(this.timeoutMs, MAX_RELEASES_FETCH_TIMEOUT_MS);
+    const totalBudgetMs = Math.min(
+      Math.max(releaseTimeoutMs, 1000),
+      MAX_RELEASES_TOTAL_BUDGET_MS,
+    );
+    const deadlineMs = Date.now() + totalBudgetMs;
+    const candidates = [
+      {
+        kind: 'json',
+        viaProxy: true,
+        url: `${proxyBase}/https://api.github.com/repos/${owner}/${repo}/releases?per_page=20`,
+      },
+      {
+        kind: 'json',
+        viaProxy: false,
+        url: `https://api.github.com/repos/${owner}/${repo}/releases?per_page=20`,
+      },
+      {
+        kind: 'atom',
+        viaProxy: true,
+        url: `${proxyBase}/https://github.com/${owner}/${repo}/releases.atom`,
+      },
+      {
+        kind: 'atom',
+        viaProxy: false,
+        url: `https://github.com/${owner}/${repo}/releases.atom`,
+      },
+    ];
+
+    let proxyUnreachable = false;
+    let lastErrorMessage = '网络请求失败';
+    for (const candidate of candidates) {
+      if (candidate.viaProxy && proxyUnreachable) {
+        continue;
+      }
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 50) {
+        lastErrorMessage = `请求超时（>${Math.round(totalBudgetMs / 1000)}秒）`;
+        break;
+      }
+      const attemptTimeoutMs = Math.min(releaseTimeoutMs, remainingMs);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), attemptTimeoutMs);
+      timer.unref?.();
+      let receivedHttpResponse = false;
+      try {
+        const res = await this.fetchImpl(candidate.url, {
+          method: 'GET',
+          redirect: 'follow',
+          signal: controller.signal,
+          headers: {
+            Accept:
+              candidate.kind === 'json'
+                ? 'application/vnd.github+json'
+                : 'application/atom+xml, application/xml, text/xml, */*',
+            'Cache-Control': 'no-cache',
+            'User-Agent': 'tl-idle-helper-cli-updater/1.0',
+          },
+        });
+        receivedHttpResponse = true;
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status} ${res.statusText || ''}`.trim());
+        }
+        const text = await res.text();
+        if (Buffer.byteLength(text, 'utf8') > MAX_RELEASES_RESPONSE_BYTES) {
+          throw new Error('Releases 响应体积超出安全上限');
+        }
+        let rawReleases;
+        if (candidate.kind === 'json') {
+          let parsed;
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            throw new Error('返回内容不是有效的 JSON');
+          }
+          if (!Array.isArray(parsed)) {
+            throw new Error(parsed?.message || 'GitHub Releases API 返回格式异常');
+          }
+          rawReleases = parsed.map((item) => {
+            const tagName = String(item?.tag_name || '').trim();
+            const fallbackUrl = `https://github.com/${owner}/${repo}/releases/tag/${encodeURIComponent(tagName)}`;
+            return {
+              tagName,
+              name: String(item?.name || '').trim(),
+              publishedAt: item?.published_at || item?.created_at || null,
+              htmlUrl: sanitizeReleaseHtmlUrl(item?.html_url, fallbackUrl),
+              body: String(item?.body || ''),
+              draft: Boolean(item?.draft),
+              prerelease: Boolean(item?.prerelease),
+            };
+          });
+        } else {
+          rawReleases = parseReleasesAtomXml(text, repoInfo);
+        }
+
+        return {
+          releases: filterAndFormatReleases(rawReleases, versionContext),
+          releasesError: null,
+        };
+      } catch (err) {
+        if (candidate.viaProxy && !receivedHttpResponse) {
+          proxyUnreachable = true;
+        }
+        lastErrorMessage =
+          err?.name === 'AbortError'
+            ? `请求超时（>${Math.round(attemptTimeoutMs / 1000)}秒）`
+            : err?.message || '网络请求失败';
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    return {
+      releases: [],
+      releasesError: `拉取更新说明失败（${lastErrorMessage}）`,
+    };
+  }
+
+  /**
+   * 执行一次实时上游版本比对，并在发现 GitHub 仓库存在可用更新时附加拉取结构化 Releases 变更说明。
+   *
+   * @param {{ sourceUrl?: string, isDefaultSource: boolean }} options 检查参数
+   * @returns {Promise<object>} 实时检查结果与最新状态
+   */
+  async _performCheck({ sourceUrl, isDefaultSource }) {
+    const epochAtStart = this._mutationEpoch;
     const remote = await this._fetchRemoteSource(sourceUrl);
     const local = this._readFileInfo(this.scriptPath);
     const localVersion = local?.version || '0.0.0';
+    const localSha256 = local?.sha256 || '';
     const comparison = compareVersions(remote.meta.version, localVersion);
-    const contentChanged = !local || remote.sha256 !== local.sha256;
+    const contentChanged = !local || remote.sha256 !== localSha256;
     const hasUpdate = comparison > 0 || (comparison === 0 && contentChanged);
 
+    const repoInfo = parseGitHubRepoInfo(sourceUrl);
+    const releasesUrl = repoInfo
+      ? `https://github.com/${repoInfo.owner}/${repoInfo.repo}/releases`
+      : UPSTREAM_RELEASES_URL;
+
+    let releases = [];
+    let releasesError = null;
+    if (hasUpdate && repoInfo) {
+      const releaseRes = await this._fetchGitHubReleases(repoInfo, {
+        localVersion,
+        remoteVersion: remote.meta.version,
+        comparison,
+        hasUpdate,
+      });
+      releases = releaseRes.releases;
+      releasesError = releaseRes.releasesError;
+    }
+
+    const hasImportantUpdate = Boolean(hasUpdate && releases.some((r) => r.important));
     const checkResult = {
       checkedAt: new Date().toISOString(),
       sourceUrl: remote.displayUrl,
@@ -362,14 +1154,84 @@ export class ScriptUpdater {
       comparison,
       contentChanged,
       hasUpdate,
+      hasImportantUpdate,
+      releasesUrl,
+      releases,
+      releasesError,
     };
-    this.lastCheck = checkResult;
+
+    // 若检查飞行期间发生了 applyUpdate / rollback 落盘变更，不以陈旧快照覆盖最新 lastCheck
+    if (this._mutationEpoch === epochAtStart) {
+      this.lastCheck = checkResult;
+      this._lastCheckMeta = {
+        checkedAtMs: Date.now(),
+        isDefaultSource,
+        localVersion,
+        localSha256,
+      };
+    } else if (this.lastCheck) {
+      return {
+        ok: true,
+        cached: false,
+        ...this.lastCheck,
+        status: this.getStatus(),
+      };
+    }
 
     return {
       ok: true,
+      cached: false,
       ...checkResult,
       status: this.getStatus(),
     };
+  }
+
+  /**
+   * 在线检查上游挂机脚本是否有新版本或内容变更（仅拉取比对，不修改本地文件）。
+   * 当 `auto === true` 且使用默认源时，支持有效期缓存命中与并发检查去重。
+   *
+   * @param {{ sourceUrl?: string, auto?: boolean }} [options] 检查选项
+   * @returns {Promise<object>} 检查对比结果与最新状态
+   */
+  async checkForUpdate({ sourceUrl, auto = false } = {}) {
+    const isAuto = Boolean(auto);
+    const useDefaultSource = isDefaultSourceUrl(sourceUrl);
+
+    if (isAuto && useDefaultSource) {
+      const local = this._readFileInfo(this.scriptPath);
+      const currentVersion = local?.version || '0.0.0';
+      const currentSha256 = local?.sha256 || '';
+      if (
+        this.lastCheck &&
+        this._lastCheckMeta &&
+        this._lastCheckMeta.isDefaultSource &&
+        this.autoCheckTtlMs > 0 &&
+        Date.now() - this._lastCheckMeta.checkedAtMs < this.autoCheckTtlMs &&
+        this._lastCheckMeta.localVersion === currentVersion &&
+        this._lastCheckMeta.localSha256 === currentSha256
+      ) {
+        return {
+          ok: true,
+          cached: true,
+          ...this.lastCheck,
+          status: this.getStatus(),
+        };
+      }
+
+      if (this._autoCheckPromise) {
+        return this._autoCheckPromise;
+      }
+
+      const pending = this._performCheck({ sourceUrl, isDefaultSource: true }).finally(() => {
+        if (this._autoCheckPromise === pending) {
+          this._autoCheckPromise = null;
+        }
+      });
+      this._autoCheckPromise = pending;
+      return pending;
+    }
+
+    return this._performCheck({ sourceUrl, isDefaultSource: useDefaultSource });
   }
 
   /**
@@ -389,8 +1251,13 @@ export class ScriptUpdater {
       const previousVersion = local?.version || '0.0.0';
       const comparison = compareVersions(remote.meta.version, previousVersion);
       const contentChanged = !local || remote.sha256 !== local.sha256;
+      const repoInfo = parseGitHubRepoInfo(sourceUrl);
+      const releasesUrl = repoInfo
+        ? `https://github.com/${repoInfo.owner}/${repoInfo.repo}/releases`
+        : UPSTREAM_RELEASES_URL;
+      const useDefaultSource = isDefaultSourceUrl(sourceUrl);
 
-      this.lastCheck = {
+      const baseCheckRecord = {
         checkedAt: new Date().toISOString(),
         sourceUrl: remote.displayUrl,
         resolvedUrl: remote.resolvedUrl,
@@ -401,9 +1268,22 @@ export class ScriptUpdater {
         comparison,
         contentChanged,
         hasUpdate: comparison > 0 || (comparison === 0 && contentChanged),
+        hasImportantUpdate: false,
+        releasesUrl,
+        releases: [],
+        releasesError: null,
       };
 
       if (!force && !contentChanged) {
+        this._mutationEpoch += 1;
+        this._autoCheckPromise = null;
+        this.lastCheck = baseCheckRecord;
+        this._lastCheckMeta = {
+          checkedAtMs: Date.now(),
+          isDefaultSource: useDefaultSource,
+          localVersion: previousVersion,
+          localSha256: local?.sha256 || '',
+        };
         return {
           ok: true,
           updated: false,
@@ -445,12 +1325,24 @@ export class ScriptUpdater {
         }
       }
 
+      this._mutationEpoch += 1;
+      this._autoCheckPromise = null;
       this.lastCheck = {
-        ...this.lastCheck,
+        ...baseCheckRecord,
         localVersion: remote.meta.version,
         comparison: 0,
         contentChanged: false,
         hasUpdate: false,
+        hasImportantUpdate: false,
+        releases: [],
+        releasesUrl,
+        releasesError: null,
+      };
+      this._lastCheckMeta = {
+        checkedAtMs: Date.now(),
+        isDefaultSource: useDefaultSource,
+        localVersion: remote.meta.version,
+        localSha256: remote.sha256,
       };
 
       return {
@@ -499,7 +1391,10 @@ export class ScriptUpdater {
           })) || {}
         : {};
 
+      this._mutationEpoch += 1;
+      this._autoCheckPromise = null;
       this.lastCheck = null;
+      this._lastCheckMeta = null;
 
       return {
         ok: true,

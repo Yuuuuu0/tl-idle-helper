@@ -774,6 +774,7 @@ export class GameClient extends EventEmitter {
         return;
       }
 
+      case 'SHOP_BUY_RESPONSE':
       case 'ARTIFACT_ADVANCE_RESPONSE':
       case 'WAREHOUSE_DEPOSIT_RESPONSE':
       case 'WAREHOUSE_WITHDRAW_RESPONSE':

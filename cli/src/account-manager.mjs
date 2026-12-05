@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { AccountSession } from './account-session.mjs';
 import { atomicWriteFileSync } from './storage.mjs';
+import { executeYuanbaoTransfer } from './yuanbao-transfer.mjs';
 
 const DEFAULT_SERVER_URL = 'https://tl2.jayczee.top:11212';
 const DEFAULT_YIELD_AUTO_RESUME_MINUTES = 15;
@@ -128,6 +129,7 @@ export class AccountManager extends EventEmitter {
     this.scriptPath = scriptPath;
     this.sessions = new Map();
     this._autoConnectTimers = new Set();
+    this._yuanbaoTransferLocks = new Set();
     this._shuttingDown = false;
 
     fs.mkdirSync(this.accountsRootDir, { recursive: true });
@@ -576,6 +578,43 @@ export class AccountManager extends EventEmitter {
       skippedIds,
       accounts: this.listSummaries(),
     };
+  }
+
+  /**
+   * 通过非绑定「首乌丹」商会定向交易，将同区服小号元宝一键归集至指定大号。
+   *
+   * @param {object} [params] 归集参数
+   * @param {string} params.mainAccountId 接收元宝的大号 ID
+   * @param {Array<string>} [params.altAccountIds] 指定归集的小号 ID 数组（省略时默认取同区服全部 alt 账号）
+   * @param {number} [params.reserveYuanbao=0] 每个小号保留的元宝数
+   * @returns {Promise<object>} 完整归集汇总结果
+   */
+  async transferYuanbao({ mainAccountId, altAccountIds, reserveYuanbao = 0 } = {}) {
+    if (!mainAccountId || typeof mainAccountId !== 'string') {
+      throw createHttpError(400, '请指定接收元宝的大号 mainAccountId');
+    }
+    const mainSession = this.requireSession(mainAccountId);
+    const lockKey = normalizeServerUrl(mainSession.config.serverUrl);
+    if (this._yuanbaoTransferLocks.has(lockKey)) {
+      throw createHttpError(409, '当前区服正在执行元宝归集，请等待完成后重试');
+    }
+
+    this._yuanbaoTransferLocks.add(lockKey);
+    try {
+      const result = await executeYuanbaoTransfer({
+        accountManager: this,
+        normalizeServerUrl,
+        mainAccountId,
+        altAccountIds,
+        reserveYuanbao,
+        commandTimeoutMs: this.clientOptions?.yuanbaoCommandTimeoutMs,
+        battleStopTimeoutMs: this.clientOptions?.yuanbaoBattleStopTimeoutMs,
+      });
+      this.emit('accountsChanged', mainAccountId);
+      return result;
+    } finally {
+      this._yuanbaoTransferLocks.delete(lockKey);
+    }
   }
 
   /**

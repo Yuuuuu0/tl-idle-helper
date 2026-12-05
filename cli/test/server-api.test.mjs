@@ -19,6 +19,7 @@ import {
   normalizeUpstreamUrl,
   ScriptUpdater,
   UPSTREAM_GITHUB_PAGE_URL,
+  UPSTREAM_RELEASES_URL,
 } from '../src/script-updater.mjs';
 import { parseTagged, stringifyTagged } from '../src/serializer.mjs';
 import { ControlServer } from '../src/server.mjs';
@@ -1012,10 +1013,11 @@ describe('server.mjs REST API、/vendor 导出、/api/ws 实时流与克隆导�
       assert.equal(statusRes.status, 200);
       const status0 = await statusRes.json();
       assert.equal(status0.hasBackup, false);
+      assert.equal(status0.releasesUrl, UPSTREAM_RELEASES_URL);
       const initialVersion = status0.currentVersion;
       assert.ok(initialVersion && initialVersion !== '9.9.9');
 
-      // 4. POST /api/script/check（只读检查，不改本地文件）
+      // 4. POST /api/script/check（只读检查，不改本地文件；本地非 GitHub 源不发外网 Releases 请求）
       const checkRes = await fetch(`${url}/api/script/check`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1023,7 +1025,12 @@ describe('server.mjs REST API、/vendor 导出、/api/ws 实时流与克隆导�
       });
       assert.equal(checkRes.status, 200);
       const checkJson = await checkRes.json();
+      assert.equal(checkJson.cached, false);
       assert.equal(checkJson.hasUpdate, true);
+      assert.equal(checkJson.hasImportantUpdate, false);
+      assert.deepEqual(checkJson.releases, []);
+      assert.equal(checkJson.releasesUrl, UPSTREAM_RELEASES_URL);
+      assert.equal(checkJson.releasesError, null);
       assert.equal(checkJson.remoteVersion, '9.9.9');
       assert.equal(checkJson.status.currentVersion, initialVersion);
 

@@ -1,10 +1,14 @@
+import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
+import WebSocket from 'ws';
 import { CharacterStore, ShopStore } from './character-store.mjs';
 import { GameClient } from './game-client.mjs';
 import { createHeadlessRuntime } from './runtime-loader.mjs';
 import { stringifyTagged } from './serializer.mjs';
 import { FileLocalStorage, FileLogStore, MemoryStorage } from './storage.mjs';
+
+const TAKEOVER_CONNECTION_ERROR = '弹窗接管操作中（关闭窗口自动恢复）';
 
 /** 同区服所有账号共享的静态模板表键集合（体积约 1.52 MB，100% 跨账号一致，切号命中客户端缓存可直接跳过重传） */
 export const SHARED_STATIC_STATE_KEYS = [
@@ -30,8 +34,9 @@ export const STATIC_STATE_KEYS = [...SHARED_STATIC_STATE_KEYS, ...ACCOUNT_STATIC
 const SHARED_STATIC_KEY_SET = new Set(SHARED_STATIC_STATE_KEYS);
 const STATIC_STATE_KEY_SET = new Set(STATIC_STATE_KEYS);
 
-/** 判定脚本自动暂停原因是否属于可自动恢复的网络/超时/重连故障（阵亡达限等安全暂停不误恢复） */
-const RECOVERABLE_PAUSE_RE = /没有回应|超时|重连|连接中断|网络|游戏服务器|断开|断线|响应|未连接|刷新/;
+/** 判定脚本自动暂停原因是否属于可自动恢复的网络/超时/重连/存档刷新故障（阵亡达限等安全暂停不误恢复） */
+const RECOVERABLE_PAUSE_RE =
+  /没有回应|超时|重连|连接中断|网络|游戏服务器|断开|断线|响应|未连接|刷新|弹窗接管|角色存档已更新/;
 
 /**
  * 判定非用户触发的自动暂停原因是否可由保活看门狗或断线重连自动恢复。
@@ -155,6 +160,14 @@ export class AccountSession extends EventEmitter {
       clientOptions.autoResumeSettleMs !== undefined
         ? Number(clientOptions.autoResumeSettleMs)
         : 200;
+    this.takeoverGraceMs =
+      clientOptions.takeoverGraceMs !== undefined
+        ? Math.max(0, Number(clientOptions.takeoverGraceMs) || 0)
+        : 4000;
+    this.staleSaveReconnectCooldownMs =
+      clientOptions.staleSaveReconnectCooldownMs !== undefined
+        ? Math.max(0, Number(clientOptions.staleSaveReconnectCooldownMs) || 0)
+        : 15000;
 
     this.shopStore = new ShopStore();
     this.characterStore = new CharacterStore(this.shopStore);
@@ -163,11 +176,20 @@ export class AccountSession extends EventEmitter {
     this.connectionError = '';
     this.yieldedAt = null;
     this.yieldResumeAt = null;
+    this.takeoverActive = false;
+    this.yuanbaoTransferBusy = false;
+    this._takeoverTicket = '';
+    this._takeoverEpoch = 0;
+    this._takeoverRefreshPromise = null;
+    this._abortTakeoverRefresh = null;
+    this._takeoverSockets = new Map();
+    this._takeoverGraceTimer = null;
     this._yieldTimer = null;
     this._autoResumeTimer = null;
     this._watchdogTimer = null;
     this._lastOnlineAt = 0;
     this._lastRecoveryAt = 0;
+    this._lastStaleSaveReconnectAt = 0;
     this._suppressReload = false;
     this._disposed = false;
     this._lastStaticFingerprint = '';
@@ -305,6 +327,25 @@ export class AccountSession extends EventEmitter {
         this.emit('change', this.config.id);
       }
     });
+
+    this.gameClient.on('packet', (packet) => {
+      if (this._disposed || this.yuanbaoTransferBusy || this.takeoverActive) return;
+      if (
+        packet &&
+        packet.success === false &&
+        typeof packet.message === 'string' &&
+        packet.message.includes('角色存档已更新') &&
+        this.connectionState === 'online'
+      ) {
+        const now = Date.now();
+        if (now - this._lastStaleSaveReconnectAt >= this.staleSaveReconnectCooldownMs) {
+          this._lastStaleSaveReconnectAt = now;
+          this.controller?.log('检测到角色存档已更新提示，正在自动重连同步最新存档', 'warning');
+          this.gameClient.disconnect();
+          this.gameClient.connect();
+        }
+      }
+    });
   }
 
   /**
@@ -403,7 +444,7 @@ export class AccountSession extends EventEmitter {
    * @returns {boolean} 是否允许自动恢复托管
    */
   _shouldAutoResumeAutopilot() {
-    if (this._disposed || !this.config.autopilotEnabled) return false;
+    if (this._disposed || this.yuanbaoTransferBusy || !this.config.autopilotEnabled) return false;
     if (this.controller?.enabled) return false;
     const lastPause = this.controller?.lastPause;
     if (!lastPause) return true;
@@ -432,7 +473,7 @@ export class AccountSession extends EventEmitter {
    * @param {string} [logText] 恢复日志文案
    */
   async _tryAutoResume(logText) {
-    if (this._disposed || this.connectionState !== 'online') return;
+    if (this._disposed || this.yuanbaoTransferBusy || this.connectionState !== 'online') return;
     if (!this._shouldAutoResumeAutopilot()) return;
     if (this.controller?.busy) return;
     if (logText) {
@@ -477,7 +518,7 @@ export class AccountSession extends EventEmitter {
    * 2. 若处于 reconnecting 态却丢失重连定时器与活动 socket，主动拉起一次重连。
    */
   _runHealthCheck() {
-    if (this._disposed) return;
+    if (this._disposed || this.yuanbaoTransferBusy) return;
 
     if (
       this.connectionState === 'reconnecting' &&
@@ -494,8 +535,8 @@ export class AccountSession extends EventEmitter {
     if (now - this._lastRecoveryAt < this.recoveryCooldownMs) return;
 
     const lastPause = this.controller?.lastPause;
-    if (lastPause && Number(lastPause.at) > this._lastOnlineAt) {
-      // 超时自暂停发生在当前连接建立之后：疑似底层连接半开/僵死，先重连再自动恢复托管
+    if (lastPause && Number(lastPause.at) >= this._lastOnlineAt) {
+      // 超时自暂停发生在当前连接建立时或之后：疑似底层连接半开/僵死，先重连再自动恢复托管
       this._lastRecoveryAt = now;
       this.controller.log('检测到连接超时导致托管暂停，正在自动重连并恢复托管', 'warning');
       this.gameClient.disconnect();
@@ -593,7 +634,7 @@ export class AccountSession extends EventEmitter {
     }
     if (patch.yieldAutoResumeMinutes !== undefined) {
       this.config.yieldAutoResumeMinutes = Math.max(0, Number(patch.yieldAutoResumeMinutes) || 0);
-      if (this.connectionState === 'yielded' && this.yieldedAt != null) {
+      if (this.connectionState === 'yielded' && this.yieldedAt != null && !this.takeoverActive) {
         this._scheduleYieldResumeFrom(this.yieldedAt);
       }
     }
@@ -611,10 +652,474 @@ export class AccountSession extends EventEmitter {
   }
 
   /**
-   * 建立或恢复游戏 WebSocket 连接（退出 yielded / disconnected / auth_failed）。
+   * 清理弹窗接管断连宽限期定时器。
+   */
+  _clearTakeoverGraceTimer() {
+    if (this._takeoverGraceTimer) {
+      clearTimeout(this._takeoverGraceTimer);
+      this._takeoverGraceTimer = null;
+    }
+  }
+
+  /**
+   * 标记当前账号是否正在执行元宝归集（归集期间屏蔽保活看门狗误判与自动恢复抢指令）。
+   *
+   * @param {boolean} flag 是否忙碌
+   */
+  setYuanbaoTransferBusy(flag) {
+    this.yuanbaoTransferBusy = Boolean(flag);
+  }
+
+  /**
+   * 关闭当前账号下所有关联的弹窗接管代理 WebSocket 连接（同步断开客户端与上游游戏服连接）。
+   */
+  _closeTakeoverSockets() {
+    if (this._takeoverSockets.size === 0) return;
+    const entries = [...this._takeoverSockets.entries()];
+    this._takeoverSockets.clear();
+    for (const [ws, forceCloseFn] of entries) {
+      if (typeof forceCloseFn === 'function') {
+        try {
+          forceCloseFn();
+          continue;
+        } catch {
+          // 回退到直接关闭客户端 socket
+        }
+      }
+      try {
+        if (ws && ws.readyState !== 2 && ws.readyState !== 3) {
+          ws.close(1000, 'takeover_closed');
+        }
+      } catch {
+        try {
+          ws?.terminate?.();
+        } catch {
+          // 忽略关闭异常
+        }
+      }
+    }
+  }
+
+  /**
+   * 清理弹窗接管激活标志、票据、宽限期定时器与全部残留代理连接。
+   *
+   * @param {{ closeSockets?: boolean }} [options] 清理选项
+   */
+  _cleanupTakeoverState({ closeSockets = true } = {}) {
+    this._clearTakeoverGraceTimer();
+    this._takeoverEpoch += 1;
+    this._takeoverRefreshPromise = null;
+    if (typeof this._abortTakeoverRefresh === 'function') {
+      const abortFn = this._abortTakeoverRefresh;
+      this._abortTakeoverRefresh = null;
+      try {
+        abortFn();
+      } catch {
+        // 忽略中止异常
+      }
+    }
+    this.takeoverActive = false;
+    this._takeoverTicket = '';
+    if (closeSockets) {
+      this._closeTakeoverSockets();
+    }
+  }
+
+  /**
+   * 当活动代理连接归零时启动宽限期定时器，避免 F5 刷新误抢号，超时仍无连接则自动恢复托管。
+   */
+  _scheduleTakeoverGraceFinish() {
+    this._clearTakeoverGraceTimer();
+    const delay = Math.max(0, Number(this.takeoverGraceMs) || 0);
+    this._takeoverGraceTimer = setTimeout(() => {
+      this._takeoverGraceTimer = null;
+      if (!this._disposed && this.takeoverActive && this._takeoverSockets.size === 0) {
+        this.finishTakeover('弹窗接管连接已断开，自动恢复无头托管');
+      }
+    }, delay);
+    this._takeoverGraceTimer.unref?.();
+  }
+
+  /**
+   * 标记弹窗接管入口页已加载（用于 F5 刷新页面时立即取消 pagehide 触发的断连宽限期定时器）。
+   */
+  markTakeoverPageLoaded() {
+    if (!this._disposed && this.takeoverActive) {
+      this._clearTakeoverGraceTimer();
+    }
+  }
+
+  /**
+   * 当弹窗触发 pagehide 信标且无活动代理连接时启动宽限期定时器：
+   * 若属于 F5 刷新，随后的 `/play/:id` 请求会取消该定时器；若属于真关窗且主控台未在线轮询，宽限期后自动恢复无头托管。
+   */
+  scheduleTakeoverUnloadGrace() {
+    if (!this._disposed && this.takeoverActive && this._takeoverSockets.size === 0) {
+      this._scheduleTakeoverGraceFinish();
+    }
+  }
+
+  /**
+   * 账密模式下通过瞬时轻量 LOGIN 握手（不发 ENTER_GAME）换取最新有效 sessionToken，供本地浏览器直连游戏服免登。
+   *
+   * @param {number} [timeoutMs=8000] 握手超时毫秒
+   * @returns {Promise<string>} 最新有效的 sessionToken
+   */
+  _refreshSessionTokenByPassword(timeoutMs = 8000) {
+    let endpoint;
+    try {
+      endpoint = this.gameClient._buildWsEndpoint('multi', '1');
+    } catch (err) {
+      const badUrlErr = new Error(`区服地址无效：${err?.message || '格式错误'}`);
+      badUrlErr.statusCode = 400;
+      return Promise.reject(badUrlErr);
+    }
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const ws = new WebSocket(endpoint.url, { headers: endpoint.headers });
+
+      const finish = (err, token) => {
+        if (settled) return;
+        settled = true;
+        if (this._abortTakeoverRefresh === abortNow) {
+          this._abortTakeoverRefresh = null;
+        }
+        clearTimeout(timer);
+        try {
+          if (ws.readyState === WebSocket.CONNECTING) {
+            ws.terminate();
+          } else if (ws.readyState === WebSocket.OPEN) {
+            ws.close(1000, 'token_ready');
+          }
+        } catch {
+          try {
+            ws.terminate();
+          } catch {
+            // 忽略关闭异常
+          }
+        }
+        if (err) reject(err);
+        else resolve(token);
+      };
+
+      const abortNow = () => {
+        const cancelErr = new Error('弹窗接管已在凭证准备完成前取消');
+        cancelErr.statusCode = 409;
+        finish(cancelErr);
+      };
+      this._abortTakeoverRefresh = abortNow;
+
+      const timer = setTimeout(() => {
+        const timeoutErr = new Error('连接游戏服换取免登凭证超时，请稍后重试');
+        timeoutErr.statusCode = 502;
+        finish(timeoutErr);
+      }, timeoutMs);
+      timer.unref?.();
+
+      ws.once('open', () => {
+        if (settled) return;
+        try {
+          ws.send(
+            JSON.stringify({
+              type: 'LOGIN',
+              payload: {
+                username: this.config.username,
+                password: this.config.password,
+              },
+            }),
+          );
+        } catch (sendErr) {
+          const err = new Error(`发送登录握手失败：${sendErr?.message || '网络异常'}`);
+          err.statusCode = 502;
+          finish(err);
+        }
+      });
+
+      ws.on('message', (raw) => {
+        if (settled) return;
+        let pkt;
+        try {
+          pkt = JSON.parse(typeof raw === 'string' ? raw : raw.toString('utf8'));
+        } catch {
+          return;
+        }
+        if (!pkt || typeof pkt.type !== 'string') return;
+        if (pkt.type === 'LOGIN_FAILED') {
+          const authErr = new Error(pkt.message || '账号密码登录认证失败');
+          authErr.statusCode = 400;
+          finish(authErr);
+          return;
+        }
+        if (pkt.type === 'LOGIN_RESPONSE') {
+          if (!pkt.success) {
+            const authErr = new Error(pkt.message || '账号密码登录认证失败');
+            authErr.statusCode = 400;
+            finish(authErr);
+            return;
+          }
+          const token = typeof pkt.data?.sessionToken === 'string' ? pkt.data.sessionToken.trim() : '';
+          if (!token) {
+            const emptyErr = new Error('游戏服未返回有效的会话凭证 sessionToken');
+            emptyErr.statusCode = 502;
+            finish(emptyErr);
+            return;
+          }
+          if (!this._disposed && this.takeoverActive) {
+            this.syncTakeoverToken(token);
+          }
+          finish(null, token);
+        }
+      });
+
+      ws.on('error', (wsErr) => {
+        const err = new Error(`连接游戏服换取免登凭证失败：${wsErr?.message || '网络异常'}`);
+        err.statusCode = 502;
+        finish(err);
+      });
+
+      ws.once('close', () => {
+        if (!settled) {
+          const err = new Error('游戏服在返回免登凭证前关闭了连接');
+          err.statusCode = 502;
+          finish(err);
+        }
+      });
+    });
+  }
+
+  /**
+   * 启动弹窗接管会话：校验并准备最新免登 sessionToken、停战并断开无头客户端、挂起定时接回，生成或复用 32 位 hex 票据。
+   *
+   * @returns {Promise<{ ticket: string }>} 当前接管票据
+   */
+  async startTakeover() {
+    if (this._disposed) {
+      const err = new Error('账号会话已销毁，无法启动弹窗接管');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (this.config.authType === 'session' && !this.config.sessionToken) {
+      const err = new Error('Session 登录账号缺少有效的 sessionToken，无法免登接管');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (this.config.authType === 'password' && !this.config.sessionToken && !this.config.password) {
+      const err = new Error('账密登录账号缺少密码与有效会话凭证，无法免登接管');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    // 若已有并发 startTakeover 正在换取免登 token，直接复用同一在途 Promise 防止返回未刷新的旧 token
+    if (this._takeoverRefreshPromise) {
+      await this._takeoverRefreshPromise;
+      if (this._disposed) {
+        const err = new Error('账号会话已销毁，无法启动弹窗接管');
+        err.statusCode = 400;
+        throw err;
+      }
+      if (!this.takeoverActive || !this._takeoverTicket) {
+        const err = new Error('弹窗接管状态已变更，请重试');
+        err.statusCode = 409;
+        throw err;
+      }
+      return { ticket: this._takeoverTicket };
+    }
+
+    const wasOnline =
+      this.connectionState === 'online' ||
+      this.connectionState === 'connecting' ||
+      this.connectionState === 'reconnecting';
+    const alreadyActive = this.takeoverActive && Boolean(this._takeoverTicket);
+
+    this._clearAutoResumeTimer();
+    this._clearYieldTimer();
+    this._clearTakeoverGraceTimer();
+
+    if (this.controller?.enabled) {
+      this.controller.pause('弹窗接管暂停托管', false);
+    }
+
+    this.takeoverActive = true;
+    this.connectionState = 'yielded';
+    this.connectionError = TAKEOVER_CONNECTION_ERROR;
+    this.yieldedAt = this.yieldedAt || Date.now();
+    this.yieldResumeAt = null;
+    if (!this._takeoverTicket) {
+      this._takeoverTicket = crypto.randomBytes(16).toString('hex');
+    }
+    const myEpoch = ++this._takeoverEpoch;
+    const myTicket = this._takeoverTicket;
+
+    if (!alreadyActive || this.gameClient.ws || this.gameClient.connectionState !== 'yielded') {
+      this.gameClient.yield(TAKEOVER_CONNECTION_ERROR);
+    }
+
+    // 账密模式在首次进入接管时预换取最新 sessionToken，使本地浏览器可直接向游戏服发起免登 WS 直连（零服务器中转）
+    if (!alreadyActive && this.config.authType === 'password' && this.config.password) {
+      const refreshTask = this._refreshSessionTokenByPassword();
+      this._takeoverRefreshPromise = refreshTask;
+      try {
+        await refreshTask;
+      } catch (err) {
+        if (this._takeoverRefreshPromise === refreshTask) {
+          this._takeoverRefreshPromise = null;
+        }
+        // 仅当本次接管未被外部并发取消/替换/销毁时才执行回滚
+        if (
+          !this._disposed &&
+          this.takeoverActive &&
+          this._takeoverEpoch === myEpoch &&
+          this._takeoverTicket === myTicket
+        ) {
+          this._cleanupTakeoverState({ closeSockets: true });
+          if (wasOnline) {
+            this.resume();
+          } else {
+            this.disconnect();
+          }
+        }
+        throw err;
+      }
+      if (this._takeoverRefreshPromise === refreshTask) {
+        this._takeoverRefreshPromise = null;
+      }
+      if (this._disposed) {
+        const err = new Error('账号会话已销毁，无法启动弹窗接管');
+        err.statusCode = 400;
+        throw err;
+      }
+      if (!this.takeoverActive || this._takeoverEpoch !== myEpoch || this._takeoverTicket !== myTicket) {
+        const err = new Error('弹窗接管已在凭证准备完成前关闭或变更');
+        err.statusCode = 409;
+        throw err;
+      }
+    }
+
+    if (!alreadyActive) {
+      this.controller?.log(TAKEOVER_CONNECTION_ERROR, 'warning');
+    }
+
+    this.emit('change', this.config.id);
+    this.emit('panelUpdate', this.config.id);
+    return { ticket: myTicket };
+  }
+
+  /**
+   * 结束弹窗接管会话（幂等）：关闭代理 WS、清空票据与宽限期定时器，并恢复无头连接与托管。
+   *
+   * @param {string} [reason='弹窗接管已结束，正在恢复无头托管'] 结束原因日志文案
+   * @returns {boolean} 是否实际执行了接管结束与恢复流程
+   */
+  finishTakeover(reason = '弹窗接管已结束，正在恢复无头托管') {
+    if (this._disposed) return false;
+    if (!this.takeoverActive) {
+      this._cleanupTakeoverState({ closeSockets: true });
+      return false;
+    }
+
+    this._cleanupTakeoverState({ closeSockets: true });
+    if (
+      this.config.autopilotEnabled &&
+      this.controller?.lastPause &&
+      this.controller.lastPause.byUser === false
+    ) {
+      this.controller.lastPause = null;
+    }
+    if (reason) {
+      this.controller?.log(reason);
+    }
+    this.resume();
+    this.emit('change', this.config.id);
+    this.emit('panelUpdate', this.config.id);
+    return true;
+  }
+
+  /**
+   * 校验传入的弹窗接管票据是否有效。
+   *
+   * @param {string} ticket 待校验票据
+   * @returns {boolean} 票据是否与当前激活接管会话匹配
+   */
+  isValidTakeoverTicket(ticket) {
+    if (!this.takeoverActive || !this._takeoverTicket || typeof ticket !== 'string' || !ticket) {
+      return false;
+    }
+    const expected = Buffer.from(this._takeoverTicket, 'utf8');
+    const actual = Buffer.from(ticket, 'utf8');
+    if (expected.length !== actual.length) return false;
+    return crypto.timingSafeEqual(expected, actual);
+  }
+
+  /**
+   * 登记一条活动的弹窗代理 WebSocket 连接，并取消正在等待的断连宽限期定时器。
+   *
+   * @param {import('ws').WebSocket} ws 客户端侧代理 WebSocket
+   * @param {Function} [forceCloseFn] 主动结束接管时同步关闭双向代理连接的回调
+   * @returns {boolean} 是否登记成功（非接管态或已销毁时返回 false）
+   */
+  registerTakeoverSocket(ws, forceCloseFn) {
+    if (!ws || !this.takeoverActive || this._disposed) return false;
+    this._takeoverSockets.set(ws, typeof forceCloseFn === 'function' ? forceCloseFn : null);
+    this._clearTakeoverGraceTimer();
+    return true;
+  }
+
+  /**
+   * 注销一条弹窗代理 WebSocket 连接；当活动连接数从 >0 归零且仍在接管态时启动自动恢复宽限期。
+   *
+   * @param {import('ws').WebSocket} ws 已断开的客户端侧代理 WebSocket
+   */
+  unregisterTakeoverSocket(ws) {
+    if (!ws) return;
+    const prevSize = this._takeoverSockets.size;
+    const deleted = this._takeoverSockets.delete(ws);
+    if (
+      deleted &&
+      prevSize > 0 &&
+      this._takeoverSockets.size === 0 &&
+      this.takeoverActive &&
+      !this._disposed
+    ) {
+      this._scheduleTakeoverGraceFinish();
+    }
+  }
+
+  /**
+   * 实时同步弹窗代理登录回包中的新 sessionToken 至内存、GameClient 与持久化配置。
+   *
+   * @param {string} newToken 游戏服务端下发的最新 sessionToken
+   */
+  syncTakeoverToken(newToken) {
+    const token = typeof newToken === 'string' ? newToken.trim() : '';
+    if (this._disposed || !token) return;
+    if (this.config.sessionToken !== token) {
+      this.config.sessionToken = token;
+      this.gameClient.updateCredentials({
+        auth: { sessionToken: token },
+      });
+      this.emit('credentialsUpdated', {
+        accountId: this.config.id,
+        sessionToken: token,
+      });
+    }
+  }
+
+  /**
+   * 建立或恢复游戏 WebSocket 连接（退出 yielded / disconnected / auth_failed / 弹窗接管态）。
    */
   connect() {
     if (this._disposed) return;
+    if (this.takeoverActive) {
+      this._cleanupTakeoverState({ closeSockets: true });
+      if (
+        this.config.autopilotEnabled &&
+        this.controller?.lastPause &&
+        this.controller.lastPause.byUser === false
+      ) {
+        this.controller.lastPause = null;
+      }
+    }
     this._clearYieldTimer();
     this.yieldedAt = null;
     this.yieldResumeAt = null;
@@ -630,9 +1135,10 @@ export class AccountSession extends EventEmitter {
   }
 
   /**
-   * 主动断开游戏连接并保持 disconnected 态（不自动重连）。
+   * 主动断开游戏连接并保持 disconnected 态（不自动重连），同时清理弹窗接管状态。
    */
   disconnect() {
+    this._cleanupTakeoverState({ closeSockets: true });
     this._clearYieldTimer();
     this.yieldedAt = null;
     this.yieldResumeAt = null;
@@ -641,11 +1147,12 @@ export class AccountSession extends EventEmitter {
   }
 
   /**
-   * 主动让位给浏览器端：停战、关闭连接并进入 yielded 态。
+   * 主动让位给浏览器端：清理接管态、停战、关闭连接并进入 yielded 态。
    *
    * @param {string} [reason='已手动让位给浏览器端'] 让位原因
    */
   yield(reason = '已手动让位给浏览器端') {
+    this._cleanupTakeoverState({ closeSockets: true });
     this._enterYieldedState(reason);
     this.gameClient.yield(reason);
     this.controller.log(reason, 'warning');
@@ -943,6 +1450,7 @@ export class AccountSession extends EventEmitter {
       yieldAutoResumeMinutes: Number(this.config.yieldAutoResumeMinutes) || 0,
       yieldedAt: this.yieldedAt,
       yieldResumeAt: this.yieldResumeAt,
+      takeoverActive: Boolean(this.takeoverActive),
       connectionState: this.connectionState,
       connectionError: this.connectionError,
       battleStage: this.gameClient.getBattleState().stage || 'idle',
@@ -1202,6 +1710,7 @@ export class AccountSession extends EventEmitter {
   dispose() {
     if (this._disposed) return;
     this._disposed = true;
+    this._cleanupTakeoverState({ closeSockets: true });
     this._clearYieldTimer();
     this._clearAutoResumeTimer();
     this._stopHealthWatchdog();
