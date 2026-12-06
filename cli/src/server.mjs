@@ -1187,9 +1187,16 @@ export class ControlServer {
     }
 
     const serverOrigin = serverParsed.origin;
-    const assetOrigin = extractStaticCdnOrigin(upstreamHtml, serverOrigin);
-    if (assetOrigin) {
-      this._cdnOriginByServerOrigin.set(serverOrigin, assetOrigin);
+    const encodedId = encodeURIComponent(accountId);
+    // 仅官方 CDN 提供 CORS 响应头可供浏览器直连；游戏服源站不带 CORS，crossorigin 模块脚本与 fetch 直连会被拦截，故无 CDN 时回退同源代理
+    const cdnOrigin = extractStaticCdnOrigin(upstreamHtml, '');
+    let assetOrigin;
+    if (cdnOrigin) {
+      assetOrigin = cdnOrigin;
+      this._cdnOriginByServerOrigin.set(serverOrigin, cdnOrigin);
+    } else {
+      assetOrigin = `/api/play-proxy/${encodedId}`;
+      this._cdnOriginByServerOrigin.delete(serverOrigin);
     }
     const wsProto = serverParsed.protocol === 'https:' ? 'wss:' : 'ws:';
     const directWsBaseUrl = `${wsProto}//${serverParsed.host}/ws`;
@@ -1207,7 +1214,6 @@ export class ControlServer {
       assetOrigin,
       directWsBaseUrl,
     });
-    const encodedId = encodeURIComponent(accountId);
     const cookieHeader = `${getTakeoverCookieName(accountId)}=${encodeURIComponent(ticket)}; Path=/play/${encodedId}; HttpOnly; SameSite=Lax`;
     res.writeHead(200, {
       'Content-Type': 'text/html; charset=utf-8',
@@ -1852,7 +1858,12 @@ export class ControlServer {
           sendJson(res, 400, { error: '上游区服静态资源地址无效' });
           return;
         }
-        const redirectOrigin = this._cdnOriginByServerOrigin.get(serverOrigin) || serverOrigin;
+        const redirectOrigin = this._cdnOriginByServerOrigin.get(serverOrigin);
+        // 无官方 CDN 时游戏服源站不带 CORS，302 跨源会导致字体等 CORS 资源加载失败，改为同源透明代理
+        if (!redirectOrigin) {
+          await this._proxyUpstreamGameAsset(serverUrl, pathname.replace(/^\/+/, ''), rawSearch, method, req, res);
+          return;
+        }
         let redirectTarget;
         try {
           redirectTarget = new URL(`/${pathname.replace(/^\/+/, '')}${rawSearch || ''}`, redirectOrigin);
