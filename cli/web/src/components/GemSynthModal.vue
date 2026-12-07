@@ -115,8 +115,13 @@ function applyPreviewConfig(data) {
   };
 }
 
-/** 拉取当前账号的实时背包宝石合成预览 */
-async function loadPreview({ silent = false } = {}) {
+/**
+ * 拉取当前账号的实时背包宝石合成预览。
+ * @param {{ silent?: boolean, syncConfig?: boolean }} [options]
+ *   - `silent`: 是否静默刷新不显示加载遮罩
+ *   - `syncConfig`: 是否将服务端已保存配置回填到表单（仅首次打开/切换账号时回填，避免手动刷新背包覆盖未保存开关）
+ */
+async function loadPreview({ silent = false, syncConfig = false } = {}) {
   const accountId = props.account?.id;
   if (!accountId) return;
   if (!silent) loadingPreview.value = true;
@@ -124,7 +129,9 @@ async function loadPreview({ silent = false } = {}) {
   try {
     const data = await fetchGemSynthPreview(accountId);
     preview.value = data;
-    applyPreviewConfig(data);
+    if (syncConfig) {
+      applyPreviewConfig(data);
+    }
   } catch (err) {
     errorMessage.value = err?.message || '读取背包宝石数据失败';
   } finally {
@@ -132,16 +139,19 @@ async function loadPreview({ silent = false } = {}) {
   }
 }
 
+// 必须以“getter 数组”形式分别监听原始值，避免 WebSocket 推送 ACCOUNTS_SNAPSHOT
+// 替换 props.account 对象引用时，单 getter 返回新数组实例导致每次推送都重触发并覆盖表单开关。
 watch(
-  () => [props.open, props.account?.id],
-  ([visible, accountId]) => {
+  [() => props.open, () => props.account?.id],
+  ([visible, accountId], [prevVisible, prevAccountId] = []) => {
     if (!visible || !accountId) return;
+    if (visible === prevVisible && accountId === prevAccountId) return;
     synthResult.value = null;
     errorMessage.value = '';
     presetSelectVal.value = null;
     advancedExpanded.value = [];
     stepsExpanded.value = [];
-    void loadPreview();
+    void loadPreview({ syncConfig: true });
   },
   { immediate: true },
 );

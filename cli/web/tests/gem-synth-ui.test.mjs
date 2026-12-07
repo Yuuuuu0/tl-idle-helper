@@ -81,3 +81,23 @@ test('GemSynthModal.vue 与 TlPanelStage.vue SFC 编译无误且零 Emoji', () =
     assert.equal(tpl.errors.length, 0, `${rel} 模板编译不应报错`);
   }
 });
+
+test('GemSynthModal 监听开关与账号 ID 时不因账户快照对象引用变化而重置表单开关', () => {
+  const modalPath = path.join(WEB_SRC_DIR, 'components/GemSynthModal.vue');
+  const source = fs.readFileSync(modalPath, 'utf8');
+  assert.equal(
+    source.includes('() => [props.open, props.account?.id]'),
+    false,
+    '不应使用单 getter 返回新数组，否则每次 ACCOUNTS_SNAPSHOT 都会误触发重置表单',
+  );
+  assert.equal(
+    source.includes('[() => props.open, () => props.account?.id]'),
+    true,
+    '应分别监听 props.open 与 props.account?.id 原始值',
+  );
+  assert.equal(
+    source.includes('syncConfig = false'),
+    true,
+    '手动刷新背包默认不应覆盖用户尚未保存的表单开关',
+  );
+});
