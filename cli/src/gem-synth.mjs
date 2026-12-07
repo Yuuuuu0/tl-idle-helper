@@ -1,0 +1,1169 @@
+/**
+ * 背包高阶宝石一键最优合成编排模块。
+ * 跳过 1~2 级宝石（交由上游挂机脚本无符自动合至 3 级），
+ * 仅对勾选的宝石系列从 3 级起按数学期望最优策略向上链式合成至目标等级，
+ * 并支持在合成符不足时从游戏商城按需单张自动补买。
+ */
+
+export const GEM_SYNTH_STORAGE_KEY = 'tl-cli:smart-gem-synth-config';
+export const LOW_SYNTH_CHARM_ID = 5058;
+export const HIGH_SYNTH_CHARM_ID = 5059;
+export const GEM_MERCHANT_NPC_ID = 'npc_gem_merchant';
+
+const MIN_SYNTH_LEVEL = 3;
+const DEFAULT_TARGET_MAX_LEVEL = 6;
+const MAX_SYNTH_TARGET_LEVEL = 9;
+const DEFAULT_COMMAND_TIMEOUT_MS = 10000;
+const DEFAULT_BATTLE_STOP_TIMEOUT_MS = 2500;
+const DEFAULT_BUSY_WAIT_TIMEOUT_MS = 600;
+const DEFAULT_STEP_DELAY_MS = 60;
+const DEFAULT_MAX_STEPS = 200;
+
+/** 不可贸然切城打断的副本、试炼与活动地图 ID 集合 */
+const RESTRICTED_MAP_IDS = new Set([20050, 20051, 20052, 20054, 20055, 20060, 20061, 20070, 20100, 20101, 20102]);
+
+/**
+ * 全量可合成宝石系列目录（排除双属性冥晶石）。
+ * 每项包含基础名称、展示属性、所属大类（attack | defense | advanced）与宝石类型。
+ */
+export const GEM_FAMILY_CATALOG = [
+  // 攻击类基础宝石
+  { family: '红晶石', attrLabel: '火攻击', group: 'attack', gemType: '智慧宝石', element: 'fire' },
+  { family: '蓝晶石', attrLabel: '冰攻击', group: 'attack', gemType: '智慧宝石', element: 'ice' },
+  { family: '黄晶石', attrLabel: '玄攻击', group: 'attack', gemType: '智慧宝石', element: 'holy' },
+  { family: '绿晶石', attrLabel: '毒攻击', group: 'attack', gemType: '智慧宝石', element: 'poison' },
+  { family: '猫眼石', attrLabel: '内功攻击', group: 'attack', gemType: '希望宝石', element: null },
+  { family: '虎眼石', attrLabel: '外功攻击', group: 'attack', gemType: '希望宝石', element: null },
+  { family: '变石', attrLabel: '会心攻击', group: 'attack', gemType: '幻冥宝石', element: null },
+  { family: '紫玉', attrLabel: '命中', group: 'attack', gemType: '玄微宝石', element: null },
+
+  // 防御类基础宝石
+  { family: '血精石', attrLabel: '气血上限', group: 'defense', gemType: '命运宝石', element: null },
+  { family: '祖母绿', attrLabel: '闪避', group: 'defense', gemType: '天机宝石', element: null },
+  { family: '石榴石', attrLabel: '内功防御', group: 'defense', gemType: '生命宝石', element: null },
+  { family: '尖晶石', attrLabel: '外功防御', group: 'defense', gemType: '生命宝石', element: null },
+  { family: '月光石', attrLabel: '火抗性', group: 'defense', gemType: '魅力宝石', element: 'fire' },
+  { family: '皓石', attrLabel: '冰抗性', group: 'defense', gemType: '魅力宝石', element: 'ice' },
+  { family: '黄玉', attrLabel: '玄抗性', group: 'defense', gemType: '魅力宝石', element: 'holy' },
+  { family: '碧玺', attrLabel: '毒抗性', group: 'defense', gemType: '魅力宝石', element: 'poison' },
+
+  // 进阶类可合成宝石（纯净宝石与单属性冥石）
+  { family: '纯净红晶石', attrLabel: '纯净火攻', group: 'advanced', gemType: '智慧宝石', element: 'fire' },
+  { family: '纯净蓝晶石', attrLabel: '纯净冰攻', group: 'advanced', gemType: '智慧宝石', element: 'ice' },
+  { family: '纯净黄晶石', attrLabel: '纯净玄攻', group: 'advanced', gemType: '智慧宝石', element: 'holy' },
+  { family: '纯净绿晶石', attrLabel: '纯净毒攻', group: 'advanced', gemType: '智慧宝石', element: 'poison' },
+  { family: '红冥石', attrLabel: '忽略火抗', group: 'advanced', gemType: '胜利宝石', element: 'fire' },
+  { family: '蓝冥石', attrLabel: '忽略冰抗', group: 'advanced', gemType: '胜利宝石', element: 'ice' },
+  { family: '黄冥石', attrLabel: '忽略玄抗', group: 'advanced', gemType: '胜利宝石', element: 'holy' },
+  { family: '绿冥石', attrLabel: '忽略毒抗', group: 'advanced', gemType: '胜利宝石', element: 'poison' },
+  { family: '纯净月光石', attrLabel: '纯净火抗', group: 'advanced', gemType: '魅力宝石', element: 'fire' },
+  { family: '纯净皓石', attrLabel: '纯净冰抗', group: 'advanced', gemType: '魅力宝石', element: 'ice' },
+  { family: '纯净黄玉', attrLabel: '纯净玄抗', group: 'advanced', gemType: '魅力宝石', element: 'holy' },
+  { family: '纯净碧玺', attrLabel: '纯净毒抗', group: 'advanced', gemType: '魅力宝石', element: 'poison' },
+];
+
+const VALID_FAMILY_SET = new Set(GEM_FAMILY_CATALOG.map((item) => item.family));
+const FAMILY_META_MAP = new Map(GEM_FAMILY_CATALOG.map((item) => [item.family, item]));
+
+/** 九大门派推荐合成宝石系列预设（按门派 ID 1-9 索引） */
+export const SECT_GEM_PRESETS = {
+  1: { name: '少林', families: ['黄晶石', '虎眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石'] },
+  2: { name: '明教', families: ['红晶石', '虎眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石'] },
+  3: { name: '丐帮', families: ['绿晶石', '虎眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石'] },
+  4: { name: '武当', families: ['蓝晶石', '黄晶石', '猫眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石'] },
+  5: { name: '峨眉', families: ['蓝晶石', '黄晶石', '猫眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石'] },
+  6: { name: '星宿', families: ['绿晶石', '猫眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石'] },
+  7: { name: '天龙', families: ['红晶石', '蓝晶石', '黄晶石', '绿晶石', '猫眼石', '虎眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石'] },
+  8: { name: '天山', families: ['蓝晶石', '虎眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石'] },
+  9: { name: '逍遥', families: ['红晶石', '猫眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石'] },
+};
+
+/** 合成符 ID 到标准名称映射 */
+const CHARM_NAMES = {
+  [LOW_SYNTH_CHARM_ID]: '低级宝石合成符',
+  [HIGH_SYNTH_CHARM_ID]: '高级宝石合成符',
+};
+
+/**
+ * 创建带 HTTP 状态码的业务错误对象。
+ *
+ * @param {number} statusCode HTTP 状态码
+ * @param {string} message 中文错误提示
+ * @returns {Error} 附带 statusCode 的错误对象
+ */
+function createHttpError(statusCode, message) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+}
+
+/**
+ * 从宝石名称中提取基础系列名（去除末尾 `(N级)`），双属性冥晶石返回空字符串。
+ *
+ * @param {string} name 物品名称
+ * @returns {string} 宝石系列名或空字符串
+ */
+export function getGemFamilyFromName(name) {
+  const raw = String(name || '').trim();
+  if (!raw || raw.includes('冥晶石')) return '';
+  const match = raw.match(/^(.+?)\(\d+级\)$/);
+  return match ? match[1].trim() : '';
+}
+
+/**
+ * 识别背包物品是否为可合成的普通/纯净/冥石宝石，并返回规范化元信息。
+ *
+ * @param {object} bagItem CharacterStore.bagItems 中的单个条目
+ * @param {Map<number, object>} [gemInfos] 角色仓库宝石元数据表
+ * @returns {{ bagId: number, itemId: number, name: string, family: string, level: number, count: number, isBound: boolean } | null}
+ */
+export function parseSynthesizableBagGem(bagItem, gemInfos = null) {
+  if (!bagItem || bagItem.id == null) return null;
+  const count = Math.floor(Number(bagItem.count) || 0);
+  if (count <= 0) return null;
+  const itemId = Number(bagItem.itemId ?? bagItem.itemTmpl?.id ?? 0);
+  const tmpl = bagItem.itemTmpl || (gemInfos instanceof Map ? gemInfos.get(itemId) : null);
+  if (!tmpl) return null;
+  if (tmpl.gemAttributes || tmpl.gemEnabled === false) return null;
+
+  const name = String(tmpl.name || '').trim();
+  const family = getGemFamilyFromName(name);
+  if (!family) return null;
+
+  let level = Math.floor(Number(tmpl.gemLevel) || 0);
+  if (level <= 0) {
+    const lvMatch = name.match(/\((\d+)级\)$/);
+    level = lvMatch ? Number(lvMatch[1]) : 0;
+  }
+  if (level <= 0 || level >= MAX_SYNTH_TARGET_LEVEL) return null;
+
+  return {
+    bagId: Number(bagItem.id),
+    itemId,
+    name,
+    family,
+    level,
+    count,
+    isBound: Boolean(bagItem.isBound),
+  };
+}
+
+/**
+ * 返回指定等级宝石在所选最优策略下的单次合成方案（3 级起步，1-2 级返回 null）。
+ *
+ * @param {number} level 当前待合成宝石等级（3-8）
+ * @param {'optimal_2' | 'save_charm_5'} [level3Strategy='optimal_2'] 3->4 级策略
+ * @returns {{ units: number, useCharm: boolean, charmId: number, charmName: string, successRate: number } | null}
+ */
+export function getOptimalStepPlan(level, level3Strategy = 'optimal_2') {
+  const lv = Math.floor(Number(level) || 0);
+  if (lv < MIN_SYNTH_LEVEL || lv >= MAX_SYNTH_TARGET_LEVEL) return null;
+  if (lv === 3) {
+    if (level3Strategy === 'save_charm_5') {
+      return {
+        units: 5,
+        useCharm: true,
+        charmId: LOW_SYNTH_CHARM_ID,
+        charmName: CHARM_NAMES[LOW_SYNTH_CHARM_ID],
+        successRate: 85,
+      };
+    }
+    return {
+      units: 2,
+      useCharm: true,
+      charmId: LOW_SYNTH_CHARM_ID,
+      charmName: CHARM_NAMES[LOW_SYNTH_CHARM_ID],
+      successRate: 40,
+    };
+  }
+  if (lv === 4) {
+    return {
+      units: 2,
+      useCharm: true,
+      charmId: LOW_SYNTH_CHARM_ID,
+      charmName: CHARM_NAMES[LOW_SYNTH_CHARM_ID],
+      successRate: 37.5,
+    };
+  }
+  return {
+    units: 2,
+    useCharm: true,
+    charmId: HIGH_SYNTH_CHARM_ID,
+    charmName: CHARM_NAMES[HIGH_SYNTH_CHARM_ID],
+    successRate: 35,
+  };
+}
+
+/**
+ * 规范化一键宝石合成配置（提供门派默认预设并过滤非法参数）。
+ *
+ * @param {object | null | undefined} raw 原始配置对象
+ * @param {number | null | undefined} [sectId] 角色门派编号（未配置系列时按门派生成推荐默认）
+ * @returns {{ enabledFamilies: string[], minLevel: number, targetMaxLevel: number, level3Strategy: 'optimal_2' | 'save_charm_5', autoBuyCharm: boolean, avoidMixBound: boolean }}
+ */
+export function normalizeGemSynthConfig(raw, sectId = null) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  let enabledFamilies;
+  if (Array.isArray(src.enabledFamilies)) {
+    const seen = new Set();
+    enabledFamilies = [];
+    for (const item of src.enabledFamilies) {
+      const name = String(item || '').trim();
+      if (!name || seen.has(name)) continue;
+      if (VALID_FAMILY_SET.has(name) || !name.includes('冥晶石')) {
+        seen.add(name);
+        enabledFamilies.push(name);
+      }
+    }
+  } else {
+    const preset = SECT_GEM_PRESETS[Number(sectId)];
+    enabledFamilies = preset
+      ? [...preset.families]
+      : ['猫眼石', '虎眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石'];
+  }
+
+  const rawTarget = Math.floor(Number(src.targetMaxLevel));
+  const targetMaxLevel =
+    Number.isFinite(rawTarget) && rawTarget >= MIN_SYNTH_LEVEL + 1 && rawTarget <= MAX_SYNTH_TARGET_LEVEL
+      ? rawTarget
+      : DEFAULT_TARGET_MAX_LEVEL;
+
+  const level3Strategy = src.level3Strategy === 'save_charm_5' ? 'save_charm_5' : 'optimal_2';
+
+  return {
+    enabledFamilies,
+    minLevel: MIN_SYNTH_LEVEL,
+    targetMaxLevel,
+    level3Strategy,
+    autoBuyCharm: Boolean(src.autoBuyCharm),
+    avoidMixBound: src.avoidMixBound !== false,
+  };
+}
+
+/**
+ * 从商店商品列表中定位指定合成符（5058 低级 / 5059 高级）的商品条目。
+ *
+ * @param {Array<object>} shopItems 商店商品列表
+ * @param {number} charmId 合成符物品模板 ID
+ * @returns {{ shopItemId: number, itemId: number, name: string, price: number, currencyType: number } | null}
+ */
+export function findCharmShopOffer(shopItems, charmId) {
+  const list = Array.isArray(shopItems) ? shopItems : [];
+  const targetName = CHARM_NAMES[charmId] || '';
+  const matched = list.find((offer) => {
+    if (!offer || offer.id == null) return false;
+    const offerItemId = Number(offer.itemId ?? offer.itemTmpl?.id ?? 0);
+    const offerName = String(offer.name ?? offer.itemTmpl?.name ?? '').trim();
+    const currencyType = Number(offer.currencyType || 1);
+    if (currencyType !== 1 && currencyType !== 2) return false;
+    return offerItemId === charmId || (targetName && offerName === targetName);
+  });
+  if (!matched) return null;
+  return {
+    shopItemId: Number(matched.id),
+    itemId: Number(matched.itemId ?? matched.itemTmpl?.id ?? charmId),
+    name: String(matched.name ?? matched.itemTmpl?.name ?? targetName).trim(),
+    price: Math.max(0, Math.floor(Number(matched.price) || 0)),
+    currencyType: Number(matched.currencyType || 1),
+  };
+}
+
+/**
+ * 统计背包中指定合成符的绑定/非绑定数量与可优先消耗的格子（优先消耗绑定符）。
+ *
+ * @param {Array<object>} bagItems 背包物品列表
+ * @param {number} charmId 合成符模板 ID
+ * @returns {{ total: number, boundCount: number, unboundCount: number, preferredBagId: number | null }}
+ */
+function inspectBagCharms(bagItems, charmId) {
+  const list = Array.isArray(bagItems) ? bagItems : [];
+  let boundCount = 0;
+  let unboundCount = 0;
+  let boundBagId = null;
+  let unboundBagId = null;
+  for (const item of list) {
+    if (!item || item.id == null) continue;
+    const id = Number(item.itemId ?? item.itemTmpl?.id ?? 0);
+    const count = Math.floor(Number(item.count) || 0);
+    if (id !== charmId || count <= 0) continue;
+    if (item.isBound) {
+      boundCount += count;
+      if (boundBagId == null) boundBagId = Number(item.id);
+    } else {
+      unboundCount += count;
+      if (unboundBagId == null) unboundBagId = Number(item.id);
+    }
+  }
+  return {
+    total: boundCount + unboundCount,
+    boundCount,
+    unboundCount,
+    preferredBagId: boundBagId ?? unboundBagId,
+  };
+}
+
+/**
+ * 解析地图配置的 NPC 数组。
+ *
+ * @param {object} mapObj 地图对象
+ * @returns {Array<object>} NPC 列表
+ */
+function parseMapNpcs(mapObj) {
+  if (!mapObj) return [];
+  if (Array.isArray(mapObj.npcs)) return mapObj.npcs;
+  if (typeof mapObj.npcs === 'string') {
+    try {
+      const parsed = JSON.parse(mapObj.npcs);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+/**
+ * 判断地图是否包含宝石商人 NPC（可执行 GEM_SYNTH）。
+ *
+ * @param {object | null | undefined} mapObj 地图对象
+ * @returns {boolean} 是否为含宝石商人的主城
+ */
+function isGemTownMap(mapObj) {
+  if (!mapObj || Number(mapObj.mapType) !== 1) return false;
+  const npcs = parseMapNpcs(mapObj);
+  if (npcs.length > 0) {
+    return npcs.some((npc) => npc && String(npc.id) === GEM_MERCHANT_NPC_ID);
+  }
+  return true;
+}
+
+/**
+ * 查找角色等级满足条件且拥有宝石商人的目标城镇地图 ID。
+ *
+ * @param {import('./character-store.mjs').CharacterStore} store 角色状态仓库
+ * @returns {{ currentInGemTown: boolean, townMapId: number | null, currentMapId: number | null }}
+ */
+function resolveGemTownInfo(store) {
+  const currentMapId = store.role?.mapId != null ? Number(store.role.mapId) : null;
+  const roleLevel = Number(store.role?.level || 1);
+  const maps = Array.isArray(store.maps) ? store.maps : [];
+  const currentMap = maps.find((m) => Number(m.id) === currentMapId) || null;
+  if (currentMap && isGemTownMap(currentMap)) {
+    return { currentInGemTown: true, townMapId: currentMapId, currentMapId };
+  }
+  const candidate = maps.find(
+    (m) => isGemTownMap(m) && (Number(m.reqLevel) || 0) <= roleLevel,
+  );
+  if (candidate) {
+    return { currentInGemTown: false, townMapId: Number(candidate.id), currentMapId };
+  }
+  // 无 maps 元数据时兼容：若已在 1/4/5（大理/洛阳/苏州）则视为城镇，否则回洛阳(4)
+  if (currentMapId != null && [1, 4, 5].includes(currentMapId)) {
+    return { currentInGemTown: true, townMapId: currentMapId, currentMapId };
+  }
+  return { currentInGemTown: false, townMapId: 4, currentMapId };
+}
+
+/**
+ * 判断账号会话是否在线且角色数据已加载。
+ *
+ * @param {import('./account-session.mjs').AccountSession} session 账号会话
+ * @returns {boolean} 是否就绪
+ */
+function isSessionOnlineWithRole(session) {
+  return Boolean(
+    session &&
+      !session._disposed &&
+      session.connectionState === 'online' &&
+      session.gameClient?.isConnected &&
+      session.characterStore?.role?.id != null,
+  );
+}
+
+/**
+ * 等待 Controller 单步动作结束，避免指令交错。
+ *
+ * @param {import('./account-session.mjs').AccountSession} session 账号会话
+ * @param {number} [timeoutMs=600] 最大等待毫秒
+ * @returns {Promise<void>}
+ */
+async function waitControllerNotBusy(session, timeoutMs = DEFAULT_BUSY_WAIT_TIMEOUT_MS) {
+  const deadline = Date.now() + timeoutMs;
+  while (session.controller?.busy && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+/**
+ * 若角色正处于战斗态则发送 COMBAT_STOP 并等待回到 idle 状态。
+ *
+ * @param {import('./account-session.mjs').AccountSession} session 账号会话
+ * @param {number} [timeoutMs=2500] 最大等待毫秒
+ * @returns {Promise<void>}
+ */
+function stopBattleAndWaitIdle(session, timeoutMs = DEFAULT_BATTLE_STOP_TIMEOUT_MS) {
+  if (!isSessionOnlineWithRole(session)) return Promise.resolve();
+  if (session.gameClient.getBattleState().stage === 'idle') return Promise.resolve();
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      session.gameClient.off('battleState', onBattleState);
+      session.gameClient.off('stateChange', onStateChange);
+      resolve();
+    };
+    const onBattleState = (bs) => {
+      if ((bs?.stage || 'idle') === 'idle') finish();
+    };
+    const onStateChange = ({ connectionState }) => {
+      if (connectionState !== 'online') finish();
+    };
+    const timer = setTimeout(finish, Math.max(50, timeoutMs));
+    timer.unref?.();
+
+    session.gameClient.on('battleState', onBattleState);
+    session.gameClient.on('stateChange', onStateChange);
+    try {
+      session.gameClient.send('COMBAT_STOP', {});
+    } catch {
+      finish();
+    }
+  });
+}
+
+/**
+ * 发送单条游戏协议指令并等待对应响应（兼容 ERROR 回包）。
+ *
+ * @param {import('./account-session.mjs').AccountSession} session 目标账号会话
+ * @param {string} sendType 发送消息类型
+ * @param {object} payload 消息负载
+ * @param {string} responseType 预期响应类型
+ * @param {number} [timeoutMs=10000] 超时毫秒
+ * @param {{ rejectOnFail?: boolean }} [options] 选项
+ * @returns {Promise<object>} 响应协议包
+ */
+function sendGameCommand(
+  session,
+  sendType,
+  payload,
+  responseType,
+  timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS,
+  { rejectOnFail = true } = {},
+) {
+  if (!isSessionOnlineWithRole(session)) {
+    return Promise.reject(new Error(`账号未在线，无法发送 ${sendType}`));
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      session.gameClient.off('packet', onPacket);
+      session.gameClient.off('stateChange', onStateChange);
+    };
+    const onPacket = (packet) => {
+      if (settled || !packet) return;
+      if (packet.type === responseType) {
+        settled = true;
+        cleanup();
+        if (rejectOnFail && packet.success === false) {
+          reject(new Error(packet.message || `${sendType} 执行失败`));
+        } else {
+          resolve(packet);
+        }
+        return;
+      }
+      if (packet.type === 'ERROR') {
+        settled = true;
+        cleanup();
+        reject(new Error(packet.message || `${sendType} 返回错误`));
+      }
+    };
+    const onStateChange = ({ connectionState }) => {
+      if (settled || connectionState === 'online') return;
+      settled = true;
+      cleanup();
+      reject(new Error('账号连接已断开'));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(`${sendType} 等待 ${responseType} 超时`));
+    }, timeoutMs);
+    timer.unref?.();
+
+    session.gameClient.on('packet', onPacket);
+    session.gameClient.on('stateChange', onStateChange);
+    const sent = session.gameClient.send(sendType, payload);
+    if (!sent && !settled) {
+      settled = true;
+      cleanup();
+      reject(new Error(`发送 ${sendType} 失败（连接不可用）`));
+    }
+  });
+}
+
+/**
+ * 从当前背包中按策略挑选下一笔待执行的合成配对（按等级升序，3 级起，跳过 1-2 级与未勾选系列）。
+ *
+ * @param {object} params 选择参数
+ * @param {Array<object>} params.bagItems 最新背包物品列表
+ * @param {Map<number, object>} [params.gemInfos] 宝石模板映射
+ * @param {object} params.config 规范化后的合成配置
+ * @param {Set<number>} [params.blockedCharmIds] 因无符且无法补买而跳过的合成符 ID 集合
+ * @returns {{ itemId: number, name: string, family: string, level: number, plan: object, gemBagItemIds: number[], mixedBound: boolean } | null}
+ */
+export function selectNextSynthCandidate({
+  bagItems,
+  gemInfos = null,
+  config,
+  blockedCharmIds = new Set(),
+}) {
+  const enabledSet = new Set(config.enabledFamilies || []);
+  if (enabledSet.size === 0) return null;
+
+  /** @type {Map<string, { itemId: number, name: string, family: string, level: number, boundStacks: Array<{ bagId: number, count: number }>, unboundStacks: Array<{ bagId: number, count: number }> }>} */
+  const groups = new Map();
+
+  for (const bagItem of Array.isArray(bagItems) ? bagItems : []) {
+    const parsed = parseSynthesizableBagGem(bagItem, gemInfos);
+    if (!parsed) continue;
+    if (parsed.level < config.minLevel || parsed.level >= config.targetMaxLevel) continue;
+    if (!enabledSet.has(parsed.family)) continue;
+
+    const key = `${parsed.level}:${parsed.itemId}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        itemId: parsed.itemId,
+        name: parsed.name,
+        family: parsed.family,
+        level: parsed.level,
+        boundStacks: [],
+        unboundStacks: [],
+      };
+      groups.set(key, group);
+    }
+    if (parsed.isBound) {
+      group.boundStacks.push({ bagId: parsed.bagId, count: parsed.count });
+    } else {
+      group.unboundStacks.push({ bagId: parsed.bagId, count: parsed.count });
+    }
+  }
+
+  // 按等级升序（先合 3 级再合 4 级再合 5 级，保证链式向上合成），同级按 itemId 排序
+  const ordered = [...groups.values()].sort((a, b) => a.level - b.level || a.itemId - b.itemId);
+
+  const pickIdsFromStacks = (stacks, need) => {
+    const ids = [];
+    for (const s of stacks) {
+      const take = Math.min(s.count, need - ids.length);
+      for (let i = 0; i < take; i += 1) {
+        ids.push(s.bagId);
+      }
+      if (ids.length >= need) break;
+    }
+    return ids.length === need ? ids : null;
+  };
+
+  for (const group of ordered) {
+    const plan = getOptimalStepPlan(group.level, config.level3Strategy);
+    if (!plan) continue;
+    if (plan.useCharm && blockedCharmIds.has(plan.charmId)) continue;
+
+    // 1. 优先纯绑定组
+    const pureBound = pickIdsFromStacks(group.boundStacks, plan.units);
+    if (pureBound) {
+      return {
+        itemId: group.itemId,
+        name: group.name,
+        family: group.family,
+        level: group.level,
+        plan,
+        gemBagItemIds: pureBound,
+        mixedBound: false,
+      };
+    }
+
+    // 2. 其次纯非绑定组
+    const pureUnbound = pickIdsFromStacks(group.unboundStacks, plan.units);
+    if (pureUnbound) {
+      return {
+        itemId: group.itemId,
+        name: group.name,
+        family: group.family,
+        level: group.level,
+        plan,
+        gemBagItemIds: pureUnbound,
+        mixedBound: false,
+      };
+    }
+
+    // 3. 若允许混搭绑定与非绑定，最后再合并凑齐
+    if (!config.avoidMixBound) {
+      const mixed = pickIdsFromStacks([...group.boundStacks, ...group.unboundStacks], plan.units);
+      if (mixed) {
+        return {
+          itemId: group.itemId,
+          name: group.name,
+          family: group.family,
+          level: group.level,
+          plan,
+          gemBagItemIds: mixed,
+          mixedBound: true,
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * 构建单账号背包宝石一键合成只读预览（含全量系列库存、符库存与商城价格、首轮可执行统计）。
+ *
+ * @param {import('./account-session.mjs').AccountSession} session 账号会话
+ * @param {object | null} [configOverrides=null] 可选临时配置覆盖（用于前端切换选项即时预览）
+ * @returns {object} 完整预览视图对象
+ */
+export function buildGemSynthPreview(session, configOverrides = null) {
+  const store = session.characterStore;
+  const role = store.role || null;
+  const sectId = role?.sect != null ? Number(role.sect) : null;
+  const savedConfig = session.getGemSynthConfig ? session.getGemSynthConfig() : null;
+  const config = normalizeGemSynthConfig(
+    configOverrides ? { ...(savedConfig || {}), ...configOverrides } : savedConfig,
+    sectId,
+  );
+
+  const bagItems = Array.isArray(store.bagItems) ? store.bagItems : [];
+  const shopItems = Array.isArray(session.shopStore?.items) ? session.shopStore.items : [];
+  const enabledSet = new Set(config.enabledFamilies);
+
+  /** 按系列聚合背包中 3 ~ 8 级宝石库存 */
+  const inventoryByFamily = new Map();
+  let ignoredLowLevelCount = 0;
+
+  for (const item of bagItems) {
+    const parsed = parseSynthesizableBagGem(item, store.gemInfos);
+    if (!parsed) continue;
+    if (parsed.level < MIN_SYNTH_LEVEL) {
+      ignoredLowLevelCount += parsed.count;
+      continue;
+    }
+    let rec = inventoryByFamily.get(parsed.family);
+    if (!rec) {
+      rec = {
+        family: parsed.family,
+        levels: {},
+        totalEligibleCount: 0,
+      };
+      inventoryByFamily.set(parsed.family, rec);
+    }
+    const lvKey = String(parsed.level);
+    if (!rec.levels[lvKey]) {
+      rec.levels[lvKey] = { level: parsed.level, total: 0, bound: 0, unbound: 0 };
+    }
+    rec.levels[lvKey].total += parsed.count;
+    if (parsed.isBound) rec.levels[lvKey].bound += parsed.count;
+    else rec.levels[lvKey].unbound += parsed.count;
+    if (parsed.level < config.targetMaxLevel) {
+      rec.totalEligibleCount += parsed.count;
+    }
+  }
+
+  // 合并标准目录与背包中可能出现的新宝石系列
+  const familyEntries = [];
+  const seenFamilies = new Set();
+  for (const meta of GEM_FAMILY_CATALOG) {
+    seenFamilies.add(meta.family);
+    const inv = inventoryByFamily.get(meta.family);
+    const levels = inv ? Object.values(inv.levels).sort((a, b) => a.level - b.level) : [];
+    const synthableLevels = levels.filter((lv) => lv.level >= config.minLevel && lv.level < config.targetMaxLevel);
+    let readyAttempts = 0;
+    for (const lv of synthableLevels) {
+      const plan = getOptimalStepPlan(lv.level, config.level3Strategy);
+      if (!plan) continue;
+      readyAttempts += config.avoidMixBound
+        ? Math.floor(lv.bound / plan.units) + Math.floor(lv.unbound / plan.units)
+        : Math.floor(lv.total / plan.units);
+    }
+    familyEntries.push({
+      ...meta,
+      enabled: enabledSet.has(meta.family),
+      levels,
+      totalInRange: synthableLevels.reduce((sum, lv) => sum + lv.total, 0),
+      readyAttempts,
+    });
+  }
+  for (const [family, inv] of inventoryByFamily.entries()) {
+    if (seenFamilies.has(family)) continue;
+    const levels = Object.values(inv.levels).sort((a, b) => a.level - b.level);
+    const synthableLevels = levels.filter((lv) => lv.level >= config.minLevel && lv.level < config.targetMaxLevel);
+    let readyAttempts = 0;
+    for (const lv of synthableLevels) {
+      const plan = getOptimalStepPlan(lv.level, config.level3Strategy);
+      if (!plan) continue;
+      readyAttempts += config.avoidMixBound
+        ? Math.floor(lv.bound / plan.units) + Math.floor(lv.unbound / plan.units)
+        : Math.floor(lv.total / plan.units);
+    }
+    familyEntries.push({
+      family,
+      attrLabel: '其他宝石',
+      group: 'advanced',
+      gemType: '',
+      element: null,
+      enabled: enabledSet.has(family),
+      levels,
+      totalInRange: synthableLevels.reduce((sum, lv) => sum + lv.total, 0),
+      readyAttempts,
+    });
+  }
+
+  const lowCharmBag = inspectBagCharms(bagItems, LOW_SYNTH_CHARM_ID);
+  const highCharmBag = inspectBagCharms(bagItems, HIGH_SYNTH_CHARM_ID);
+  const lowCharmShop = findCharmShopOffer(shopItems, LOW_SYNTH_CHARM_ID);
+  const highCharmShop = findCharmShopOffer(shopItems, HIGH_SYNTH_CHARM_ID);
+
+  // 统计当前已勾选系列中可直接启动的首轮合成次数与所需符类型
+  let readyLowCharmAttempts = 0;
+  let readyHighCharmAttempts = 0;
+  let selectedGemCount = 0;
+  for (const entry of familyEntries) {
+    if (!entry.enabled) continue;
+    selectedGemCount += entry.totalInRange;
+    for (const lv of entry.levels) {
+      if (lv.level < config.minLevel || lv.level >= config.targetMaxLevel) continue;
+      const plan = getOptimalStepPlan(lv.level, config.level3Strategy);
+      if (!plan) continue;
+      const tries = config.avoidMixBound
+        ? Math.floor(lv.bound / plan.units) + Math.floor(lv.unbound / plan.units)
+        : Math.floor(lv.total / plan.units);
+      if (plan.charmId === LOW_SYNTH_CHARM_ID) readyLowCharmAttempts += tries;
+      else if (plan.charmId === HIGH_SYNTH_CHARM_ID) readyHighCharmAttempts += tries;
+    }
+  }
+
+  const townInfo = resolveGemTownInfo(store);
+  const inRestrictedMap = townInfo.currentMapId != null && RESTRICTED_MAP_IDS.has(townInfo.currentMapId);
+
+  return {
+    accountId: session.config.id,
+    label: session.config.label,
+    onlineReady: isSessionOnlineWithRole(session),
+    busy: Boolean(session.gemSynthBusy || session.yuanbaoTransferBusy),
+    inRestrictedMap,
+    inGemTown: townInfo.currentInGemTown,
+    role: role
+      ? {
+          id: role.id,
+          nickname: role.nickname || '',
+          sect: role.sect ?? null,
+          level: role.level ?? 1,
+          mapId: role.mapId ?? null,
+          money: Number(role.money ?? role.moneyCopper ?? 0) || 0,
+          yuanbao: Number(role.yuanbao) || 0,
+        }
+      : null,
+    config,
+    presets: SECT_GEM_PRESETS,
+    charms: {
+      low: {
+        itemId: LOW_SYNTH_CHARM_ID,
+        name: CHARM_NAMES[LOW_SYNTH_CHARM_ID],
+        bagTotal: lowCharmBag.total,
+        bagBound: lowCharmBag.boundCount,
+        bagUnbound: lowCharmBag.unboundCount,
+        shopOffer: lowCharmShop,
+      },
+      high: {
+        itemId: HIGH_SYNTH_CHARM_ID,
+        name: CHARM_NAMES[HIGH_SYNTH_CHARM_ID],
+        bagTotal: highCharmBag.total,
+        bagBound: highCharmBag.boundCount,
+        bagUnbound: highCharmBag.unboundCount,
+        shopOffer: highCharmShop,
+      },
+    },
+    families: familyEntries,
+    summary: {
+      ignoredLowLevelCount,
+      selectedGemCount,
+      readyLowCharmAttempts,
+      readyHighCharmAttempts,
+      totalReadyAttempts: readyLowCharmAttempts + readyHighCharmAttempts,
+      lowCharmShortfall: Math.max(0, readyLowCharmAttempts - lowCharmBag.total),
+      highCharmShortfall: Math.max(0, readyHighCharmAttempts - highCharmBag.total),
+    },
+  };
+}
+
+/**
+ * 为单账号执行背包高阶宝石一键最优合成：
+ * 暂停托管 -> 停战 -> 必要时切换至含宝石商人的主城 -> 按 3 级起最优策略链式合成并按需单张补符 -> 恢复原地图与托管状态。
+ *
+ * @param {object} params 执行参数
+ * @param {import('./account-session.mjs').AccountSession} params.session 目标账号会话
+ * @param {object | null} [params.configOverrides=null] 可选配置覆盖（执行前自动持久化）
+ * @param {number} [params.commandTimeoutMs=10000] 单条协议超时毫秒
+ * @param {number} [params.battleStopTimeoutMs=2500] 停战等待超时毫秒
+ * @param {number} [params.stepDelayMs=60] 连续合成间隔毫秒
+ * @param {number} [params.maxSteps=200] 单次一键执行最大合成步数上限
+ * @returns {Promise<object>} 完整合成结果统计与明细日志
+ */
+export async function executeSmartGemSynth({
+  session,
+  configOverrides = null,
+  commandTimeoutMs = DEFAULT_COMMAND_TIMEOUT_MS,
+  battleStopTimeoutMs = DEFAULT_BATTLE_STOP_TIMEOUT_MS,
+  stepDelayMs = DEFAULT_STEP_DELAY_MS,
+  maxSteps = DEFAULT_MAX_STEPS,
+}) {
+  if (!isSessionOnlineWithRole(session)) {
+    throw createHttpError(400, '目标账号当前未在线或角色数据尚未加载，无法合成宝石');
+  }
+  if (session.takeoverActive || session.connectionState === 'yielded') {
+    throw createHttpError(400, '目标账号当前处于弹窗接管或让位状态，请先恢复接管');
+  }
+  if (session.yuanbaoTransferBusy) {
+    throw createHttpError(409, '目标账号正在执行元宝归集，请稍后再试');
+  }
+
+  const store = session.characterStore;
+  const sectId = store.role?.sect != null ? Number(store.role.sect) : null;
+  const savedConfig = session.getGemSynthConfig ? session.getGemSynthConfig() : null;
+  const config = normalizeGemSynthConfig(
+    configOverrides ? { ...(savedConfig || {}), ...configOverrides } : savedConfig,
+    sectId,
+  );
+  if (configOverrides && session.saveGemSynthConfig) {
+    session.saveGemSynthConfig(config);
+  }
+
+  if (config.enabledFamilies.length === 0) {
+    throw createHttpError(400, '请至少勾选一种需要自动合成的宝石系列');
+  }
+
+  const townInfo = resolveGemTownInfo(store);
+  if (townInfo.currentMapId != null && RESTRICTED_MAP_IDS.has(townInfo.currentMapId)) {
+    throw createHttpError(400, '角色当前位于副本、试炼或活动地图中，请先返回主城或野外后再执行一键合成');
+  }
+
+  const initialCandidate = selectNextSynthCandidate({
+    bagItems: store.bagItems,
+    gemInfos: store.gemInfos,
+    config,
+  });
+  if (!initialCandidate) {
+    return {
+      ok: true,
+      accountId: session.config.id,
+      config,
+      totalAttempts: 0,
+      successCount: 0,
+      failCount: 0,
+      consumedGemsByName: {},
+      producedGemsByName: {},
+      charmsUsed: { low: 0, high: 0 },
+      charmsBought: { low: 0, high: 0, yuanbaoSpent: 0, copperSpent: 0 },
+      stopReason: '背包中暂无符合条件（3 级及以上且已勾选）的可合成宝石',
+      warnings: [],
+      steps: [],
+      switchedTown: false,
+      restoredMap: false,
+      preview: buildGemSynthPreview(session),
+    };
+  }
+
+  // 暂停托管并标记忙碌，屏蔽看门狗误干预
+  session.setGemSynthBusy?.(true);
+  const wasAutopilotEnabled = Boolean(session.controller?.enabled);
+  if (wasAutopilotEnabled) {
+    session.controller.pause('正在执行一键智能合成宝石', false);
+  }
+
+  let switchedTown = false;
+  let restoredMap = false;
+  const originalMapId = townInfo.currentMapId;
+  const warnings = [];
+  const steps = [];
+  const consumedGemsByName = {};
+  const producedGemsByName = {};
+  const charmsUsed = { low: 0, high: 0 };
+  const charmsBought = { low: 0, high: 0, yuanbaoSpent: 0, copperSpent: 0 };
+  let totalAttempts = 0;
+  let successCount = 0;
+  let failCount = 0;
+  let stopReason = '背包中已勾选的 3 级及以上宝石已全部合成完毕';
+
+  const blockedCharmIds = new Set();
+
+  /**
+   * 尝试确保背包中至少有一张指定合成符（优先背包绑定符 -> 背包非绑符 -> 开启自动购买时按需商城买 1 张）。
+   *
+   * @param {number} charmId 合成符模板 ID
+   * @returns {Promise<{ ok: boolean, bagId?: number, bought?: boolean, reason?: string }>}
+   */
+  const ensureSynthCharm = async (charmId) => {
+    const bagCheck = inspectBagCharms(store.bagItems, charmId);
+    if (bagCheck.preferredBagId != null) {
+      return { ok: true, bagId: bagCheck.preferredBagId, bought: false };
+    }
+    const charmName = CHARM_NAMES[charmId] || `合成符#${charmId}`;
+    if (!config.autoBuyCharm) {
+      return {
+        ok: false,
+        reason: `背包缺少「${charmName}」（未开启自动购买）`,
+      };
+    }
+
+    const offer = findCharmShopOffer(session.shopStore?.items, charmId);
+    if (!offer) {
+      return {
+        ok: false,
+        reason: `商店中未找到「${charmName}」，无法自动购买`,
+      };
+    }
+
+    if (offer.currencyType === 2) {
+      const currentYuanbao = Number(store.role?.yuanbao) || 0;
+      if (currentYuanbao < offer.price) {
+        return {
+          ok: false,
+          reason: `元宝不足，无法自动购买「${charmName}」（需 ${offer.price} 元宝，当前 ${currentYuanbao} 元宝）`,
+        };
+      }
+    } else {
+      const currentMoney = Number(store.role?.money ?? store.role?.moneyCopper ?? 0) || 0;
+      if (currentMoney < offer.price) {
+        return {
+          ok: false,
+          reason: `铜币不足，无法自动购买「${charmName}」（需 ${offer.price} 铜币，当前 ${currentMoney} 铜币）`,
+        };
+      }
+    }
+
+    const buyRes = await sendGameCommand(
+      session,
+      'SHOP_BUY',
+      { shopItemId: offer.shopItemId, count: 1 },
+      'SHOP_BUY_RESPONSE',
+      commandTimeoutMs,
+    );
+    if (!buyRes?.data?.role && !buyRes?.data?.bagItems) {
+      await sendGameCommand(session, 'ROLE_SYNC', {}, 'ROLE_SYNC_RESPONSE', commandTimeoutMs).catch(() => {});
+    }
+
+    if (charmId === LOW_SYNTH_CHARM_ID) charmsBought.low += 1;
+    else charmsBought.high += 1;
+    if (offer.currencyType === 2) charmsBought.yuanbaoSpent += offer.price;
+    else charmsBought.copperSpent += offer.price;
+
+    const refreshedCheck = inspectBagCharms(store.bagItems, charmId);
+    if (refreshedCheck.preferredBagId == null) {
+      return {
+        ok: false,
+        reason: `已购买「${charmName}」但未在背包中定位到该物品`,
+      };
+    }
+    return { ok: true, bagId: refreshedCheck.preferredBagId, bought: true };
+  };
+
+  try {
+    await waitControllerNotBusy(session);
+    await stopBattleAndWaitIdle(session, battleStopTimeoutMs);
+
+    // 若不在含宝石商人的城镇，自动切城
+    if (!townInfo.currentInGemTown) {
+      if (townInfo.townMapId == null) {
+        throw createHttpError(400, '未找到可进入的宝石商人城镇地图');
+      }
+      await sendGameCommand(
+        session,
+        'ENTER_MAP',
+        { mapId: townInfo.townMapId },
+        'ENTER_MAP_RESPONSE',
+        commandTimeoutMs,
+      );
+      switchedTown = true;
+      session.controller?.log('一键合宝石：已自动回城前往宝石工坊', 'info');
+    }
+
+    const stepCap = Math.max(1, Math.min(500, Math.floor(Number(maxSteps) || DEFAULT_MAX_STEPS)));
+
+    while (totalAttempts < stepCap) {
+      if (!isSessionOnlineWithRole(session)) {
+        stopReason = '账号连接中断，已停止后续合成';
+        warnings.push(stopReason);
+        break;
+      }
+
+      const candidate = selectNextSynthCandidate({
+        bagItems: store.bagItems,
+        gemInfos: store.gemInfos,
+        config,
+        blockedCharmIds,
+      });
+      if (!candidate) {
+        if (warnings.length > 0 && totalAttempts === 0) {
+          stopReason = warnings[0];
+        } else if (warnings.length > 0) {
+          stopReason = `已完成可执行合成（部分因合成符不足跳过：${warnings[warnings.length - 1]}）`;
+        }
+        break;
+      }
+
+      let charmBagId = null;
+      let boughtThisStep = false;
+      if (candidate.plan.useCharm) {
+        try {
+          const charmResult = await ensureSynthCharm(candidate.plan.charmId);
+          if (!charmResult.ok) {
+            blockedCharmIds.add(candidate.plan.charmId);
+            if (!warnings.includes(charmResult.reason)) {
+              warnings.push(charmResult.reason);
+            }
+            continue;
+          }
+          charmBagId = charmResult.bagId;
+          boughtThisStep = Boolean(charmResult.bought);
+        } catch (buyErr) {
+          const reason = `自动购买「${candidate.plan.charmName}」失败：${buyErr?.message || '未知错误'}`;
+          blockedCharmIds.add(candidate.plan.charmId);
+          if (!warnings.includes(reason)) warnings.push(reason);
+          continue;
+        }
+      }
+
+      const payload = {
+        gemBagItemIds: candidate.gemBagItemIds,
+        ...(charmBagId != null ? { charmBagItemId: charmBagId } : {}),
+      };
+
+      let synthPacket;
+      try {
+        synthPacket = await sendGameCommand(
+          session,
+          'GEM_SYNTH',
+          payload,
+          'GEM_SYNTH_RESPONSE',
+          commandTimeoutMs,
+          { rejectOnFail: false },
+        );
+      } catch (err) {
+        const msg = err?.message || '合成指令异常';
+        warnings.push(`合成「${candidate.name}」中止：${msg}`);
+        stopReason = `合成中止：${msg}`;
+        break;
+      }
+
+      // 确保 CharacterStore 与服务端最新背包同步（合成失败时同样会消耗宝石与符）
+      if (synthPacket?.data?.role) {
+        store.setCharacterData(synthPacket.data);
+      } else if (synthPacket?.data?.roleInfo) {
+        store.setCharacterData(synthPacket.data.roleInfo);
+      } else {
+        await sendGameCommand(session, 'ROLE_SYNC', {}, 'ROLE_SYNC_RESPONSE', commandTimeoutMs).catch(() => {});
+      }
+
+      totalAttempts += 1;
+      consumedGemsByName[candidate.name] = (consumedGemsByName[candidate.name] || 0) + candidate.plan.units;
+      if (candidate.plan.useCharm) {
+        if (candidate.plan.charmId === LOW_SYNTH_CHARM_ID) charmsUsed.low += 1;
+        else charmsUsed.high += 1;
+      }
+
+      const targetName = `${candidate.family}(${candidate.level + 1}级)`;
+      const succeeded = synthPacket?.success === true;
+      if (succeeded) {
+        successCount += 1;
+        producedGemsByName[targetName] = (producedGemsByName[targetName] || 0) + 1;
+      } else {
+        failCount += 1;
+      }
+
+      steps.push({
+        seq: totalAttempts,
+        sourceName: candidate.name,
+        targetName,
+        family: candidate.family,
+        fromLevel: candidate.level,
+        toLevel: candidate.level + 1,
+        units: candidate.plan.units,
+        successRate: candidate.plan.successRate,
+        charmName: candidate.plan.charmName,
+        boughtCharm: boughtThisStep,
+        success: succeeded,
+        message: synthPacket?.message || (succeeded ? '宝石合成成功' : '宝石合成失败'),
+      });
+
+      if (stepDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, stepDelayMs));
+      }
+    }
+
+    if (totalAttempts >= stepCap) {
+      stopReason = `已达到单次一键合成上限（${stepCap} 次），可再次点击继续合成剩余宝石`;
+    }
+
+    session.controller?.log(
+      `一键合宝石完成：共合成 ${totalAttempts} 次（成功 ${successCount} / 失败 ${failCount}），补买低级符 ${charmsBought.low} 张、高级符 ${charmsBought.high} 张`,
+      successCount > 0 ? 'success' : 'info',
+    );
+  } finally {
+    // 若中途切过城，尝试切回原地图
+    if (
+      switchedTown &&
+      originalMapId != null &&
+      originalMapId !== store.role?.mapId &&
+      isSessionOnlineWithRole(session)
+    ) {
+      try {
+        await sendGameCommand(
+          session,
+          'ENTER_MAP',
+          { mapId: originalMapId },
+          'ENTER_MAP_RESPONSE',
+          commandTimeoutMs,
+        );
+        restoredMap = true;
+      } catch {
+        // 切回失败交由原托管自动导航恢复
+      }
+    }
+
+    session.setGemSynthBusy?.(false);
+
+    if (wasAutopilotEnabled && isSessionOnlineWithRole(session) && !session.controller?.enabled) {
+      try {
+        await session.controller.start();
+      } catch {
+        // 恢复失败交由保活巡检兜底
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    accountId: session.config.id,
+    config,
+    totalAttempts,
+    successCount,
+    failCount,
+    consumedGemsByName,
+    producedGemsByName,
+    charmsUsed,
+    charmsBought,
+    stopReason,
+    warnings,
+    steps,
+    switchedTown,
+    restoredMap,
+    preview: buildGemSynthPreview(session),
+  };
+}

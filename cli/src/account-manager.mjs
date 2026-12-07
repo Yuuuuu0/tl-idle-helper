@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AccountSession } from './account-session.mjs';
+import { buildGemSynthPreview, executeSmartGemSynth } from './gem-synth.mjs';
 import { ItemCatalog } from './item-catalog.mjs';
 import { atomicWriteFileSync } from './storage.mjs';
 import { executeYuanbaoTransfer } from './yuanbao-transfer.mjs';
@@ -137,6 +138,7 @@ export class AccountManager extends EventEmitter {
     this.sessions = new Map();
     this._autoConnectTimers = new Set();
     this._yuanbaoTransferLocks = new Set();
+    this._gemSynthLocks = new Set();
     this._shuttingDown = false;
 
     fs.mkdirSync(this.accountsRootDir, { recursive: true });
@@ -877,6 +879,63 @@ export class AccountManager extends EventEmitter {
       serverUrl: options.serverUrl || '',
       skipFrontend: Boolean(options.skipFrontend),
     });
+  }
+
+  /**
+   * 获取指定账号的一键宝石合成只读预览（背包 3 级及以上宝石库存、合成符库存与商店单价）。
+   *
+   * @param {string} accountId 账号 ID
+   * @param {object | null} [configOverrides=null] 可选临时配置覆盖
+   * @returns {object} 预览数据
+   */
+  previewGemSynth(accountId, configOverrides = null) {
+    const session = this.requireSession(accountId);
+    return buildGemSynthPreview(session, configOverrides);
+  }
+
+  /**
+   * 保存指定账号的一键宝石合成偏好配置并返回最新预览。
+   *
+   * @param {string} accountId 账号 ID
+   * @param {object} rawConfig 配置对象
+   * @returns {{ ok: boolean, config: object, preview: object }} 保存结果与最新预览
+   */
+  saveGemSynthConfig(accountId, rawConfig) {
+    const session = this.requireSession(accountId);
+    const config = session.saveGemSynthConfig(rawConfig || {});
+    return {
+      ok: true,
+      config,
+      preview: buildGemSynthPreview(session),
+    };
+  }
+
+  /**
+   * 为指定账号执行背包高阶宝石一键最优合成（带单账号并发互斥锁）。
+   *
+   * @param {string} accountId 账号 ID
+   * @param {object | null} [configOverrides=null] 可选配置覆盖
+   * @returns {Promise<object>} 执行汇总结果与最新账号列表
+   */
+  async executeGemSynth(accountId, configOverrides = null) {
+    const session = this.requireSession(accountId);
+    if (this._gemSynthLocks.has(accountId)) {
+      throw createHttpError(409, '该账号正在执行一键合成宝石，请等待当前任务完成');
+    }
+    this._gemSynthLocks.add(accountId);
+    try {
+      const result = await executeSmartGemSynth({
+        session,
+        configOverrides,
+      });
+      this.emit('accountsChanged');
+      return {
+        ...result,
+        accounts: this.listSummaries(),
+      };
+    } finally {
+      this._gemSynthLocks.delete(accountId);
+    }
   }
 
   /**

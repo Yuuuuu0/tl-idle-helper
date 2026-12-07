@@ -774,6 +774,15 @@ export class GameClient extends EventEmitter {
         return;
       }
 
+      case 'GEM_SYNTH_RESPONSE': {
+        if (data?.role) {
+          store.setCharacterData(data);
+        } else if (data?.roleInfo) {
+          store.setCharacterData(data.roleInfo);
+        }
+        return;
+      }
+
       case 'SHOP_BUY_RESPONSE':
       case 'ARTIFACT_ADVANCE_RESPONSE':
       case 'WAREHOUSE_DEPOSIT_RESPONSE':

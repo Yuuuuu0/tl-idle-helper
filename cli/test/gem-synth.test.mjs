@@ -1,0 +1,603 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { WebSocketServer } from 'ws';
+import { AccountManager } from '../src/account-manager.mjs';
+import {
+  HIGH_SYNTH_CHARM_ID,
+  LOW_SYNTH_CHARM_ID,
+  getOptimalStepPlan,
+  normalizeGemSynthConfig,
+  selectNextSynthCandidate,
+} from '../src/gem-synth.mjs';
+import { DEFAULT_SCRIPT_PATH } from '../src/runtime-loader.mjs';
+import { ScriptUpdater } from '../src/script-updater.mjs';
+import { ControlServer } from '../src/server.mjs';
+
+const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tl-cli-test-gemsynth-'));
+
+before(async () => {
+  await new ScriptUpdater({ scriptPath: DEFAULT_SCRIPT_PATH }).ensureScriptReady();
+});
+
+after(() => {
+  fs.rmSync(tempRoot, { recursive: true, force: true });
+});
+
+/**
+ * 轮询等待条件满足，超时抛出可读错误。
+ *
+ * @param {Function} predicate 条件函数
+ * @param {number} [timeoutMs=4000] 超时毫秒
+ * @param {string} [label='条件'] 提示标签
+ */
+async function waitFor(predicate, timeoutMs = 4000, label = '条件') {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error(`等待超时：${label}`);
+}
+
+/** 构造测试用宝石模板（支持 1~6 级红晶石、蓝晶石及双属性冥晶石） */
+const GEM_TEMPLATES = new Map([
+  [4004, { id: 4004, name: '红晶石(1级)', type: 3, gemLevel: 1, gemType: '智慧宝石' }],
+  [4028, { id: 4028, name: '红晶石(2级)', type: 3, gemLevel: 2, gemType: '智慧宝石' }],
+  [4052, { id: 4052, name: '红晶石(3级)', type: 3, gemLevel: 3, gemType: '智慧宝石' }],
+  [4076, { id: 4076, name: '红晶石(4级)', type: 3, gemLevel: 4, gemType: '智慧宝石' }],
+  [4100, { id: 4100, name: '红晶石(5级)', type: 3, gemLevel: 5, gemType: '智慧宝石' }],
+  [50602003, { id: 50602003, name: '红晶石(6级)', type: 3, gemLevel: 6, gemType: '智慧宝石' }],
+  [4051, { id: 4051, name: '蓝晶石(3级)', type: 3, gemLevel: 3, gemType: '智慧宝石' }],
+  [4075, { id: 4075, name: '蓝晶石(4级)', type: 3, gemLevel: 4, gemType: '智慧宝石' }],
+  [50321303, { id: 50321303, name: '红冥晶石(3级·3级)', type: 3, gemLevel: 3, gemType: '胜利宝石', gemAttributes: { 12: 60, 20: 20 } }],
+  [LOW_SYNTH_CHARM_ID, { id: LOW_SYNTH_CHARM_ID, name: '低级宝石合成符', type: 3, functionType: 3 }],
+  [HIGH_SYNTH_CHARM_ID, { id: HIGH_SYNTH_CHARM_ID, name: '高级宝石合成符', type: 3, functionType: 3 }],
+]);
+
+/** 下一级红晶石/蓝晶石映射 */
+const NEXT_GEM_ID = new Map([
+  [4052, 4076],
+  [4076, 4100],
+  [4100, 50602003],
+  [4051, 4075],
+]);
+
+/**
+ * 启动高仿真宝石合成 Mock 游戏服务端，真实模拟主城切换、商店买符、宝石合成成功/失败与背包状态同步。
+ *
+ * @param {object} options 配置项
+ */
+async function startGemSynthMockServer({
+  initialMapId = 101,
+  initialYuanbao = 5000,
+  initialBagItems = [],
+  synthOutcomes = [],
+} = {}) {
+  let nextBagId = 9000;
+  let synthSeq = 0;
+
+  const shopItems = [
+    { id: 8001, itemId: LOW_SYNTH_CHARM_ID, name: '低级宝石合成符', price: 180, currencyType: 2, type: 3 },
+    { id: 8002, itemId: HIGH_SYNTH_CHARM_ID, name: '高级宝石合成符', price: 500, currencyType: 2, type: 3 },
+  ];
+
+  const maps = [
+    {
+      id: 4,
+      name: '洛阳',
+      mapType: 1,
+      reqLevel: 1,
+      npcs: JSON.stringify([{ id: 'npc_gem_merchant', name: '宝石商人' }]),
+    },
+    {
+      id: 101,
+      name: '敦煌',
+      mapType: 2,
+      reqLevel: 10,
+      npcs: '[]',
+    },
+  ];
+
+  const state = {
+    role: {
+      id: 1001,
+      nickname: '逍遥大号',
+      level: 55,
+      sect: 9,
+      mapId: initialMapId,
+      money: 500000,
+      yuanbao: initialYuanbao,
+      currentExp: 10000,
+      combatPower: 50000,
+      settings: '{}',
+    },
+    bagItems: structuredClone(initialBagItems),
+    events: [],
+    activeSockets: new Set(),
+  };
+
+  const buildRolePayload = () => ({
+    role: structuredClone(state.role),
+    bagItems: structuredClone(state.bagItems),
+    warehouseItems: [],
+    equipments: [],
+    maps,
+    shopItems,
+    allEquipTemplates: [],
+    levelTmpls: [],
+    equipSets: [],
+    skills: [],
+    gemInfos: Array.from(GEM_TEMPLATES.values()).filter((g) => g.gemLevel > 0),
+  });
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200);
+    res.end('ok');
+  });
+  const wss = new WebSocketServer({ server, path: '/ws' });
+
+  wss.on('connection', (ws, req) => {
+    state.activeSockets.add(ws);
+    ws.on('close', () => state.activeSockets.delete(ws));
+
+    const url = new URL(req.url || '/ws', 'http://127.0.0.1');
+    if (url.searchParams.get('lane')) {
+      ws.on('message', (raw) => {
+        try {
+          const msg = JSON.parse(raw.toString('utf8'));
+          if (msg.type === 'CHANNEL_BIND') {
+            ws.send(JSON.stringify({ type: 'CHANNEL_READY', success: true }));
+          }
+        } catch {
+          // ignore
+        }
+      });
+      return;
+    }
+
+    ws.on('message', (raw) => {
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString());
+      } catch {
+        return;
+      }
+      const type = msg.type;
+      const data = msg.payload || msg.data || {};
+
+      if (type === 'LOGIN') {
+        ws.send(JSON.stringify({
+          type: 'LOGIN_RESPONSE',
+          success: true,
+          data: {
+            username: data.username || 'xiaoyao_main',
+            sessionToken: 'tok_gem_test',
+            hasRole: true,
+          },
+        }));
+        return;
+      }
+
+      if (type === 'ENTER_GAME' || type === 'ROLE_SYNC') {
+        ws.send(JSON.stringify({
+          type: type === 'ENTER_GAME' ? 'ENTER_GAME_RESPONSE' : 'ROLE_SYNC_RESPONSE',
+          success: true,
+          data: buildRolePayload(),
+        }));
+        return;
+      }
+
+      if (type === 'COMBAT_STOP') {
+        state.events.push({ type: 'COMBAT_STOP' });
+        ws.send(JSON.stringify({ type: 'COMBAT_STATE', data: { stage: 'idle', sequence: 1 } }));
+        return;
+      }
+
+      if (type === 'ENTER_MAP') {
+        const target = maps.find((m) => m.id === Number(data.mapId));
+        state.events.push({ type: 'ENTER_MAP', mapId: Number(data.mapId) });
+        if (!target) {
+          ws.send(JSON.stringify({ type: 'ENTER_MAP_RESPONSE', success: false, message: '地图不存在' }));
+          return;
+        }
+        state.role.mapId = target.id;
+        ws.send(JSON.stringify({ type: 'ENTER_MAP_RESPONSE', success: true, data: target }));
+        return;
+      }
+
+      if (type === 'SHOP_BUY') {
+        const offer = shopItems.find((s) => s.id === Number(data.shopItemId));
+        const count = Math.floor(Number(data.count) || 0);
+        state.events.push({ type: 'SHOP_BUY', shopItemId: Number(data.shopItemId), count });
+        if (!offer || count <= 0) {
+          ws.send(JSON.stringify({ type: 'SHOP_BUY_RESPONSE', success: false, message: '商品不存在' }));
+          return;
+        }
+        const total = offer.price * count;
+        if (state.role.yuanbao < total) {
+          ws.send(JSON.stringify({ type: 'SHOP_BUY_RESPONSE', success: false, message: '元宝不足' }));
+          return;
+        }
+        state.role.yuanbao -= total;
+        const existing = state.bagItems.find((b) => b.itemId === offer.itemId && !b.isBound);
+        if (existing) {
+          existing.count += count;
+        } else {
+          state.bagItems.push({
+            id: nextBagId++,
+            itemId: offer.itemId,
+            count,
+            isBound: 0,
+            itemTmpl: GEM_TEMPLATES.get(offer.itemId),
+          });
+        }
+        ws.send(JSON.stringify({
+          type: 'SHOP_BUY_RESPONSE',
+          success: true,
+          data: buildRolePayload(),
+        }));
+        return;
+      }
+
+      if (type === 'GEM_SYNTH') {
+        const gemBagItemIds = Array.isArray(data.gemBagItemIds) ? data.gemBagItemIds.map(Number) : [];
+        const charmBagItemId = data.charmBagItemId != null ? Number(data.charmBagItemId) : null;
+        state.events.push({
+          type: 'GEM_SYNTH',
+          mapId: state.role.mapId,
+          gemBagItemIds,
+          charmBagItemId,
+        });
+
+        if (state.role.mapId !== 4) {
+          ws.send(JSON.stringify({ type: 'GEM_SYNTH_RESPONSE', success: false, message: '请先前往洛阳宝石商人处合成' }));
+          return;
+        }
+
+        // 校验并扣除宝石
+        const needByBagId = new Map();
+        for (const bid of gemBagItemIds) {
+          needByBagId.set(bid, (needByBagId.get(bid) || 0) + 1);
+        }
+        let firstItemId = null;
+        let anyBound = false;
+        for (const [bid, needCount] of needByBagId.entries()) {
+          const bag = state.bagItems.find((b) => b.id === bid);
+          if (!bag || bag.count < needCount) {
+            ws.send(JSON.stringify({ type: 'GEM_SYNTH_RESPONSE', success: false, message: '宝石数量不足' }));
+            return;
+          }
+          if (firstItemId == null) firstItemId = bag.itemId;
+          if (bag.itemId !== firstItemId) {
+            ws.send(JSON.stringify({ type: 'GEM_SYNTH_RESPONSE', success: false, message: '宝石模板不一致' }));
+            return;
+          }
+          if (bag.isBound) anyBound = true;
+        }
+
+        // 校验合成符
+        let charmBag = null;
+        if (charmBagItemId != null) {
+          charmBag = state.bagItems.find((b) => b.id === charmBagItemId);
+          if (!charmBag || charmBag.count < 1) {
+            ws.send(JSON.stringify({ type: 'GEM_SYNTH_RESPONSE', success: false, message: '合成符不足' }));
+            return;
+          }
+          if (charmBag.isBound) anyBound = true;
+        }
+
+        // 扣除宝石与合成符
+        for (const [bid, needCount] of needByBagId.entries()) {
+          const bag = state.bagItems.find((b) => b.id === bid);
+          bag.count -= needCount;
+        }
+        if (charmBag) charmBag.count -= 1;
+        state.bagItems = state.bagItems.filter((b) => b.count > 0);
+
+        const outcome = synthOutcomes[synthSeq] !== undefined ? Boolean(synthOutcomes[synthSeq]) : true;
+        synthSeq += 1;
+
+        if (outcome) {
+          const nextId = NEXT_GEM_ID.get(firstItemId);
+          const nextTmpl = GEM_TEMPLATES.get(nextId);
+          const boundFlag = anyBound ? 1 : 0;
+          const existingNext = state.bagItems.find((b) => b.itemId === nextId && Boolean(b.isBound) === Boolean(boundFlag));
+          if (existingNext) {
+            existingNext.count += 1;
+          } else {
+            state.bagItems.push({
+              id: nextBagId++,
+              itemId: nextId,
+              count: 1,
+              isBound: boundFlag,
+              itemTmpl: nextTmpl,
+            });
+          }
+          ws.send(JSON.stringify({
+            type: 'GEM_SYNTH_RESPONSE',
+            success: true,
+            message: `合成成功，获得 ${nextTmpl.name}`,
+            data: buildRolePayload(),
+          }));
+        } else {
+          ws.send(JSON.stringify({
+            type: 'GEM_SYNTH_RESPONSE',
+            success: false,
+            message: '很遗憾，宝石合成失败',
+            data: buildRolePayload(),
+          }));
+        }
+      }
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  return {
+    baseUrl,
+    state,
+    close: () =>
+      new Promise((resolve) => {
+        for (const s of state.activeSockets) {
+          try {
+            s.terminate();
+          } catch {
+            // ignore
+          }
+        }
+        wss.close(() => server.close(() => resolve()));
+      }),
+  };
+}
+
+describe('背包高阶宝石一键最优合成：纯策略与筛选单元测试', () => {
+  it('严格跳过 1~2 级宝石，并按数学最优公式返回 3~8 级方案', () => {
+    assert.equal(getOptimalStepPlan(1, 'optimal_2'), null);
+    assert.equal(getOptimalStepPlan(2, 'optimal_2'), null);
+
+    assert.deepEqual(getOptimalStepPlan(3, 'optimal_2'), {
+      units: 2,
+      useCharm: true,
+      charmId: LOW_SYNTH_CHARM_ID,
+      charmName: '低级宝石合成符',
+      successRate: 40,
+    });
+    assert.deepEqual(getOptimalStepPlan(3, 'save_charm_5'), {
+      units: 5,
+      useCharm: true,
+      charmId: LOW_SYNTH_CHARM_ID,
+      charmName: '低级宝石合成符',
+      successRate: 85,
+    });
+    assert.equal(getOptimalStepPlan(4, 'optimal_2').units, 2);
+    assert.equal(getOptimalStepPlan(4, 'optimal_2').charmId, LOW_SYNTH_CHARM_ID);
+    assert.equal(getOptimalStepPlan(5, 'optimal_2').units, 2);
+    assert.equal(getOptimalStepPlan(5, 'optimal_2').charmId, HIGH_SYNTH_CHARM_ID);
+    assert.equal(getOptimalStepPlan(9, 'optimal_2'), null);
+  });
+
+  it('过滤未勾选宝石（如冰攻蓝晶石）、1~2 级宝石、双属性冥晶石，并遵守不混搭绑定规则', () => {
+    const config = normalizeGemSynthConfig(
+      {
+        enabledFamilies: ['红晶石'],
+        targetMaxLevel: 6,
+        level3Strategy: 'optimal_2',
+        avoidMixBound: true,
+      },
+      9,
+    );
+
+    const bagItems = [
+      { id: 1, itemId: 4004, count: 20, isBound: 0, itemTmpl: GEM_TEMPLATES.get(4004) },
+      { id: 2, itemId: 4028, count: 10, isBound: 0, itemTmpl: GEM_TEMPLATES.get(4028) },
+      { id: 3, itemId: 4051, count: 10, isBound: 0, itemTmpl: GEM_TEMPLATES.get(4051) }, // 未勾选蓝晶石
+      { id: 4, itemId: 50321303, count: 4, isBound: 0, itemTmpl: GEM_TEMPLATES.get(50321303) }, // 冥晶石不可合
+      { id: 5, itemId: 4052, count: 1, isBound: 1, itemTmpl: GEM_TEMPLATES.get(4052) }, // 1 绑
+      { id: 6, itemId: 4052, count: 1, isBound: 0, itemTmpl: GEM_TEMPLATES.get(4052) }, // 1 非绑
+    ];
+
+    // avoidMixBound=true 时，1 绑 + 1 非绑不混搭，应返回 null
+    assert.equal(selectNextSynthCandidate({ bagItems, config }), null);
+
+    // 关闭 avoidMixBound 时，允许 1 绑 + 1 非绑配对
+    const mixConfig = { ...config, avoidMixBound: false };
+    const candidate = selectNextSynthCandidate({ bagItems, config: mixConfig });
+    assert.ok(candidate);
+    assert.equal(candidate.family, '红晶石');
+    assert.deepEqual(candidate.gemBagItemIds, [5, 6]);
+    assert.equal(candidate.mixedBound, true);
+  });
+});
+
+describe('背包高阶宝石一键最优合成：端到端协议与 REST API 测试', () => {
+  it('完整验证：自动回城/切回原图、跳过 1~2 级与未选宝石、不买符优雅停、开启买符后链式合成至 6 级（含失败状态同步）', async () => {
+    const mock = await startGemSynthMockServer({
+      initialMapId: 101,
+      initialYuanbao: 2000,
+      initialBagItems: [
+        { id: 101, itemId: 4004, count: 15, isBound: 0, itemTmpl: GEM_TEMPLATES.get(4004) }, // 1级红晶石（跳过）
+        { id: 102, itemId: 4028, count: 10, isBound: 0, itemTmpl: GEM_TEMPLATES.get(4028) }, // 2级红晶石（跳过）
+        { id: 103, itemId: 4051, count: 8, isBound: 0, itemTmpl: GEM_TEMPLATES.get(4051) }, // 3级蓝晶石（未勾选，跳过）
+        { id: 104, itemId: 4052, count: 6, isBound: 0, itemTmpl: GEM_TEMPLATES.get(4052) }, // 3级红晶石 ×6
+        { id: 105, itemId: 4100, count: 1, isBound: 0, itemTmpl: GEM_TEMPLATES.get(4100) }, // 5级红晶石 ×1
+        { id: 201, itemId: LOW_SYNTH_CHARM_ID, count: 1, isBound: 1, itemTmpl: GEM_TEMPLATES.get(LOW_SYNTH_CHARM_ID) }, // 仅 1 张绑定低级符
+      ],
+      // 第 1 次成功(3->4)，第 2 次失败(3->4 消耗2颗)，第 3 次成功(3->4)，第 4 次成功(4->5)，第 5 次成功(5->6)
+      synthOutcomes: [true, false, true, true, true],
+    });
+
+    const dataDir = path.join(tempRoot, 'e2e-chain');
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: {
+        reconnectBaseMs: 50,
+        reconnectMaxMs: 120,
+        heartbeatIntervalMs: 0,
+        watchdogIntervalMs: 0,
+        autoResumeSettleMs: 30,
+      },
+    });
+    const control = new ControlServer({
+      accountManager: manager,
+      webDistDir: path.join(tempRoot, 'missing-dist'),
+      snapshotIntervalMs: 5000,
+      panelTickIntervalMs: 5000,
+    });
+    const { url: apiBase } = await control.listen({ host: '127.0.0.1', port: 0 });
+
+    try {
+      const created = manager.createAccount({
+        label: '逍遥主号',
+        roleTag: 'main',
+        serverUrl: mock.baseUrl,
+        authType: 'password',
+        username: 'xiaoyao_main',
+        password: 'pwd',
+      });
+      const session = manager.requireSession(created.id);
+      session.connect();
+      await waitFor(() => session.connectionState === 'online' && session.characterStore.role?.id === 1001, 4000, '角色上线');
+
+      // 1. GET preview：校验 1~2 级被忽略、门派默认勾选含红晶石不含蓝晶石
+      const previewRes = await fetch(`${apiBase}/api/accounts/${created.id}/gem-synth/preview`);
+      assert.equal(previewRes.status, 200);
+      const preview = await previewRes.json();
+      assert.equal(preview.onlineReady, true);
+      assert.equal(preview.summary.ignoredLowLevelCount, 25);
+      assert.equal(preview.config.enabledFamilies.includes('红晶石'), true);
+      assert.equal(preview.config.enabledFamilies.includes('蓝晶石'), false);
+      assert.equal(preview.charms.low.bagTotal, 1);
+      assert.equal(preview.charms.low.shopOffer.price, 180);
+
+      // 2. PUT config：保存仅合成红晶石、关闭自动买符，执行一次应仅合 1 次后优雅停（不调用 SHOP_BUY）
+      const saveRes = await fetch(`${apiBase}/api/accounts/${created.id}/gem-synth/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabledFamilies: ['红晶石'],
+          targetMaxLevel: 6,
+          level3Strategy: 'optimal_2',
+          autoBuyCharm: false,
+          avoidMixBound: false,
+        }),
+      });
+      assert.equal(saveRes.status, 200);
+
+      const run1Res = await fetch(`${apiBase}/api/accounts/${created.id}/gem-synth/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(run1Res.status, 200);
+      const run1 = await run1Res.json();
+      assert.equal(run1.totalAttempts, 1);
+      assert.equal(run1.successCount, 1);
+      assert.equal(run1.charmsUsed.low, 1);
+      assert.equal(run1.charmsBought.low, 0);
+      assert.equal(run1.switchedTown, true);
+      assert.equal(run1.restoredMap, true);
+      assert.equal(mock.state.role.mapId, 101); // 已切回敦煌
+      assert.equal(mock.state.events.filter((e) => e.type === 'SHOP_BUY').length, 0);
+
+      // 3. 开启 autoBuyCharm=true 再次执行：
+      // 剩余 3级红晶石 ×4、4级红晶石 ×1、5级红晶石 ×1
+      // 第2次(3->4 失败，买1低符)，第3次(3->4 成功，买1低符)，第4次(4->5 成功，买1低符)，第5次(5->6 成功，买1高符)
+      const run2Res = await fetch(`${apiBase}/api/accounts/${created.id}/gem-synth/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabledFamilies: ['红晶石'],
+          targetMaxLevel: 6,
+          level3Strategy: 'optimal_2',
+          autoBuyCharm: true,
+          avoidMixBound: false,
+        }),
+      });
+      assert.equal(run2Res.status, 200);
+      const run2 = await run2Res.json();
+      assert.equal(run2.totalAttempts, 4);
+      assert.equal(run2.successCount, 3);
+      assert.equal(run2.failCount, 1);
+      assert.equal(run2.producedGemsByName['红晶石(6级)'], 1);
+      assert.equal(run2.charmsBought.low, 3);
+      assert.equal(run2.charmsBought.high, 1);
+      assert.equal(run2.charmsBought.yuanbaoSpent, 3 * 180 + 500);
+      assert.equal(mock.state.role.yuanbao, 2000 - (3 * 180 + 500));
+
+      // 验证 1 级红晶石、2 级红晶石、未勾选的 3 级蓝晶石一颗未动！
+      assert.equal(mock.state.bagItems.find((b) => b.itemId === 4004)?.count, 15);
+      assert.equal(mock.state.bagItems.find((b) => b.itemId === 4028)?.count, 10);
+      assert.equal(mock.state.bagItems.find((b) => b.itemId === 4051)?.count, 8);
+      assert.equal(mock.state.bagItems.find((b) => b.itemId === 50602003)?.count, 1);
+    } finally {
+      await control.close();
+      manager.shutdown();
+      await mock.close();
+    }
+  });
+
+  it('支持 save_charm_5（3->4 五颗+符省元宝版）并在元宝不足无法买符时优雅停止', async () => {
+    const mock = await startGemSynthMockServer({
+      initialMapId: 4,
+      initialYuanbao: 100, // 不够买 180 元宝低级符
+      initialBagItems: [
+        { id: 301, itemId: 4052, count: 10, isBound: 0, itemTmpl: GEM_TEMPLATES.get(4052) },
+        { id: 302, itemId: LOW_SYNTH_CHARM_ID, count: 1, isBound: 0, itemTmpl: GEM_TEMPLATES.get(LOW_SYNTH_CHARM_ID) },
+      ],
+      synthOutcomes: [true],
+    });
+
+    const dataDir = path.join(tempRoot, 'e2e-save-charm');
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: {
+        reconnectBaseMs: 50,
+        reconnectMaxMs: 120,
+        heartbeatIntervalMs: 0,
+        watchdogIntervalMs: 0,
+        autoResumeSettleMs: 30,
+      },
+    });
+
+    try {
+      const created = manager.createAccount({
+        label: '省符测试号',
+        roleTag: 'main',
+        serverUrl: mock.baseUrl,
+        authType: 'password',
+        username: 'save_charm_user',
+        password: 'pwd',
+      });
+      const session = manager.requireSession(created.id);
+      session.connect();
+      await waitFor(() => session.connectionState === 'online' && session.characterStore.role?.id === 1001, 4000, '角色上线');
+
+      const res = await manager.executeGemSynth(created.id, {
+        enabledFamilies: ['红晶石'],
+        targetMaxLevel: 6,
+        level3Strategy: 'save_charm_5',
+        autoBuyCharm: true,
+        avoidMixBound: true,
+      });
+
+      // 第 1 次用 5 颗 3 级红晶石 + 背包 1 张符成功；第 2 次缺符且元宝仅 100 < 180，应优雅停止
+      assert.equal(res.totalAttempts, 1);
+      assert.equal(res.successCount, 1);
+      assert.equal(res.steps[0].units, 5);
+      assert.equal(res.steps[0].successRate, 85);
+      assert.equal(res.charmsBought.low, 0);
+      assert.equal(res.warnings.some((w) => w.includes('元宝不足')), true);
+      assert.equal(mock.state.bagItems.find((b) => b.itemId === 4052)?.count, 5);
+      assert.equal(mock.state.bagItems.find((b) => b.itemId === 4076)?.count, 1);
+    } finally {
+      manager.shutdown();
+      await mock.close();
+    }
+  });
+});

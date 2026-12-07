@@ -1864,6 +1864,32 @@ export class ControlServer {
       return;
     }
 
+    // GET /api/accounts/:id/gem-synth/preview（获取背包 3 级以上宝石一键最优合成预览）
+    if (method === 'GET' && subRoute === 'gem-synth/preview') {
+      const preview = this.accountManager.previewGemSynth(accountId);
+      sendJson(res, 200, preview);
+      return;
+    }
+
+    // PUT|POST /api/accounts/:id/gem-synth/config（保存单账号宝石合成勾选与补符偏好）
+    if ((method === 'PUT' || method === 'POST') && subRoute === 'gem-synth/config') {
+      const body = await readJsonBody(req);
+      const result = this.accountManager.saveGemSynthConfig(accountId, body || {});
+      sendJson(res, 200, result);
+      return;
+    }
+
+    // POST /api/accounts/:id/gem-synth/execute（一键按数学最优策略合成背包 3 级及以上宝石）
+    if (method === 'POST' && subRoute === 'gem-synth/execute') {
+      const body = await readOptionalJsonBody(req);
+      const result = await this.accountManager.executeGemSynth(accountId, body || {});
+      const seq = this._bumpSeq();
+      this.broadcastAccountsSnapshot({ force: true });
+      this.pushPanelTick(accountId, { force: true });
+      sendJson(res, 200, { ...result, seq });
+      return;
+    }
+
     // POST /api/accounts/:id/import
     if (method === 'POST' && subRoute === 'import') {
       const session = this.accountManager.requireSession(accountId);

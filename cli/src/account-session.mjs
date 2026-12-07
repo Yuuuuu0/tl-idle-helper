@@ -4,6 +4,7 @@ import path from 'node:path';
 import WebSocket from 'ws';
 import { CharacterStore, ShopStore } from './character-store.mjs';
 import { GameClient } from './game-client.mjs';
+import { GEM_SYNTH_STORAGE_KEY, normalizeGemSynthConfig } from './gem-synth.mjs';
 import { createHeadlessRuntime } from './runtime-loader.mjs';
 import { stringifyTagged } from './serializer.mjs';
 import { FileLocalStorage, FileLogStore, MemoryStorage } from './storage.mjs';
@@ -178,6 +179,7 @@ export class AccountSession extends EventEmitter {
     this.yieldResumeAt = null;
     this.takeoverActive = false;
     this.yuanbaoTransferBusy = false;
+    this.gemSynthBusy = false;
     this._takeoverTicket = '';
     this._takeoverEpoch = 0;
     this._takeoverRefreshPromise = null;
@@ -329,7 +331,7 @@ export class AccountSession extends EventEmitter {
     });
 
     this.gameClient.on('packet', (packet) => {
-      if (this._disposed || this.yuanbaoTransferBusy || this.takeoverActive) return;
+      if (this._disposed || this.yuanbaoTransferBusy || this.gemSynthBusy || this.takeoverActive) return;
       if (
         packet &&
         packet.success === false &&
@@ -444,7 +446,7 @@ export class AccountSession extends EventEmitter {
    * @returns {boolean} 是否允许自动恢复托管
    */
   _shouldAutoResumeAutopilot() {
-    if (this._disposed || this.yuanbaoTransferBusy || !this.config.autopilotEnabled) return false;
+    if (this._disposed || this.yuanbaoTransferBusy || this.gemSynthBusy || !this.config.autopilotEnabled) return false;
     if (this.controller?.enabled) return false;
     const lastPause = this.controller?.lastPause;
     if (!lastPause) return true;
@@ -473,7 +475,7 @@ export class AccountSession extends EventEmitter {
    * @param {string} [logText] 恢复日志文案
    */
   async _tryAutoResume(logText) {
-    if (this._disposed || this.yuanbaoTransferBusy || this.connectionState !== 'online') return;
+    if (this._disposed || this.yuanbaoTransferBusy || this.gemSynthBusy || this.connectionState !== 'online') return;
     if (!this._shouldAutoResumeAutopilot()) return;
     if (this.controller?.busy) return;
     if (logText) {
@@ -518,7 +520,7 @@ export class AccountSession extends EventEmitter {
    * 2. 若处于 reconnecting 态却丢失重连定时器与活动 socket，主动拉起一次重连。
    */
   _runHealthCheck() {
-    if (this._disposed || this.yuanbaoTransferBusy) return;
+    if (this._disposed || this.yuanbaoTransferBusy || this.gemSynthBusy) return;
 
     if (
       this.connectionState === 'reconnecting' &&
@@ -668,6 +670,49 @@ export class AccountSession extends EventEmitter {
    */
   setYuanbaoTransferBusy(flag) {
     this.yuanbaoTransferBusy = Boolean(flag);
+  }
+
+  /**
+   * 标记当前账号是否正在执行一键智能合宝石（期间屏蔽保活看门狗误判与自动恢复抢指令）。
+   *
+   * @param {boolean} flag 是否忙碌
+   */
+  setGemSynthBusy(flag) {
+    this.gemSynthBusy = Boolean(flag);
+  }
+
+  /**
+   * 读取当前账号持久化的一键智能合宝石偏好配置（未保存时返回 null）。
+   *
+   * @returns {object | null} 已保存的配置对象
+   */
+  getGemSynthConfig() {
+    try {
+      const raw = this.localStorage?.getItem?.(GEM_SYNTH_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 规范化并持久化当前账号的一键智能合宝石偏好配置。
+   *
+   * @param {object} rawConfig 待保存配置
+   * @returns {object} 规范化后的配置对象
+   */
+  saveGemSynthConfig(rawConfig) {
+    const sectId = this.characterStore?.role?.sect ?? null;
+    const normalized = normalizeGemSynthConfig(rawConfig, sectId);
+    try {
+      this.localStorage?.setItem?.(GEM_SYNTH_STORAGE_KEY, JSON.stringify(normalized));
+      this.localStorage?.flushSync?.();
+    } catch {
+      // 忽略存储异常
+    }
+    return normalized;
   }
 
   /**
