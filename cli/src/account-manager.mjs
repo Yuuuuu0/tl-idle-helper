@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AccountSession } from './account-session.mjs';
+import { ItemCatalog } from './item-catalog.mjs';
 import { atomicWriteFileSync } from './storage.mjs';
 import { executeYuanbaoTransfer } from './yuanbao-transfer.mjs';
 
@@ -116,8 +117,9 @@ export class AccountManager extends EventEmitter {
    * @param {string} options.dataDir CLI 数据持久化根目录
    * @param {object} [options.clientOptions] 透传给每个 AccountSession GameClient 的额外参数
    * @param {string} [options.scriptPath] 可选原版脚本路径
+   * @param {typeof fetch} [options.catalogFetch] 可选注入给物品清单服务的 fetch 实现
    */
-  constructor({ dataDir, clientOptions = {}, scriptPath } = {}) {
+  constructor({ dataDir, clientOptions = {}, scriptPath, catalogFetch } = {}) {
     super();
     if (!dataDir) {
       throw new Error('AccountManager 必须指定 dataDir');
@@ -125,8 +127,13 @@ export class AccountManager extends EventEmitter {
     this.dataDir = path.resolve(dataDir);
     this.accountsFile = path.join(this.dataDir, 'accounts.json');
     this.accountsRootDir = path.join(this.dataDir, 'accounts');
+    this.itemCatalogFile = path.join(this.dataDir, 'item-catalog.json');
     this.clientOptions = clientOptions;
     this.scriptPath = scriptPath;
+    this.itemCatalog = new ItemCatalog({
+      filePath: this.itemCatalogFile,
+      fetchImpl: catalogFetch,
+    });
     this.sessions = new Map();
     this._autoConnectTimers = new Set();
     this._yuanbaoTransferLocks = new Set();
@@ -186,6 +193,9 @@ export class AccountManager extends EventEmitter {
     });
     session.on('configChanged', () => {
       this.saveAccountsSync();
+    });
+    session.gameClient.on('packet', (pkt) => {
+      this.itemCatalog.ingestFromPacket(pkt, session.characterStore);
     });
 
     this.sessions.set(record.id, session);
@@ -838,6 +848,38 @@ export class AccountManager extends EventEmitter {
   }
 
   /**
+   * 获取全矩阵共享的游戏物品清单快照。
+   *
+   * @returns {object} 物品清单与分类计数
+   */
+  getItemCatalog() {
+    for (const session of this.sessions.values()) {
+      if (session.characterStore?.isLoaded) {
+        this.itemCatalog.ingestFromCharacterStore(session.characterStore);
+      }
+    }
+    return this.itemCatalog.getSnapshot();
+  }
+
+  /**
+   * 主动拉取并同步最新游戏物品清单（游戏前端静态表 + 在线账号协议扫描）。
+   *
+   * @param {object} [options] 同步参数
+   * @param {string} [options.accountId] 可选优先用于协议查询的账号 ID
+   * @param {string} [options.serverUrl] 可选游戏服地址
+   * @param {boolean} [options.skipFrontend=false] 是否跳过前端静态 bundle 提取
+   * @returns {Promise<object>} 同步摘要与最新清单快照
+   */
+  async syncItemCatalog(options = {}) {
+    return this.itemCatalog.sync({
+      sessions: Array.from(this.sessions.values()),
+      accountId: options.accountId || '',
+      serverUrl: options.serverUrl || '',
+      skipFrontend: Boolean(options.skipFrontend),
+    });
+  }
+
+  /**
    * 优雅关闭全部账号会话并同步落盘。
    */
   shutdown() {
@@ -849,6 +891,7 @@ export class AccountManager extends EventEmitter {
     for (const session of this.sessions.values()) {
       session.dispose();
     }
+    this.itemCatalog.flushSync();
     this.saveAccountsSync();
   }
 }

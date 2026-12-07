@@ -1,0 +1,439 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { AccountManager } from '../src/account-manager.mjs';
+import { CharacterStore, ShopStore } from '../src/character-store.mjs';
+import { ItemCatalog, extractItemsFromFrontendBundle } from '../src/item-catalog.mjs';
+import {
+  DEFAULT_SCRIPT_PATH,
+  TRADE_MAX_RULES,
+  createHeadlessRuntime,
+} from '../src/runtime-loader.mjs';
+import { ScriptUpdater } from '../src/script-updater.mjs';
+import { ControlServer } from '../src/server.mjs';
+import { FileLocalStorage, FileLogStore, MemoryStorage } from '../src/storage.mjs';
+
+const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tl-cli-test-catalog-'));
+
+before(async () => {
+  await new ScriptUpdater({ scriptPath: DEFAULT_SCRIPT_PATH }).ensureScriptReady();
+});
+
+after(() => {
+  fs.rmSync(tempRoot, { recursive: true, force: true });
+});
+
+describe('ItemCatalog 游戏物品清单采集、去重升级与持久化', () => {
+  it('内置基准库覆盖全量 420 种宝石、棉布秘银、珍兽技能书与门派残页，且严格过滤装备模板', () => {
+    const catalogPath = path.join(tempRoot, 'catalog-seed.json');
+    const catalog = new ItemCatalog({ filePath: catalogPath });
+    const snap = catalog.getSnapshot();
+
+    assert.ok(snap.totalCount >= 470, `预期内置物品不少于 470 项，实际 ${snap.totalCount}`);
+    const gemCat = snap.categories.find((c) => c.key === 'gem');
+    assert.equal(gemCat.count, 420);
+
+    // 验证代表性物品存在
+    const byName = new Map(snap.items.map((i) => [i.name, i]));
+    assert.equal(byName.get('棉布碎片')?.id, 5007);
+    assert.equal(byName.get('秘银碎片')?.id, 5016);
+    assert.equal(byName.get('猫眼石(1级)')?.id, 4000);
+    assert.ok(byName.has('珍兽技能书·猛击'));
+    assert.ok(byName.has('少林技能秘籍残页'));
+
+    // 尝试注入装备模板（type=1 或含 slotType），应被自动拒绝
+    const addedEquip = catalog.ingestItems([
+      { id: 10001, name: '清风扇', type: 1, slotType: 1 },
+      { id: 98011, name: '重楼戒', type: 3 },
+    ]);
+    assert.equal(addedEquip, 0);
+  });
+
+  it('无 ID 种子条目在收到服务端协议包后原地升级为真实 itemId 且持久化恢复正常', () => {
+    const catalogPath = path.join(tempRoot, 'catalog-upgrade.json');
+    const catalog = new ItemCatalog({ filePath: catalogPath });
+    const beforeTotal = catalog.getSnapshot().totalCount;
+
+    // 1. 收到珍兽技能书协议包：无 ID 的「珍兽技能书·猛击」应升级为 id=6101，总条目数不重复膨胀
+    catalog.ingestFromPacket({
+      type: 'PET_RESPONSE',
+      success: true,
+      data: {
+        state: {
+          books: [{ itemId: 6101, skill: '猛击' }],
+        },
+      },
+    });
+
+    // 2. 收到商会列表协议包：升级「少林技能秘籍残页」为 id=7201，并新增全新活动道具「玄天寒玉」id=88001
+    catalog.ingestFromPacket({
+      type: 'MARKET_RESPONSE',
+      success: true,
+      data: {
+        action: 'list',
+        items: [
+          {
+            id: 1,
+            assets: [
+              {
+                kind: 'BAG',
+                bag: { id: 901, itemId: 7201, count: 2 },
+                display: {
+                  itemName: '少林技能秘籍残页',
+                  itemTmpl: { id: 7201, name: '少林技能秘籍残页', type: 3, reqLevel: 20 },
+                },
+              },
+            ],
+          },
+          {
+            id: 2,
+            assets: [
+              {
+                kind: 'BAG',
+                bag: { id: 902, itemId: 88001, count: 1 },
+                display: {
+                  itemName: '玄天寒玉',
+                  itemTmpl: { id: 88001, name: '玄天寒玉', type: 3, reqLevel: 60, descTpl: '极寒锻造奇物' },
+                },
+              },
+            ],
+          },
+        ],
+      },
+    });
+    catalog.flushSync();
+
+    const afterSnap = catalog.getSnapshot();
+    assert.equal(afterSnap.totalCount, beforeTotal + 1, '升级两条既有种子不增加总数，仅新增 1 条新物品');
+
+    const fierceBook = afterSnap.items.find((i) => i.name === '珍兽技能书·猛击');
+    assert.equal(fierceBook?.id, 6101);
+    assert.equal(fierceBook?.key, 'id:6101');
+
+    const shaolinFrag = afterSnap.items.find((i) => i.name === '少林技能秘籍残页');
+    assert.equal(shaolinFrag?.id, 7201);
+
+    // 重新从磁盘实例化验证恢复一致
+    const reloaded = new ItemCatalog({ filePath: catalogPath });
+    const reloadedSnap = reloaded.getSnapshot();
+    assert.equal(reloadedSnap.items.find((i) => i.name === '玄天寒玉')?.id, 88001);
+    assert.equal(reloadedSnap.items.find((i) => i.name === '珍兽技能书·猛击')?.id, 6101);
+  });
+
+  it('syncFromGameFrontend 可从前端首页与 JS bundle 提取新增内嵌物品模板', async () => {
+    const fakeHtml = '<!doctype html><script type="module" src="/assets/index-Test9999.js"></script>';
+    const fakeBundle = `
+      const gems = [{"id":51001001,"name":"猫眼石(10级)","type":3,"gemLevel":10,"gemType":"希望宝石","descTpl":"内攻攻击+5000"}];
+      const equip = [{"id":10001,"name":"铁剑","type":1,"slotType":1}];
+      const charm = {id:30999999,name:"神级合成符",icon:"/a.png"};
+    `;
+    const parsedDirect = extractItemsFromFrontendBundle(fakeBundle);
+    assert.equal(parsedDirect.length, 2);
+
+    const mockFetch = async (url) => {
+      if (String(url).endsWith('/assets/index-Test9999.js')) {
+        return { ok: true, status: 200, text: async () => fakeBundle };
+      }
+      return { ok: true, status: 200, text: async () => fakeHtml };
+    };
+
+    const catalog = new ItemCatalog({
+      filePath: path.join(tempRoot, 'catalog-fe.json'),
+      fetchImpl: mockFetch,
+    });
+    const res = await catalog.syncFromGameFrontend('https://tl2.jayczee.top:11212');
+    assert.equal(res.fetched, true);
+    assert.equal(res.updatedCount, 2);
+    assert.equal(catalog.getSnapshot().items.find((i) => i.id === 51001001)?.name, '猫眼石(10级)');
+    assert.equal(catalog.getSnapshot().items.find((i) => i.id === 30999999)?.name, '神级合成符');
+  });
+});
+
+describe('商会上架规则扩容（200 条）与无背包盲选/按名称匹配执行验证', () => {
+  it('支持保存超过 10 条混合 ID/精确名称/大类的上架规则，并在打到物品后自动取仓、上架且防存仓回流', () => {
+    const storageDir = path.join(tempRoot, 'vm-trade-test');
+    fs.mkdirSync(storageDir, { recursive: true });
+    const shopStore = new ShopStore();
+    const characterStore = new CharacterStore(shopStore);
+
+    const runtime = createHeadlessRuntime({
+      localStorage: new FileLocalStorage(path.join(storageDir, 'ls.json')),
+      sessionStorage: new MemoryStorage(),
+      logStore: new FileLogStore(path.join(storageDir, 'logs.json')),
+      characterStore,
+      shopStore,
+      getBattleState: () => ({ stage: 'idle', monsterSlots: [] }),
+      setBattle: () => {},
+      scriptPath: DEFAULT_SCRIPT_PATH,
+    });
+
+    try {
+      const { TLPolicy } = runtime;
+      assert.equal(TLPolicy.TRADE_MAX_RULES, TRADE_MAX_RULES);
+      assert.equal(TRADE_MAX_RULES, 200);
+
+      // 构造 35 条上架规则（远超旧版 10 条限制），混合数字 ID、纯物品名称与兜底大类
+      const rawSellRules = [];
+      for (let i = 1; i <= 32; i += 1) {
+        rawSellRules.push({
+          on: true,
+          item: `自定义稀世材料_${i}`,
+          priceMode: 'unit',
+          unitPrice: 1000 * i,
+          currency: 1,
+          count: 5,
+          maxMode: true,
+          minCount: 1,
+          keep: 0,
+        });
+      }
+      // 第 33 条：按精确名称匹配「少林技能秘籍残页」（配置时背包完全为空）
+      rawSellRules.push({
+        on: true,
+        item: '少林技能秘籍残页',
+        priceMode: 'unit',
+        unitPrice: 18,
+        currency: 2,
+        count: 10,
+        maxMode: true,
+        minCount: 1,
+        keep: 1,
+      });
+      // 第 34 条：具体「1级棉布」(id: 5008) 公开卖高价，排在棉布大类前面
+      rawSellRules.push({
+        on: true,
+        item: 5008,
+        priceMode: 'unit',
+        unitPrice: 60000,
+        currency: 1,
+        count: 10,
+        maxMode: true,
+        minCount: 1,
+        keep: 0,
+      });
+      // 第 35 条：其余棉布（大类）指定给大号转移
+      rawSellRules.push({
+        on: true,
+        item: 'cotton',
+        priceMode: 'lot',
+        price: 100,
+        currency: 1,
+        count: 50,
+        maxMode: true,
+        minCount: 1,
+        keep: 0,
+        targetName: '接收大号',
+      });
+
+      const prefs = TLPolicy.config({
+        warehouse: { enabled: true, items: true },
+        trade: {
+          enabled: true,
+          fromWarehouse: true,
+          scanSeconds: 60,
+          sell: rawSellRules,
+        },
+      });
+
+      assert.equal(prefs.trade.sell.length, 35, '全部 35 条上架规则均应完整保留，不被截断为 10 条');
+      assert.equal(prefs.trade.sell[32].item, '少林技能秘籍残页');
+      assert.equal(prefs.trade.sell[32].on, true);
+
+      // 模拟角色后续在仓库与背包中获得了「少林技能秘籍残页」、「1级棉布」与「棉布碎片」
+      const mockState = {
+        role: { id: 101, nickname: '打宝小号', level: 55, mapId: 4, money: 500000, yuanbao: 100 },
+        maps: [{ id: 4, name: '洛阳', mapType: 1 }],
+        bagItems: [
+          {
+            id: 9001,
+            itemId: 7201,
+            count: 4,
+            isBound: 0,
+            itemTmpl: { id: 7201, name: '少林技能秘籍残页', type: 3 },
+          },
+          {
+            id: 9002,
+            itemId: 5008,
+            count: 3,
+            isBound: 0,
+            itemTmpl: { id: 5008, name: '1级棉布', type: 3 },
+          },
+          {
+            id: 9003,
+            itemId: 5007,
+            count: 12,
+            isBound: 0,
+            itemTmpl: { id: 5007, name: '棉布碎片', type: 3 },
+          },
+        ],
+        warehouseItems: [
+          {
+            id: 9501,
+            itemId: 7201,
+            count: 1, // 仓库也有同种物品，用于验证自动存仓不会把待上架的少林残页存回仓库
+            isBound: 1,
+            itemTmpl: { id: 7201, name: '少林技能秘籍残页', type: 3 },
+          },
+          {
+            id: 9502,
+            itemId: 66001,
+            count: 5,
+            isBound: 0,
+            itemTmpl: { id: 66001, name: '自定义稀世材料_1', type: 3 },
+          },
+        ],
+        trade: {
+          mine: { at: Date.now(), listings: [], claims: [], records: [] },
+          inventory: {
+            at: Date.now(),
+            assets: [
+              {
+                kind: 'BAG',
+                bag: { id: 9001, itemId: 7201, count: 4, isBound: 0 },
+                display: {
+                  itemName: '少林技能秘籍残页',
+                  itemTmpl: { id: 7201, name: '少林技能秘籍残页', type: 3 },
+                },
+              },
+              {
+                kind: 'BAG',
+                bag: { id: 9002, itemId: 5008, count: 3, isBound: 0 },
+                display: {
+                  itemName: '1级棉布',
+                  itemTmpl: { id: 5008, name: '1级棉布', type: 3 },
+                },
+              },
+              {
+                kind: 'BAG',
+                bag: { id: 9003, itemId: 5007, count: 12, isBound: 0 },
+                display: {
+                  itemName: '棉布碎片',
+                  itemTmpl: { id: 5007, name: '棉布碎片', type: 3 },
+                },
+              },
+            ],
+          },
+        },
+      };
+
+      const sellPlans = TLPolicy.tradeSells(mockState, prefs.trade);
+      assert.equal(sellPlans.length, 3, '应生成 3 单上架计划，且 1级棉布 不会与 cotton 大类重复生成两单');
+
+      // 1. 按精确名称配置的「少林技能秘籍残页」：背包 4 个（仓库那 1 个为绑定不计入未绑库存），保留 1 个 -> 上架 3 个，单价 18 元宝 -> 54 元宝
+      const fragPlan = sellPlans.find((p) => p.payload.assets[0].id === '9001');
+      assert.ok(fragPlan, '按名称配置的少林技能秘籍残页应命中上架');
+      assert.equal(fragPlan.payload.assets[0].count, 3);
+      assert.equal(fragPlan.payload.price, 54);
+      assert.equal(fragPlan.payload.currency, 2);
+
+      // 2. 「1级棉布」命中排前面的具体规则（公开出售 3×60000=180000 铜），而非排后面的大类转移
+      const clothPlan = sellPlans.find((p) => p.payload.assets[0].id === '9002');
+      assert.ok(clothPlan);
+      assert.equal(clothPlan.payload.price, 180000);
+      assert.equal(clothPlan.payload.targetId, null);
+      assert.equal(clothPlan.payload.targetNickname, undefined);
+
+      // 3. 「棉布碎片」走兜底的 cotton 大类规则（指定给「接收大号」）
+      const scrapPlan = sellPlans.find((p) => p.payload.assets[0].id === '9003');
+      assert.ok(scrapPlan);
+      assert.equal(scrapPlan.payload.price, 100);
+      assert.equal(scrapPlan.payload.targetNickname, '接收大号');
+
+      // 4. 全量 plans 验证：仓库里的未绑定「自定义稀世材料_1」应按名称触发自动取仓准备上架，且背包里的待售物不会被存回仓库
+      const allPlans = TLPolicy.plans(mockState, prefs, TLPolicy.freshLedger(Date.now()), Date.now());
+      const withdrawAction = allPlans.find((a) => a.type === 'WAREHOUSE_WITHDRAW');
+      assert.ok(withdrawAction, '按名称配置的仓库物品应自动生成 WAREHOUSE_WITHDRAW 取出计划');
+      assert.equal(withdrawAction.payload.warehouseItemId, 9502);
+      assert.equal(withdrawAction.payload.count, 5);
+
+      const depositAction = allPlans.find((a) => a.type === 'WAREHOUSE_DEPOSIT');
+      assert.equal(depositAction, undefined, '命中按名称上架规则的物品不应被自动存回仓库');
+    } finally {
+      runtime.dispose();
+    }
+  });
+
+  it('REST API GET /api/item-catalog、POST /api/item-catalog/sync 与超 10 条配置保存端到端正常', async () => {
+    const apiDir = path.join(tempRoot, 'api-catalog-test');
+    fs.mkdirSync(apiDir, { recursive: true });
+
+    const accountManager = new AccountManager({
+      dataDir: apiDir,
+      scriptPath: DEFAULT_SCRIPT_PATH,
+      catalogFetch: async () => ({
+        ok: true,
+        status: 200,
+        text: async () =>
+          '<script type="module" src="/assets/index-Mock1.js"></script>{"id":59999,"name":"测试同步奇珍","type":2,"descTpl":"接口测试"}',
+      }),
+    });
+    const server = new ControlServer({ accountManager, scriptPath: DEFAULT_SCRIPT_PATH });
+    const { url } = await server.listen({ host: '127.0.0.1', port: 0 });
+
+    try {
+      // 1. GET /api/item-catalog
+      const getRes = await fetch(`${url}/api/item-catalog`);
+      assert.equal(getRes.status, 200);
+      const getBody = await getRes.json();
+      assert.ok(getBody.totalCount >= 470);
+
+      // 2. POST /api/item-catalog/sync
+      const syncRes = await fetch(`${url}/api/item-catalog/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(syncRes.status, 200);
+      const syncBody = await syncRes.json();
+      assert.equal(syncBody.ok, true);
+      assert.ok(syncBody.items.some((i) => i.name === '测试同步奇珍' && i.id === 59999));
+
+      // 3. 创建账号并保存 25 条自定义上架列表
+      const createRes = await fetch(`${url}/api/accounts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          label: '商会列表测试号',
+          authType: 'password',
+          username: 'catalog_tester',
+          password: 'pw',
+          autoConnect: false,
+        }),
+      });
+      const { account } = await createRes.json();
+
+      const customSell = Array.from({ length: 25 }, (_, idx) => ({
+        on: true,
+        item: idx === 0 ? 5007 : `测试上架物品_${idx}`,
+        priceMode: 'unit',
+        unitPrice: 5000 + idx,
+        currency: 1,
+        count: 10,
+      }));
+
+      const cfgRes = await fetch(`${url}/api/accounts/${account.id}/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          config: {
+            trade: {
+              enabled: true,
+              fromWarehouse: true,
+              sell: customSell,
+            },
+          },
+        }),
+      });
+      assert.equal(cfgRes.status, 200);
+      const cfgBody = await cfgRes.json();
+      assert.equal(cfgBody.prefs.trade.sell.length, 25);
+      assert.equal(cfgBody.prefs.trade.sell[0].item, 5007);
+      assert.equal(cfgBody.prefs.trade.sell[24].item, '测试上架物品_24');
+    } finally {
+      await server.close();
+      accountManager.shutdown();
+    }
+  });
+});

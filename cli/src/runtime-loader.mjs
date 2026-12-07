@@ -15,6 +15,54 @@ const PANEL_MARKER_RE = /\r?\n[ \t]*const TLPanel\s*=\s*\(\(\)\s*=>\s*\{/;
 const AUTO_INIT_MARKER_RE = /\r?\n[ \t]*if\s*\(\s*location\.protocol\s*===\s*'https:'\s*&&/;
 const MIN_USERSCRIPT_BYTES = 50000;
 
+/** 商会自定义上架与采购规则列表扩容后的最大条数 */
+export const TRADE_MAX_RULES = 200;
+
+/**
+ * 在不改动磁盘原版脚本文件的前提下，动态增强 TLPolicy 与 TLPanel 的商会交易规则能力：
+ * 1. 将自动上架/采购规则条数上限由 10 条扩容至 200 条；
+ * 2. 允许上架规则（sell）除物品 ID 与大类外，直接使用精确物品名称配置（无需背包中先持有该物品）；
+ * 3. 同轮上架规划按规则先后顺序对同一物品 ID 去重，支持“特定物品规则优先、大类规则兜底”组合。
+ *
+ * @param {string} source 原始脚本切片源码
+ * @returns {string} 增强后的源码
+ */
+export function enhanceUserscriptTradeSource(source) {
+  let out = String(source || '');
+
+  out = out.replace(
+    /const item = tradeCategoryKey\(rule\.item\)\s*\?\s*rule\.item\s*:\s*tradePositiveId\(rule\.item\)\s*&&\s*Number\.isSafeInteger\(Number\(rule\.item\)\)\s*\?\s*Number\(rule\.item\)\s*:\s*0;/,
+    "const item = tradeCategoryKey(rule.item) ? rule.item : tradePositiveId(rule.item) && Number.isSafeInteger(Number(rule.item)) ? Number(rule.item) : typeof rule.item === 'string' && rule.item.trim() ? rule.item.trim() : 0;",
+  );
+
+  out = out.replace(
+    /function tradeRuleList\(value,\s*kind\)\s*\{\s*const rules = array\(value\)\.slice\(0,\s*10\),/,
+    `function tradeRuleList(value, kind) {\n      const rules = array(value).slice(0, ${TRADE_MAX_RULES}),`,
+  );
+
+  out = out.replace(
+    /const tradeSellMatches = \(rule,\s*entry\)\s*=>\s*typeof rule\.item === 'number'\s*\?\s*rule\.item === entry\.id\s*:\s*rule\.item === tradeCategory\(entry\.template\);/,
+    "const tradeSellMatches = (rule, entry) => typeof rule.item === 'number' ? rule.item === entry.id : tradeCategoryKey(rule.item) ? rule.item === tradeCategory(entry.template) : Boolean(rule.item) && tradeNameMatches(rule.item, entry);",
+  );
+
+  out = out.replace(
+    /return active\.flatMap\(rule => items\.map\(item => tradeSellPlan\(rule,\s*item,\s*warehouse\?\.get\(item\.id\)\)\)\.filter\(Boolean\)\)\s*\.slice\(0,\s*room\);/,
+    'const claimedSellItemIds = new Set(); return active.flatMap(rule => items.map(item => { if (claimedSellItemIds.has(item.id)) return null; const plan = tradeSellPlan(rule, item, warehouse?.get(item.id)); if (plan) claimedSellItemIds.add(item.id); return plan; }).filter(Boolean)).slice(0, room);',
+  );
+
+  out = out.replace(
+    /if\s*\(action === 'tradeAdd'\s*&&\s*rules\.length < 10\)/,
+    `if (action === 'tradeAdd' && rules.length < ${TRADE_MAX_RULES})`,
+  );
+
+  out = out.replace(
+    /const add = rules\.length < 10 \?/,
+    `const add = rules.length < ${TRADE_MAX_RULES} ?`,
+  );
+
+  return out;
+}
+
 const headlessScriptCache = new Map();
 const browserBundleCache = new Map();
 const scriptVersionCache = new Map();
@@ -62,8 +110,9 @@ function sliceHeadlessSource(source, label = 'tl-autopilot.user.js') {
     throw new Error(`无法在脚本中定位 TLPanel 边界：${label}`);
   }
   return (
-    source.slice(0, match.index) +
-    '\n  globalThis.__TL_HEADLESS_EXPORT__ = { TLPolicy, TLRuntime, TLUpdates };\n})();\n'
+    enhanceUserscriptTradeSource(source.slice(0, match.index)) +
+    `\n  TLPolicy.TRADE_MAX_RULES = ${TRADE_MAX_RULES};\n` +
+    '  globalThis.__TL_HEADLESS_EXPORT__ = { TLPolicy, TLRuntime, TLUpdates };\n})();\n'
   );
 }
 
@@ -80,8 +129,9 @@ function sliceBrowserBundleSource(source, label = 'tl-autopilot.user.js') {
     throw new Error(`无法在脚本中定位自动挂载入口：${label}`);
   }
   return (
-    source.slice(0, match.index) +
-    '\n  window.__TL_CORE__ = { TLPolicy, TLRuntime, TLUpdates, TLPanel };\n' +
+    enhanceUserscriptTradeSource(source.slice(0, match.index)) +
+    `\n  TLPolicy.TRADE_MAX_RULES = ${TRADE_MAX_RULES};\n` +
+    '  window.__TL_CORE__ = { TLPolicy, TLRuntime, TLUpdates, TLPanel };\n' +
     '  window.TLPolicy = TLPolicy;\n' +
     '  window.TLRuntime = TLRuntime;\n' +
     '  window.TLUpdates = TLUpdates;\n' +

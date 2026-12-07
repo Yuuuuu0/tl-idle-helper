@@ -1,0 +1,1030 @@
+import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
+import { BUILTIN_GEM_TUPLES, BUILTIN_STANDARD_ITEMS } from './builtin-items.mjs';
+
+const DEFAULT_GAME_SERVER_URL = 'https://tl2.jayczee.top:11212';
+const CHROME_USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const SAVE_DEBOUNCE_MS = 1500;
+const FRONTEND_FETCH_TIMEOUT_MS = 10000;
+const PROTOCOL_QUERY_TIMEOUT_MS = 4000;
+
+/** 物品目录标准分类枚举及展示名称 */
+export const ITEM_CATALOG_CATEGORIES = [
+  { key: 'gem', label: '宝石' },
+  { key: 'material', label: '打造材料' },
+  { key: 'consumable', label: '消耗道具' },
+  { key: 'pet', label: '珍兽用品' },
+  { key: 'fragment', label: '秘籍残页' },
+  { key: 'other', label: '其他物品' },
+];
+
+const VALID_CATEGORY_SET = new Set(ITEM_CATALOG_CATEGORIES.map((c) => c.key));
+
+/** 排除已知非背包交易物品（如重楼兑换装备 ID、初始外观占位 ID） */
+const EXCLUDED_ITEM_IDS = new Set([0, 98011, 98012]);
+
+/**
+ * 判断值是否为正安全整数。
+ *
+ * @param {unknown} value 待检测值
+ * @returns {number | null} 合法正整数或 null
+ */
+function toPositiveInt(value) {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) {
+    return value;
+  }
+  if (typeof value === 'string' && /^[1-9]\d*$/.test(value.trim())) {
+    const parsed = Number(value.trim());
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+  }
+  return null;
+}
+
+/**
+ * 清理物品描述文案（合并多余空白并截断过长文本）。
+ *
+ * @param {unknown} raw 原始描述
+ * @returns {string} 精简后的单行说明
+ */
+function sanitizeDesc(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 120);
+}
+
+/**
+ * 根据物品模板字段与名称推断所属目录分类。
+ *
+ * @param {object} raw 原始物品字段
+ * @returns {string} 分类键（gem | material | consumable | pet | fragment | other）
+ */
+export function inferItemCategory(raw) {
+  if (raw?.category && VALID_CATEGORY_SET.has(raw.category)) {
+    return raw.category;
+  }
+  const id = toPositiveInt(raw?.id ?? raw?.itemId) || 0;
+  const name = String(raw?.name || '').trim();
+  const gemLevel = Number(raw?.gemLevel || 0);
+  const gemType = String(raw?.gemType || '').trim();
+  const type = Number(raw?.type || 0);
+  const useEffect = typeof raw?.useEffect === 'string'
+    ? raw.useEffect
+    : raw?.useEffect
+      ? JSON.stringify(raw.useEffect)
+      : '';
+
+  if (
+    gemLevel > 0 ||
+    gemType.length > 0 ||
+    (id >= 4000 && id <= 4199) ||
+    (id >= 50300000 && id <= 50999999)
+  ) {
+    return 'gem';
+  }
+  if (name.endsWith('技能秘籍残页')) {
+    return 'fragment';
+  }
+  if (
+    useEffect.includes('HATCH_PET') ||
+    name.startsWith('珍兽技能书·') ||
+    name.includes('珍兽') ||
+    name.includes('根骨丹') ||
+    name.includes('还童') ||
+    name.includes('兽魂')
+  ) {
+    return 'pet';
+  }
+  if (
+    type === 3 ||
+    type === 4 ||
+    name.includes('棉布') ||
+    name.includes('秘银') ||
+    name.includes('强化') ||
+    name.includes('神节') ||
+    name.includes('神符') ||
+    name.includes('神兵符') ||
+    name.includes('万灵石') ||
+    name.includes('燕弦') ||
+    name.includes('兵魄') ||
+    name.includes('镶嵌符') ||
+    name.includes('合成符') ||
+    name.includes('摘除符') ||
+    name.includes('雕琢符') ||
+    name.includes('琢刻') ||
+    name.includes('熔炼符') ||
+    name.includes('刻铭符') ||
+    name.includes('打孔') ||
+    name.includes('鉴定')
+  ) {
+    return 'material';
+  }
+  if (type === 2 || useEffect.length > 0 || name.endsWith('丹') || name.endsWith('药') || name.endsWith('散') || name.endsWith('令牌')) {
+    return 'consumable';
+  }
+  return 'other';
+}
+
+/**
+ * 从游戏前端 JS bundle 源码中提取内嵌的物品 JSON 定义。
+ *
+ * @param {string} bundleText 游戏前端脚本源码
+ * @returns {Array<object>} 解析出的原始物品模板数组
+ */
+export function extractItemsFromFrontendBundle(bundleText) {
+  if (typeof bundleText !== 'string' || !bundleText) return [];
+  const extracted = [];
+  // 匹配游戏前端内嵌的标准 JSON 物品对象（如全量宝石表）
+  const jsonItemRe = /\{"id":(\d+),"name":"([^"]+)"[^{}]*?\}/g;
+  let match;
+  while ((match = jsonItemRe.exec(bundleText)) !== null) {
+    try {
+      const obj = JSON.parse(match[0]);
+      if (obj && obj.id && obj.name && obj.type !== 1 && obj.slotType == null) {
+        extracted.push({
+          id: obj.id,
+          name: obj.name,
+          type: obj.type,
+          reqLevel: obj.reqLevel || 1,
+          gemLevel: obj.gemLevel || 0,
+          gemType: obj.gemType || '',
+          desc: obj.descTpl || '',
+          source: 'frontend',
+        });
+      }
+    } catch {
+      // 忽略残缺或非标准片段
+    }
+  }
+
+  // 匹配未加键引号的内联道具常量对象：{id:30503155,name:"宝石琢刻符",...}
+  const inlineItemRe = /\{\s*id\s*:\s*(\d+)\s*,\s*name\s*:\s*"([^"]+)"[^{}]{0,160}\}/g;
+  while ((match = inlineItemRe.exec(bundleText)) !== null) {
+    const id = toPositiveInt(match[1]);
+    const name = match[2].trim();
+    const snippet = match[0];
+    if (!id || EXCLUDED_ITEM_IDS.has(id) || !name) continue;
+    // 排除地图定义（含 monsters / bgImage / region）与装备属性预览卡片（含 stats / skill）
+    if (/\b(?:monsters|bgImage|region|stats)\s*:/.test(snippet)) continue;
+    extracted.push({
+      id,
+      name,
+      source: 'frontend',
+    });
+  }
+
+  return extracted;
+}
+
+/**
+ * 全矩阵共享的游戏物品清单管理服务。
+ * 负责融合内置基准物品、游戏前端静态资源提取、在线协议主动扫描与日常挂机实时沉淀，
+ * 并将结果原子持久化至 data/item-catalog.json。
+ */
+export class ItemCatalog extends EventEmitter {
+  /**
+   * 创建游戏物品清单实例。
+   *
+   * @param {object} [options] 初始化选项
+   * @param {string | null} [options.filePath=null] 持久化 JSON 文件路径（为 null 时仅内存模式）
+   * @param {typeof fetch} [options.fetchImpl=globalThis.fetch] 可注入的 HTTP fetch 实现（方便测试）
+   */
+  constructor({ filePath = null, fetchImpl = globalThis.fetch } = {}) {
+    super();
+    this.filePath = filePath ? path.resolve(filePath) : null;
+    this.fetchImpl = fetchImpl;
+
+    /** @type {Map<string, object>} 主存储表（key 为 `id:${id}` 或 `name:${name}`） */
+    this._entries = new Map();
+    /** @type {Map<number, string>} 物品 ID -> 主表 key 索引 */
+    this._idIndex = new Map();
+    /** @type {Map<string, Set<string>>} 物品名称 -> 主表 key 集合索引 */
+    this._nameIndex = new Map();
+
+    this.lastSyncedAt = null;
+    this.lastSyncSummary = null;
+    this._dirty = false;
+    this._saveTimer = null;
+    this._syncPromise = null;
+    this._sortedCache = null;
+
+    this._loadBuiltinSeeds();
+    this._loadFromDisk();
+  }
+
+  /**
+   * 加载内置基准物品种子数据（全量宝石 + 常用材料/符咒/技能书/残页）。
+   */
+  _loadBuiltinSeeds() {
+    for (const [id, name, gemLevel, gemType, desc] of BUILTIN_GEM_TUPLES) {
+      this._upsertOne({
+        id,
+        name,
+        category: 'gem',
+        type: 3,
+        reqLevel: 1,
+        gemLevel,
+        gemType,
+        desc,
+        source: 'builtin',
+      });
+    }
+    for (const item of BUILTIN_STANDARD_ITEMS) {
+      this._upsertOne({
+        ...item,
+        source: 'builtin',
+      });
+    }
+    this._dirty = false;
+    this._sortedCache = null;
+  }
+
+  /**
+   * 从磁盘持久化文件加载历史采集到的物品清单。
+   */
+  _loadFromDisk() {
+    if (!this.filePath || !fs.existsSync(this.filePath)) return;
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
+      if (raw?.lastSyncedAt) this.lastSyncedAt = raw.lastSyncedAt;
+      if (Array.isArray(raw?.items)) {
+        for (const item of raw.items) {
+          this._upsertOne(item);
+        }
+      }
+      this._dirty = false;
+      this._sortedCache = null;
+    } catch (err) {
+      console.warn('[ItemCatalog] 读取本地物品清单缓存失败，将使用内置基准表:', err.message);
+    }
+  }
+
+  /**
+   * 注册名称反向索引。
+   *
+   * @param {string} name 物品名
+   * @param {string} key 条目主键
+   */
+  _indexName(name, key) {
+    if (!name) return;
+    let set = this._nameIndex.get(name);
+    if (!set) {
+      set = new Set();
+      this._nameIndex.set(name, set);
+    }
+    set.add(key);
+  }
+
+  /**
+   * 移除名称反向索引。
+   *
+   * @param {string} name 物品名
+   * @param {string} key 条目主键
+   */
+  _unindexName(name, key) {
+    const set = this._nameIndex.get(name);
+    if (!set) return;
+    set.delete(key);
+    if (set.size === 0) this._nameIndex.delete(name);
+  }
+
+  /**
+   * 插入或合并单条物品记录。
+   *
+   * @param {object} raw 待合并的物品字段
+   * @param {Set<string> | null} [equipNames=null] 可选的装备名黑名单（用于过滤无类型掉落物）
+   * @returns {boolean} 是否产生了新增或实质字段更新
+   */
+  _upsertOne(raw, equipNames = null) {
+    if (!raw || typeof raw !== 'object') return false;
+    // 明确排除装备模板
+    if (Number(raw.type) === 1 || raw.slotType != null || raw.equipTmpl != null) {
+      return false;
+    }
+
+    const id = toPositiveInt(raw.id ?? raw.itemId);
+    if (id !== null && EXCLUDED_ITEM_IDS.has(id)) return false;
+
+    const name = String(raw.name || '').trim();
+    if (!name || /^物品\s*#\d+$/.test(name)) return false;
+    if (id === null && equipNames && equipNames.has(name)) return false;
+
+    const category = inferItemCategory({ ...raw, id, name });
+    const type = [2, 3, 4].includes(Number(raw.type))
+      ? Number(raw.type)
+      : category === 'consumable' || category === 'pet'
+        ? 2
+        : 3;
+    const reqLevel = Math.max(1, Math.floor(Number(raw.reqLevel) || 1));
+    const gemLevel = Math.max(0, Math.floor(Number(raw.gemLevel) || 0));
+    const gemType = String(raw.gemType || '').trim();
+    const desc = sanitizeDesc(raw.desc ?? raw.descTpl ?? '');
+    const source = String(raw.source || 'game');
+
+    if (id !== null) {
+      const key = `id:${id}`;
+      let existing = this._entries.get(key);
+
+      // 若此前存在同名的无 ID 种子条目（如 `name:珍兽技能书·猛击`），自动升级合并为带真实 ID 的条目
+      const placeholderKey = `name:${name}`;
+      const placeholder = this._entries.get(placeholderKey);
+      if (placeholder) {
+        this._entries.delete(placeholderKey);
+        this._unindexName(placeholder.name, placeholderKey);
+        if (!existing) {
+          existing = placeholder;
+        }
+      }
+
+      if (!existing) {
+        const created = {
+          key,
+          id,
+          name,
+          category,
+          type,
+          reqLevel,
+          gemLevel,
+          gemType,
+          desc,
+          source,
+        };
+        this._entries.set(key, created);
+        this._idIndex.set(id, key);
+        this._indexName(name, key);
+        this._dirty = true;
+        this._sortedCache = null;
+        return true;
+      }
+
+      let changed = existing.key !== key || existing.id !== id;
+      if (existing.name !== name && name) {
+        this._unindexName(existing.name, existing.key);
+        existing.name = name;
+        changed = true;
+      }
+      existing.key = key;
+      existing.id = id;
+      if (category !== 'other' && existing.category !== category) {
+        existing.category = category;
+        changed = true;
+      }
+      if ([2, 3, 4].includes(Number(raw.type)) && existing.type !== Number(raw.type)) {
+        existing.type = Number(raw.type);
+        changed = true;
+      }
+      if (reqLevel > 1 && existing.reqLevel !== reqLevel) {
+        existing.reqLevel = reqLevel;
+        changed = true;
+      }
+      if (gemLevel > 0 && existing.gemLevel !== gemLevel) {
+        existing.gemLevel = gemLevel;
+        changed = true;
+      }
+      if (gemType && existing.gemType !== gemType) {
+        existing.gemType = gemType;
+        changed = true;
+      }
+      if (desc && (!existing.desc || (existing.source === 'builtin' && source !== 'builtin' && existing.desc !== desc))) {
+        existing.desc = desc;
+        changed = true;
+      }
+      if (existing.source === 'builtin' && source !== 'builtin') {
+        existing.source = source;
+        changed = true;
+      }
+
+      this._entries.set(key, existing);
+      this._idIndex.set(id, key);
+      this._indexName(existing.name, key);
+      if (changed) {
+        this._dirty = true;
+        this._sortedCache = null;
+      }
+      return changed;
+    }
+
+    // 无 ID 条目：若同名已有带真实 ID 的条目，则直接跳过，避免重复
+    const knownKeys = this._nameIndex.get(name);
+    if (knownKeys && knownKeys.size > 0) {
+      return false;
+    }
+
+    const key = `name:${name}`;
+    const created = {
+      key,
+      id: null,
+      name,
+      category,
+      type,
+      reqLevel,
+      gemLevel,
+      gemType,
+      desc,
+      source,
+    };
+    this._entries.set(key, created);
+    this._indexName(name, key);
+    this._dirty = true;
+    this._sortedCache = null;
+    return true;
+  }
+
+  /**
+   * 批量写入物品列表并触发防抖持久化。
+   *
+   * @param {Array<object>} items 原始物品记录数组
+   * @param {object} [options] 选项
+   * @param {Set<string> | null} [options.equipNames=null] 装备名称过滤集
+   * @param {boolean} [options.flush=false] 是否立即同步落盘
+   * @returns {number} 本次新增或实质更新的条目数
+   */
+  ingestItems(items, { equipNames = null, flush = false } = {}) {
+    if (!Array.isArray(items) || items.length === 0) return 0;
+    let updatedCount = 0;
+    for (const item of items) {
+      if (this._upsertOne(item, equipNames)) {
+        updatedCount += 1;
+      }
+    }
+    if (updatedCount > 0) {
+      if (flush) this.flushSync();
+      else this._scheduleSave();
+      this.emit('updated', { updatedCount, total: this._entries.size });
+    }
+    return updatedCount;
+  }
+
+  /**
+   * 从角色状态仓库（CharacterStore / ShopStore）中静默提取已知可交易物品模板。
+   *
+   * @param {import('./character-store.mjs').CharacterStore} characterStore 角色仓库
+   * @returns {number} 新增或更新条目数
+   */
+  ingestFromCharacterStore(characterStore) {
+    if (!characterStore) return 0;
+    const candidates = [];
+
+    if (characterStore.gemInfos instanceof Map) {
+      for (const gem of characterStore.gemInfos.values()) {
+        if (gem?.id && gem?.name) {
+          candidates.push({ ...gem, source: 'game' });
+        }
+      }
+    }
+
+    const shopItems = characterStore.shopStore?.items;
+    if (Array.isArray(shopItems)) {
+      for (const offer of shopItems) {
+        if (!offer || Number(offer.type) === 1) continue;
+        const itemId = toPositiveInt(offer.itemId ?? offer.itemTmpl?.id ?? offer.id);
+        const tmpl = offer.itemTmpl || offer;
+        if (itemId && tmpl?.name) {
+          candidates.push({
+            id: itemId,
+            name: tmpl.name,
+            type: offer.type ?? tmpl.type ?? 2,
+            reqLevel: tmpl.reqLevel ?? offer.reqLevel ?? 1,
+            desc: tmpl.descTpl ?? offer.descTpl ?? '',
+            source: 'game',
+          });
+        }
+      }
+    }
+
+    for (const list of [characterStore.bagItems, characterStore.warehouseItems]) {
+      if (!Array.isArray(list)) continue;
+      for (const entry of list) {
+        const tmpl = entry?.itemTmpl;
+        const itemId = toPositiveInt(entry?.itemId ?? tmpl?.id);
+        if (itemId && tmpl?.name) {
+          candidates.push({
+            ...tmpl,
+            id: itemId,
+            source: 'game',
+          });
+        }
+      }
+    }
+
+    return this.ingestItems(candidates);
+  }
+
+  /**
+   * 从服务端推送的协议数据包中实时采集物品模板（支持药品、珍兽技能书、商会列表与抽奖奖池）。
+   *
+   * @param {object} packet 服务端协议包
+   * @param {import('./character-store.mjs').CharacterStore} [characterStore] 关联的角色仓库（用于排除掉落装备名）
+   * @returns {number} 新增或更新条目数
+   */
+  ingestFromPacket(packet, characterStore = null) {
+    if (!packet || typeof packet.type !== 'string') return 0;
+    const { type, success, data } = packet;
+    if (success === false || !data) return 0;
+
+    const candidates = [];
+
+    if (type === 'ENTER_GAME_RESPONSE' || type === 'ROLE_SYNC_RESPONSE' || type === 'INVENTORY_UPDATED') {
+      if (characterStore) {
+        return this.ingestFromCharacterStore(characterStore);
+      }
+    }
+
+    if (type === 'GET_POTION_LIST_RESPONSE' && Array.isArray(data)) {
+      for (const tmpl of data) {
+        if (tmpl?.id && tmpl?.name) {
+          candidates.push({ ...tmpl, category: 'consumable', type: tmpl.type || 2, source: 'game' });
+        }
+      }
+    }
+
+    if (type === 'PET_RESPONSE' && Array.isArray(data?.state?.books)) {
+      for (const book of data.state.books) {
+        const itemId = toPositiveInt(book?.itemId ?? book?.id);
+        const skillName = String(book?.skill || '').trim();
+        const name = String(book?.name || (skillName ? `珍兽技能书·${skillName}` : '')).trim();
+        if (itemId && name) {
+          candidates.push({
+            id: itemId,
+            name,
+            category: 'pet',
+            type: 2,
+            reqLevel: 1,
+            desc: skillName ? `珍兽领悟技能「${skillName}」` : '',
+            source: 'game',
+          });
+        }
+      }
+    }
+
+    if ((type === 'ONLINE_LOTTERY_STATE' || type === 'ONLINE_LOTTERY_RESPONSE') && data?.pool) {
+      const poolItems = data.pool.items || data.pool.rewards || [];
+      if (Array.isArray(poolItems)) {
+        for (const item of poolItems) {
+          const tmpl = item?.itemTmpl || item;
+          const itemId = toPositiveInt(item?.itemId ?? tmpl?.id);
+          if (tmpl?.name && Number(tmpl?.type) !== 1 && tmpl?.slotType == null) {
+            candidates.push({
+              ...tmpl,
+              id: itemId,
+              source: 'game',
+            });
+          }
+        }
+      }
+    }
+
+    if (type === 'MARKET_RESPONSE') {
+      const assets = [];
+      if (Array.isArray(data.assets)) assets.push(...data.assets);
+      if (Array.isArray(data.items)) {
+        for (const row of data.items) {
+          if (Array.isArray(row?.assets)) assets.push(...row.assets);
+        }
+      }
+      if (Array.isArray(data.listings)) {
+        for (const row of data.listings) {
+          if (Array.isArray(row?.assets)) assets.push(...row.assets);
+        }
+      }
+      if (Array.isArray(data.claims)) {
+        for (const claim of data.claims) {
+          if (Array.isArray(claim?.assets)) assets.push(...claim.assets);
+        }
+      }
+      if (Array.isArray(data.records)) {
+        for (const rec of data.records) {
+          if (Array.isArray(rec?.details?.give)) assets.push(...rec.details.give);
+        }
+      }
+      for (const asset of assets) {
+        if (asset?.kind !== 'BAG') continue;
+        const tmpl = asset.display?.itemTmpl;
+        const itemId = toPositiveInt(asset.bag?.itemId ?? tmpl?.id);
+        const name = String(tmpl?.name || asset.display?.itemName || '').trim();
+        if (name) {
+          candidates.push({
+            ...(tmpl || {}),
+            id: itemId,
+            name,
+            source: 'market',
+          });
+        }
+      }
+    }
+
+    if (type === 'GET_MONSTER_TMPL_RESPONSE' && Array.isArray(data)) {
+      const equipNames = new Set();
+      if (characterStore?.allEquipTemplates instanceof Map) {
+        for (const eq of characterStore.allEquipTemplates.values()) {
+          if (eq?.name) equipNames.add(String(eq.name).trim());
+        }
+      }
+      for (const entry of data) {
+        const drops = entry?.template?.drops;
+        if (!Array.isArray(drops)) continue;
+        for (const drop of drops) {
+          const itemId = toPositiveInt(drop?.itemId ?? drop?.id);
+          const name = String(drop?.name || '').trim();
+          if (!name || equipNames.has(name)) continue;
+          candidates.push({
+            id: itemId,
+            name,
+            desc: entry.template?.name ? `怪物「${entry.template.name}」可能掉落` : '',
+            source: 'game',
+          });
+        }
+      }
+      return this.ingestItems(candidates, { equipNames });
+    }
+
+    return this.ingestItems(candidates);
+  }
+
+  /**
+   * 从游戏前端站点拉取最新主脚本 bundle 并解析内嵌物品模板。
+   *
+   * @param {string} [serverUrl=DEFAULT_GAME_SERVER_URL] 游戏站点根地址
+   * @returns {Promise<{ fetched: boolean, extractedCount: number, updatedCount: number, error?: string }>} 拉取结果
+   */
+  async syncFromGameFrontend(serverUrl = DEFAULT_GAME_SERVER_URL) {
+    if (typeof this.fetchImpl !== 'function') {
+      return { fetched: false, extractedCount: 0, updatedCount: 0, error: '当前环境不支持 fetch' };
+    }
+    let origin;
+    try {
+      origin = new URL(serverUrl || DEFAULT_GAME_SERVER_URL).origin;
+    } catch {
+      origin = DEFAULT_GAME_SERVER_URL;
+    }
+
+    try {
+      const htmlRes = await this.fetchImpl(`${origin}/`, {
+        headers: { 'User-Agent': CHROME_USER_AGENT },
+        signal: AbortSignal.timeout(FRONTEND_FETCH_TIMEOUT_MS),
+      });
+      if (!htmlRes.ok) {
+        return {
+          fetched: false,
+          extractedCount: 0,
+          updatedCount: 0,
+          error: `访问游戏前端首页返回 HTTP ${htmlRes.status}`,
+        };
+      }
+      const html = await htmlRes.text();
+      const scriptMatch = html.match(/<script[^>]+src=["'](\/assets\/index-[^"']+\.js)["']/i);
+      if (!scriptMatch) {
+        return {
+          fetched: false,
+          extractedCount: 0,
+          updatedCount: 0,
+          error: '未在游戏首页定位到主资源 bundle',
+        };
+      }
+
+      const bundleUrl = new URL(scriptMatch[1], origin).toString();
+      const jsRes = await this.fetchImpl(bundleUrl, {
+        headers: { 'User-Agent': CHROME_USER_AGENT },
+        signal: AbortSignal.timeout(FRONTEND_FETCH_TIMEOUT_MS),
+      });
+      if (!jsRes.ok) {
+        return {
+          fetched: false,
+          extractedCount: 0,
+          updatedCount: 0,
+          error: `拉取游戏前端脚本返回 HTTP ${jsRes.status}`,
+        };
+      }
+
+      const bundleText = await jsRes.text();
+      const items = extractItemsFromFrontendBundle(bundleText);
+      const updatedCount = this.ingestItems(items);
+      return {
+        fetched: true,
+        extractedCount: items.length,
+        updatedCount,
+      };
+    } catch (err) {
+      return {
+        fetched: false,
+        extractedCount: 0,
+        updatedCount: 0,
+        error: err?.message || '拉取游戏前端静态资源失败',
+      };
+    }
+  }
+
+  /**
+   * 通过单个在线账号发送安全只读查询（药品、珍兽书、商会分类在售列表）补充真实服务端模板。
+   *
+   * @param {import('./account-session.mjs').AccountSession} session 在线账号会话
+   * @returns {Promise<{ queried: boolean, updatedCount: number }>} 协议扫描结果
+   */
+  async _queryOnlineSession(session) {
+    if (!session || session.connectionState !== 'online' || !session.gameClient?.isConnected) {
+      return { queried: false, updatedCount: 0 };
+    }
+    const beforeTotal = this._entries.size;
+    const client = session.gameClient;
+    const store = session.characterStore;
+
+    /**
+     * 发送带独立 requestId 的只读指令并等待匹配响应（与挂机主循环完全隔离）。
+     */
+    const requestById = (type, responseType, payload) =>
+      new Promise((resolve) => {
+        if (!client.isConnected) return resolve(null);
+        const requestId = `catalog_${crypto.randomUUID()}`;
+        let settled = false;
+        const cleanup = () => {
+          settled = true;
+          clearTimeout(timer);
+          client.off('packet', onPacket);
+        };
+        const onPacket = (pkt) => {
+          if (settled || pkt?.type !== responseType) return;
+          if (pkt.data?.requestId === requestId || pkt.requestId === requestId) {
+            cleanup();
+            this.ingestFromPacket(pkt, store);
+            resolve(pkt);
+          }
+        };
+        const timer = setTimeout(() => {
+          if (!settled) {
+            cleanup();
+            resolve(null);
+          }
+        }, PROTOCOL_QUERY_TIMEOUT_MS);
+        timer.unref?.();
+        client.on('packet', onPacket);
+        if (!client.send(type, { ...payload, requestId })) {
+          cleanup();
+          resolve(null);
+        }
+      });
+
+    // 1. 仅当药品缓存为空且挂机未在等待 GET_POTION_LIST 时请求一次药品表
+    const cachedPotions = session.bridge?.cache?.potions;
+    if (Array.isArray(cachedPotions) && cachedPotions.length > 0) {
+      this.ingestFromPacket({ type: 'GET_POTION_LIST_RESPONSE', success: true, data: cachedPotions }, store);
+    } else if (session.bridge?.waiter?.type !== 'GET_POTION_LIST') {
+      await new Promise((resolve) => {
+        let settled = false;
+        const cleanup = () => {
+          settled = true;
+          clearTimeout(timer);
+          client.off('packet', onPacket);
+        };
+        const onPacket = (pkt) => {
+          if (!settled && pkt?.type === 'GET_POTION_LIST_RESPONSE') {
+            cleanup();
+            this.ingestFromPacket(pkt, store);
+            resolve(pkt);
+          }
+        };
+        const timer = setTimeout(() => {
+          if (!settled) {
+            cleanup();
+            resolve(null);
+          }
+        }, PROTOCOL_QUERY_TIMEOUT_MS);
+        timer.unref?.();
+        client.on('packet', onPacket);
+        if (!client.send('GET_POTION_LIST', {})) {
+          cleanup();
+          resolve(null);
+        }
+      });
+    }
+
+    // 2. 拉取珍兽技能书字典（PET_COMMAND list）
+    await requestById('PET_COMMAND', 'PET_RESPONSE', { action: 'list', petId: '' });
+
+    // 3. 扫描商会各分类首页最新挂单，提取玩家在售商品的完整官方 itemTmpl
+    const marketQueries = [
+      { category: 'material', subcategory: '' },
+      { category: 'consumable', subcategory: '' },
+      { category: 'pet', subcategory: 'egg' },
+      { category: 'pet', subcategory: 'book' },
+      { category: 'pet', subcategory: 'supply' },
+      { category: 'other', subcategory: '' },
+    ];
+    for (const q of marketQueries) {
+      if (!client.isConnected) break;
+      await requestById('MARKET_COMMAND', 'MARKET_RESPONSE', {
+        action: 'list',
+        mode: 'SALE',
+        category: q.category,
+        subcategory: q.subcategory,
+        keyword: '',
+        currency: 0,
+        sort: 'newest',
+        suitable: false,
+        page: 1,
+      });
+    }
+
+    return {
+      queried: true,
+      updatedCount: Math.max(0, this._entries.size - beforeTotal),
+    };
+  }
+
+  /**
+   * 执行一次全渠道物品清单拉取同步（前端静态表 + 所有账号内存仓库 + 在线协议扫描），并立即落盘。
+   * 并发调用会自动复用同一个进行中的 Promise。
+   *
+   * @param {object} [options] 同步上下文
+   * @param {Array<import('./account-session.mjs').AccountSession>} [options.sessions=[]] 当前全部账号会话
+   * @param {string} [options.accountId] 优先指定用于协议查询的在线账号 ID
+   * @param {string} [options.serverUrl] 游戏服务端 URL
+   * @param {boolean} [options.skipFrontend=false] 是否跳过拉取游戏前端静态 bundle
+   * @returns {Promise<object>} 同步结果摘要与最新完整物品清单快照
+   */
+  async sync({
+    sessions = [],
+    accountId = '',
+    serverUrl = '',
+    skipFrontend = false,
+  } = {}) {
+    if (this._syncPromise) {
+      return this._syncPromise;
+    }
+
+    this._syncPromise = (async () => {
+      const beforeCount = this._entries.size;
+      const sessionList = Array.isArray(sessions) ? sessions : [];
+
+      // 1. 先聚合所有会话内存中已有的商店、宝石、背包、仓库与药品缓存
+      for (const s of sessionList) {
+        if (s?.characterStore) {
+          this.ingestFromCharacterStore(s.characterStore);
+        }
+        const potions = s?.bridge?.cache?.potions;
+        if (Array.isArray(potions) && potions.length > 0) {
+          this.ingestFromPacket(
+            { type: 'GET_POTION_LIST_RESPONSE', success: true, data: potions },
+            s.characterStore,
+          );
+        }
+      }
+
+      // 2. 挑选目标在线会话与游戏服地址
+      const preferredOnline =
+        (accountId &&
+          sessionList.find(
+            (s) => s.config?.id === accountId && s.connectionState === 'online' && s.gameClient?.isConnected,
+          )) ||
+        sessionList.find((s) => s.connectionState === 'online' && s.gameClient?.isConnected) ||
+        null;
+
+      const resolvedServerUrl =
+        serverUrl ||
+        preferredOnline?.config?.serverUrl ||
+        sessionList[0]?.config?.serverUrl ||
+        DEFAULT_GAME_SERVER_URL;
+
+      // 3. 从游戏前端静态 bundle 提取全量内嵌模板
+      let frontendResult = { fetched: false, extractedCount: 0, updatedCount: 0 };
+      if (!skipFrontend) {
+        frontendResult = await this.syncFromGameFrontend(resolvedServerUrl);
+      }
+
+      // 4. 若存在在线账号，执行无损只读协议扫描
+      let onlineResult = { queried: false, updatedCount: 0 };
+      if (preferredOnline) {
+        onlineResult = await this._queryOnlineSession(preferredOnline);
+      }
+
+      this.lastSyncedAt = Date.now();
+      this._dirty = true;
+      this.flushSync();
+
+      const addedCount = Math.max(0, this._entries.size - beforeCount);
+      this.lastSyncSummary = {
+        syncedAt: this.lastSyncedAt,
+        addedCount,
+        totalCount: this._entries.size,
+        onlineQueried: onlineResult.queried,
+        onlineAccountLabel: preferredOnline?.config?.label || preferredOnline?.characterStore?.role?.nickname || '',
+        frontendFetched: frontendResult.fetched,
+        frontendError: frontendResult.error || '',
+      };
+
+      return {
+        ok: true,
+        summary: this.lastSyncSummary,
+        ...this.getSnapshot(),
+      };
+    })();
+
+    try {
+      return await this._syncPromise;
+    } finally {
+      this._syncPromise = null;
+    }
+  }
+
+  /**
+   * 获取按分类与等级/ID 稳定排序后的完整物品列表副本。
+   *
+   * @returns {Array<object>} 排序后的物品数组
+   */
+  getItems() {
+    if (this._sortedCache) {
+      return this._sortedCache;
+    }
+    const categoryOrder = {
+      material: 1,
+      consumable: 2,
+      pet: 3,
+      fragment: 4,
+      gem: 5,
+      other: 6,
+    };
+    const sorted = Array.from(this._entries.values()).sort((a, b) => {
+      const catDiff = (categoryOrder[a.category] || 99) - (categoryOrder[b.category] || 99);
+      if (catDiff !== 0) return catDiff;
+      if (a.category === 'gem' && b.category === 'gem') {
+        if (a.gemLevel !== b.gemLevel) return a.gemLevel - b.gemLevel;
+        if (a.id != null && b.id != null && a.id !== b.id) return a.id - b.id;
+      }
+      if (a.id != null && b.id == null) return -1;
+      if (a.id == null && b.id != null) return 1;
+      if (a.id != null && b.id != null && a.id !== b.id) return a.id - b.id;
+      return a.name.localeCompare(b.name, 'zh-CN');
+    });
+    this._sortedCache = sorted;
+    return sorted;
+  }
+
+  /**
+   * 构造供 REST API 返回的完整目录快照与分类统计。
+   *
+   * @returns {{ items: Array<object>, categories: Array<object>, totalCount: number, lastSyncedAt: number | null }} 目录快照
+   */
+  getSnapshot() {
+    const items = this.getItems();
+    const counts = {};
+    for (const cat of ITEM_CATALOG_CATEGORIES) counts[cat.key] = 0;
+    for (const item of items) {
+      counts[item.category] = (counts[item.category] || 0) + 1;
+    }
+    return {
+      items,
+      categories: ITEM_CATALOG_CATEGORIES.map((c) => ({
+        ...c,
+        count: counts[c.key] || 0,
+      })),
+      totalCount: items.length,
+      lastSyncedAt: this.lastSyncedAt,
+    };
+  }
+
+  /**
+   * 安排一次防抖异步落盘。
+   */
+  _scheduleSave() {
+    if (!this.filePath || this._saveTimer) return;
+    this._saveTimer = setTimeout(() => {
+      this._saveTimer = null;
+      this.flushSync();
+    }, SAVE_DEBOUNCE_MS);
+    this._saveTimer.unref?.();
+  }
+
+  /**
+   * 立即将当前物品清单原子写入磁盘。
+   */
+  flushSync() {
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer);
+      this._saveTimer = null;
+    }
+    if (!this.filePath || !this._dirty) return;
+    try {
+      const dir = path.dirname(this.filePath);
+      fs.mkdirSync(dir, { recursive: true });
+      // 仅持久化动态学习到或已补充服务端属性的条目，内置纯净未变条目启动时由种子自动恢复，减小磁盘文件体积
+      const persistedItems = Array.from(this._entries.values()).filter(
+        (entry) => entry.source !== 'builtin',
+      );
+      const payload = JSON.stringify(
+        {
+          version: 1,
+          lastSyncedAt: this.lastSyncedAt,
+          items: persistedItems,
+        },
+        null,
+        2,
+      );
+      const tmpPath = `${this.filePath}.${process.pid}.tmp`;
+      fs.writeFileSync(tmpPath, payload, 'utf8');
+      fs.renameSync(tmpPath, this.filePath);
+      this._dirty = false;
+    } catch (err) {
+      console.error('[ItemCatalog] 保存物品清单失败:', err.message);
+    }
+  }
+}

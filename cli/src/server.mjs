@@ -1515,6 +1515,34 @@ export class ControlServer {
       return;
     }
 
+    // GET /api/item-catalog（获取全矩阵共享的游戏物品清单与分类统计）
+    if (method === 'GET' && pathname === '/api/item-catalog') {
+      sendJson(res, 200, this.accountManager.getItemCatalog());
+      return;
+    }
+
+    // POST /api/item-catalog/sync（主动从游戏前端与在线账号拉取同步最新物品清单）
+    if (method === 'POST' && pathname === '/api/item-catalog/sync') {
+      const body = await readOptionalJsonBody(req);
+      const result = await this.accountManager.syncItemCatalog({
+        accountId: typeof body?.accountId === 'string' ? body.accountId.trim() : '',
+        serverUrl: typeof body?.serverUrl === 'string' ? body.serverUrl.trim() : '',
+        skipFrontend: Boolean(body?.skipFrontend),
+      });
+      for (const client of this.clients) {
+        if (client.ws.readyState === 1) {
+          this._sendTagged(client.ws, {
+            type: 'ITEM_CATALOG_UPDATED',
+            totalCount: result.totalCount,
+            lastSyncedAt: result.lastSyncedAt,
+            summary: result.summary,
+          });
+        }
+      }
+      sendJson(res, 200, result);
+      return;
+    }
+
     // GET /api/accounts
     if (method === 'GET' && pathname === '/api/accounts') {
       sendJson(res, 200, { accounts: this.accountManager.listSummaries(), seq: this._stateSeq });
