@@ -282,3 +282,23 @@ export function transferMatrixYuanbao(payload) {
     body: JSON.stringify(payload),
   });
 }
+
+/**
+ * 获取全矩阵共享的游戏物品清单与分类计数。
+ * @returns {Promise<{ items: Array<object>, categories: Array<object>, totalCount: number, lastSyncedAt: number|null }>}
+ */
+export function fetchItemCatalog() {
+  return request('/api/item-catalog');
+}
+
+/**
+ * 主动触发后端从游戏前端静态资源与在线账号拉取同步最新物品清单。
+ * @param {{ accountId?: string, serverUrl?: string, skipFrontend?: boolean }} [payload] 同步选项
+ * @returns {Promise<{ ok: boolean, summary: object, items: Array<object>, categories: Array<object>, totalCount: number, lastSyncedAt: number|null }>}
+ */
+export function syncItemCatalog(payload = {}) {
+  return request('/api/item-catalog/sync', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}

@@ -308,6 +308,70 @@ input[role="switch"]:checked::before {
   background: #161104 !important;
 }
 
+/* 商会上架扩容与全量选品组合控件增强 */
+.trade-layout {
+  grid-template-columns: minmax(210px, 236px) minmax(0, 1fr) !important;
+  align-items: start;
+}
+
+.trade-rule-tabs {
+  max-height: 440px !important;
+  overflow-y: auto !important;
+  border-right: 0 !important;
+  border: 1px solid var(--divider) !important;
+}
+
+.trade-sidebar-actions {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  gap: 6px !important;
+  margin-top: 8px !important;
+}
+
+.trade-sidebar-actions .btn {
+  flex: 1 1 auto;
+  justify-content: center;
+  font-size: 12px !important;
+  padding: 0 10px !important;
+}
+
+.trade-cap-hint {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--text-3);
+  line-height: 1.4;
+}
+
+.trade-item-combo-field {
+  display: grid !important;
+  gap: 6px !important;
+}
+
+.trade-item-combo-control {
+  display: flex !important;
+  align-items: center !important;
+  gap: 8px !important;
+  max-width: none !important;
+  width: 100% !important;
+}
+
+.trade-item-combo-control .control-input {
+  flex: 1 1 auto !important;
+  min-width: 0 !important;
+  max-width: none !important;
+}
+
+.trade-pick-btn {
+  flex: 0 0 auto !important;
+  white-space: nowrap !important;
+  padding: 0 10px !important;
+  font-size: 12px !important;
+}
+
+.trade-rule .control-select[data-trade-field="item"] {
+  max-width: none !important;
+}
+
 /* 优雅细滚动条 */
 ::-webkit-scrollbar {
   width: 6px;

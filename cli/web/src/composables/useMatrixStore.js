@@ -13,15 +13,18 @@ import {
   exportAccountData,
   exportMatrixBundle,
   fetchAccounts,
+  fetchItemCatalog,
   importAccountData,
   importMatrixBundle,
   sendAccountAction,
   startAccountTakeover,
+  syncItemCatalog,
   transferMatrixYuanbao,
   updateAccount,
 } from '../services/api.js';
 import { MatrixWsClient } from '../services/ws-client.js';
 import { RemoteControllerProxy } from '../bridge/remote-controller.js';
+import { setSharedItemCatalog } from '../bridge/trade-panel-patch.js';
 import { createTakeoverWindowManager } from '../utils/takeover-window.js';
 
 const SELECTED_STORAGE_KEY = 'tl-matrix:selected-account-id';
@@ -39,6 +42,9 @@ export function useMatrixStore(options = {}) {
   const nowTick = ref(Date.now());
   const busyMap = ref({});
   const batchBusy = ref(false);
+  const catalogItems = ref([]);
+  const catalogSyncedAt = ref(null);
+  const syncingCatalog = ref(false);
   /** 服务端状态单调版本号，用于丢弃慢速隧道上滞后到达的旧 ACCOUNTS_SNAPSHOT */
   let lastAccountsSeq = 0;
   /** WebSocket SCRIPT_UPDATED 广播回调集合 */
@@ -203,6 +209,8 @@ export function useMatrixStore(options = {}) {
             // 忽略单个监听者异常，避免中断 WebSocket 消息循环
           }
         }
+      } else if (msg.type === 'ITEM_CATALOG_UPDATED') {
+        void refreshItemCatalog({ silent: true });
       }
     },
   });
@@ -626,10 +634,72 @@ export function useMatrixStore(options = {}) {
     return res;
   }
 
+  /**
+   * 拉取本地已聚合的游戏物品清单并同步至内嵌商会面板。
+   * @param {{ silent?: boolean }} [opts] 是否静默容错
+   */
+  async function refreshItemCatalog(opts = {}) {
+    try {
+      const res = await fetchItemCatalog();
+      if (Array.isArray(res?.items)) {
+        catalogItems.value = res.items;
+        catalogSyncedAt.value = res.lastSyncedAt ?? null;
+        setSharedItemCatalog(res.items);
+        if (controllerProxy.panel?.section === 'trade') {
+          controllerProxy.paint();
+        }
+      }
+      return res;
+    } catch (err) {
+      if (!opts.silent) {
+        message.error(`读取游戏物品清单失败：${err.message}`);
+      }
+      return null;
+    }
+  }
+
+  /**
+   * 主动从游戏前端资源与在线角色协议同步最新游戏物品清单。
+   * @param {string} [preferredAccountId=''] 优先使用的在线账号 ID
+   */
+  async function handleSyncItemCatalog(preferredAccountId = '') {
+    syncingCatalog.value = true;
+    try {
+      const res = await syncItemCatalog({
+        accountId: preferredAccountId || selectedAccountId.value || '',
+      });
+      if (Array.isArray(res?.items)) {
+        catalogItems.value = res.items;
+        catalogSyncedAt.value = res.lastSyncedAt ?? Date.now();
+        setSharedItemCatalog(res.items);
+        if (controllerProxy.panel?.section === 'trade') {
+          controllerProxy.paint();
+        }
+      }
+      const added = Number(res?.summary?.addedCount) || 0;
+      const total = Number(res?.totalCount ?? catalogItems.value.length);
+      const onlineNote = res?.summary?.onlineQueried
+        ? `（已扫描在线角色「${res.summary.onlineAccountLabel || '在线号'}」与商会商品）`
+        : '（已提取前端静态库，连接任一账号上线可同步更多服务端道具）';
+      message.success(
+        added > 0
+          ? `物品清单同步完成：新增 ${added} 项，共收录 ${total} 项${onlineNote}`
+          : `物品清单已是最新，共收录 ${total} 项${onlineNote}`,
+      );
+      return res;
+    } catch (err) {
+      message.error(`拉取游戏物品清单失败：${err.message}`);
+      throw err;
+    } finally {
+      syncingCatalog.value = false;
+    }
+  }
+
   let clockTimer = null;
 
   onMounted(() => {
     refreshAccounts({ silent: true });
+    void refreshItemCatalog({ silent: true });
     wsClient.connect();
     clockTimer = setInterval(() => {
       nowTick.value = Date.now();
@@ -654,11 +724,16 @@ export function useMatrixStore(options = {}) {
     busyMap,
     batchBusy,
     matrixMetrics,
+    catalogItems,
+    catalogSyncedAt,
+    syncingCatalog,
     wsClient,
     controllerProxy,
     onScriptUpdated,
     selectAccount,
     refreshAccounts,
+    refreshItemCatalog,
+    handleSyncItemCatalog,
     handleCreateAccount,
     handleUpdateAccount,
     handleDeleteAccount,

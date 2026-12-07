@@ -19,6 +19,7 @@ import AccountFormModal from './components/AccountFormModal.vue';
 import CloneConfigModal from './components/CloneConfigModal.vue';
 import MatrixBackupModal from './components/MatrixBackupModal.vue';
 import ScriptUpdateModal from './components/ScriptUpdateModal.vue';
+import TradeCatalogModal from './components/TradeCatalogModal.vue';
 import YuanbaoTransferModal from './components/YuanbaoTransferModal.vue';
 
 /** Ant Design Vue 暗黑鎏金主题配置（显式指定亮金实心底深色文字与深底选中亮金文字，确保高对比度） */
@@ -76,10 +77,14 @@ const {
   busyMap,
   batchBusy,
   matrixMetrics,
+  catalogItems,
+  catalogSyncedAt,
+  syncingCatalog,
   controllerProxy,
   onScriptUpdated,
   selectAccount,
   refreshAccounts,
+  handleSyncItemCatalog,
   handleCreateAccount,
   handleUpdateAccount,
   handleDeleteAccount,
@@ -100,6 +105,8 @@ const sidebarFilter = ref('all');
 const backupModalOpen = ref(false);
 const scriptModalOpen = ref(false);
 const transferModalOpen = ref(false);
+const tradeCatalogModalOpen = ref(false);
+const tradeCatalogInitialTab = ref('catalog');
 
 /**
  * 开页自动检测到新版本时，展示一次暗黑鎏金风格的非模态轻提示。
@@ -256,6 +263,11 @@ function openTransferYuanbaoModal() {
   transferModalOpen.value = true;
 }
 
+function openTradeCatalogModal(initialTab = 'catalog') {
+  tradeCatalogInitialTab.value = typeof initialTab === 'string' ? initialTab : 'catalog';
+  tradeCatalogModalOpen.value = true;
+}
+
 async function handleAccountFormSubmit(event) {
   accountModalSubmitting.value = true;
   try {
@@ -332,6 +344,7 @@ async function handleCloneSubmit(payload) {
           @edit="openEditModal"
           @open-create="openCreateModal"
           @open-clone="openCloneModal"
+          @open-trade-catalog="openTradeCatalogModal"
           @export-account="handleExportSingleAccount"
           @import-account-file="handleImportSingleAccountFile"
         />
@@ -370,6 +383,17 @@ async function handleCloneSubmit(payload) {
         v-model:open="transferModalOpen"
         :accounts="accounts"
         :executor="handleTransferYuanbao"
+      />
+
+      <TradeCatalogModal
+        v-model:open="tradeCatalogModalOpen"
+        :initial-tab="tradeCatalogInitialTab"
+        :account="selectedAccount"
+        :controller-proxy="controllerProxy"
+        :catalog-items="catalogItems"
+        :catalog-synced-at="catalogSyncedAt"
+        :syncing-catalog="syncingCatalog"
+        :on-sync-catalog="handleSyncItemCatalog"
       />
     </div>
   </a-config-provider>

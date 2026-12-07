@@ -17,6 +17,7 @@ import {
   KeyRound,
   Layers,
   Loader2,
+  PackageSearch,
   Pause,
   Play,
   Plus,
@@ -33,6 +34,10 @@ import {
 } from 'lucide-vue-next';
 import { CONNECTION_STATE_META } from '../constants/matrix.js';
 import { TL_PANEL_EMBED_CSS } from '../bridge/panel-embed.css.js';
+import {
+  bindPanelTradeCatalogTrigger,
+  installTradePanelEnhancements,
+} from '../bridge/trade-panel-patch.js';
 import { loadTlVendorBundle } from '../services/vendor-loader.js';
 import { formatDuration, formatSectName, formatServerHost } from '../utils/format.js';
 
@@ -67,6 +72,7 @@ const emit = defineEmits([
   'edit',
   'open-create',
   'open-clone',
+  'open-trade-catalog',
   'export-account',
   'import-account-file',
 ]);
@@ -146,9 +152,11 @@ function mountEmbeddedTlPanel(core) {
   if (!mountHostRef.value || panelInstance) return;
 
   ensureDarkPanelThemePreference();
+  installTradePanelEnhancements(core);
 
   const panel = new core.TLPanel.Panel(props.controllerProxy);
   panelInstance = panel;
+  bindPanelTradeCatalogTrigger(panel, (tab) => emit('open-trade-catalog', tab));
 
   // 1. 强制暗色属性并将宿主节点移入主舞台容器
   panel.host.setAttribute('data-theme', 'dark');
@@ -384,6 +392,16 @@ onBeforeUnmount(() => {
           <Power :size="13" />
           <span>立即连接</span>
         </a-button>
+
+        <a-tooltip title="从全量游戏物品清单盲选或以自定义列表方式批量配置商会上架（支持最多 200 条）">
+          <a-button
+            size="small"
+            @click="emit('open-trade-catalog', 'catalog')"
+          >
+            <PackageSearch :size="13" />
+            <span>商会上架清单</span>
+          </a-button>
+        </a-tooltip>
 
         <a-tooltip :title="accountCount < 2 ? '至少需要 2 个账号才能克隆策略' : '以当前账号为模板批量克隆策略'">
           <a-button
