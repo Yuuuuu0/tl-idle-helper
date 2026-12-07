@@ -249,13 +249,21 @@ const sectPresetOptions = computed(() => {
   }));
 });
 
-const canExecute = computed(() => {
-  if (executing.value || loadingPreview.value) return false;
-  if (!preview.value?.onlineReady) return false;
-  if (preview.value?.inRestrictedMap) return false;
-  if (formConfig.value.enabledFamilies.length === 0) return false;
-  return liveSummary.value.totalReady > 0;
+const disabledReason = computed(() => {
+  if (executing.value) return '正在执行宝石合成…';
+  if (loadingPreview.value) return '正在读取背包数据…';
+  if (!preview.value?.onlineReady) return '当前账号未在线或角色数据尚未同步';
+  if (preview.value?.inRestrictedMap) return '当前位于副本/试炼/活动地图中，请返回主城或野外后再合成';
+  if (formConfig.value.enabledFamilies.length === 0) return '请先至少勾选一种要合成的宝石';
+  if (liveSummary.value.totalReady <= 0) {
+    return formConfig.value.avoidMixBound
+      ? '已勾选系列中暂无可配对的 3 级及以上宝石（可检查是否开启了“不混搭绑定与非绑定宝石”）'
+      : '已勾选系列中暂无可配对的 3 级及以上宝石';
+  }
+  return '';
 });
+
+const canExecute = computed(() => !disabledReason.value);
 
 /** 执行结果的展示辅助数据 */
 const resultMeta = computed(() => {
@@ -870,16 +878,18 @@ function handleClose() {
             <a-button :loading="savingConfig" :disabled="executing" @click="handleSaveConfig">
               保存勾选
             </a-button>
-            <a-button
-              type="primary"
-              :loading="executing"
-              :disabled="!canExecute"
-              @click="handleExecute"
-            >
-              <Loader2 v-if="executing" :size="14" class="icon-spin" />
-              <Wand2 v-else :size="14" />
-              <span>{{ executing ? '正在链式合成…' : '一键最优合成' }}</span>
-            </a-button>
+            <a-tooltip :title="disabledReason">
+              <a-button
+                type="primary"
+                :loading="executing"
+                :disabled="!canExecute"
+                @click="handleExecute"
+              >
+                <Loader2 v-if="executing" :size="14" class="icon-spin" />
+                <Wand2 v-else :size="14" />
+                <span>{{ executing ? '正在链式合成…' : '一键最优合成' }}</span>
+              </a-button>
+            </a-tooltip>
           </div>
         </section>
       </div>

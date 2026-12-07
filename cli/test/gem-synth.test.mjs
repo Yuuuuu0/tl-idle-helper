@@ -9,6 +9,7 @@ import { AccountManager } from '../src/account-manager.mjs';
 import {
   HIGH_SYNTH_CHARM_ID,
   LOW_SYNTH_CHARM_ID,
+  buildGemSynthPreview,
   getOptimalStepPlan,
   normalizeGemSynthConfig,
   selectNextSynthCandidate,
@@ -599,5 +600,26 @@ describe('背包高阶宝石一键最优合成：端到端协议与 REST API 测
       manager.shutdown();
       await mock.close();
     }
+  });
+
+  it('秦皇地宫一层/二层（20054/20055）不误判为受限副本，新三环（20100）仍受保护', () => {
+    const makeFakeSession = (mapId) => ({
+      config: { id: 'acc_map_test', label: '测试号' },
+      connectionState: 'online',
+      _disposed: false,
+      gameClient: { isConnected: true },
+      characterStore: {
+        role: { id: 1, nickname: '测试', sect: 9, level: 90, mapId, yuanbao: 1000, money: 1000 },
+        bagItems: [],
+        gemInfos: GEM_TEMPLATES,
+        maps: [{ id: 4, name: '洛阳', mapType: 1, reqLevel: 1, npcs: [{ id: 'npc_gem_merchant' }] }],
+      },
+      shopStore: { items: [] },
+      getGemSynthConfig: () => null,
+    });
+
+    assert.equal(buildGemSynthPreview(makeFakeSession(20054)).inRestrictedMap, false);
+    assert.equal(buildGemSynthPreview(makeFakeSession(20055)).inRestrictedMap, false);
+    assert.equal(buildGemSynthPreview(makeFakeSession(20100)).inRestrictedMap, true);
   });
 });

@@ -19,8 +19,11 @@ const DEFAULT_BUSY_WAIT_TIMEOUT_MS = 600;
 const DEFAULT_STEP_DELAY_MS = 60;
 const DEFAULT_MAX_STEPS = 200;
 
-/** 不可贸然切城打断的副本、试炼与活动地图 ID 集合 */
-const RESTRICTED_MAP_IDS = new Set([20050, 20051, 20052, 20054, 20055, 20060, 20061, 20070, 20100, 20101, 20102]);
+/** 不可贸然切城打断的副本、试炼与活动地图 ID 集合（与上游 FARM_MAP_EXCLUDED_IDS 对齐，不含秦皇地宫 20054/20055 挂机图） */
+const RESTRICTED_MAP_IDS = new Set([20050, 20051, 20052, 20060, 20061, 20070, 20100, 20101, 20102]);
+
+/** 秦皇地宫二层（需通过组队协议 QINHUANG_COMMAND 进入，不能直接 ENTER_MAP，恢复托管后由脚本自动重进） */
+const PARTY_ONLY_MAP_ID = 20055;
 
 /**
  * 全量可合成宝石系列目录（排除双属性冥晶石）。
@@ -978,15 +981,16 @@ export async function executeSmartGemSynth({
     await waitControllerNotBusy(session);
     await stopBattleAndWaitIdle(session, battleStopTimeoutMs);
 
-    // 若不在含宝石商人的城镇，自动切城
-    if (!townInfo.currentInGemTown) {
-      if (townInfo.townMapId == null) {
+    // 若不在含宝石商人的城镇，自动切城（停战后再复核一次当前位置，兼容停战退组后可能已回城的情况）
+    const latestTownInfo = resolveGemTownInfo(store);
+    if (!latestTownInfo.currentInGemTown) {
+      if (latestTownInfo.townMapId == null) {
         throw createHttpError(400, '未找到可进入的宝石商人城镇地图');
       }
       await sendGameCommand(
         session,
         'ENTER_MAP',
-        { mapId: townInfo.townMapId },
+        { mapId: latestTownInfo.townMapId },
         'ENTER_MAP_RESPONSE',
         commandTimeoutMs,
       );
@@ -1116,10 +1120,11 @@ export async function executeSmartGemSynth({
       successCount > 0 ? 'success' : 'info',
     );
   } finally {
-    // 若中途切过城，尝试切回原地图
+    // 若中途切过城，尝试切回原地图（秦皇地宫二层 20055 仅支持组队进入，交由恢复托管后自动重进队伍）
     if (
       switchedTown &&
       originalMapId != null &&
+      originalMapId !== PARTY_ONLY_MAP_ID &&
       originalMapId !== store.role?.mapId &&
       isSessionOnlineWithRole(session)
     ) {
