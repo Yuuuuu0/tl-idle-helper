@@ -337,3 +337,23 @@ export function executeGemSynth(id, config) {
     body: JSON.stringify(config || {}),
   });
 }
+
+/**
+ * 拉取指定账号的宝石合成累计历史记录与数学期望对比统计。
+ * @param {string} id 账号实例 ID
+ * @returns {Promise<object>} 历史统计与明细记录
+ */
+export function fetchGemSynthHistory(id) {
+  return request(`/api/accounts/${encodeURIComponent(id)}/gem-synth/history`);
+}
+
+/**
+ * 清空指定账号的宝石合成累计历史记录。
+ * @param {string} id 账号实例 ID
+ * @returns {Promise<object>} 清空后的历史统计视图
+ */
+export function clearGemSynthHistory(id) {
+  return request(`/api/accounts/${encodeURIComponent(id)}/gem-synth/history`, {
+    method: 'DELETE',
+  });
+}

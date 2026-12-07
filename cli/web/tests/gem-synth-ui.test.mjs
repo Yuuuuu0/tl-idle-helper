@@ -5,7 +5,9 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc';
 import {
+  clearGemSynthHistory,
   executeGemSynth,
+  fetchGemSynthHistory,
   fetchGemSynthPreview,
   saveGemSynthConfig,
 } from '../src/services/api.js';
@@ -41,11 +43,13 @@ test('fetchGemSynthPreview / saveGemSynthConfig / executeGemSynth REST 请求路
       enabledFamilies: ['红晶石'],
       autoBuyCharm: false,
     });
+    await fetchGemSynthHistory('acc_demo');
+    await clearGemSynthHistory('acc_demo');
   } finally {
     globalThis.fetch = originalFetch;
   }
 
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 5);
   assert.equal(calls[0].url, '/api/accounts/acc_demo/gem-synth/preview');
   assert.equal(calls[0].method, 'GET');
 
@@ -57,6 +61,12 @@ test('fetchGemSynthPreview / saveGemSynthConfig / executeGemSynth REST 请求路
   assert.equal(calls[2].url, '/api/accounts/acc_demo/gem-synth/execute');
   assert.equal(calls[2].method, 'POST');
   assert.equal(calls[2].body.autoBuyCharm, false);
+
+  assert.equal(calls[3].url, '/api/accounts/acc_demo/gem-synth/history');
+  assert.equal(calls[3].method, 'GET');
+
+  assert.equal(calls[4].url, '/api/accounts/acc_demo/gem-synth/history');
+  assert.equal(calls[4].method, 'DELETE');
 });
 
 test('GemSynthModal.vue 与 TlPanelStage.vue SFC 编译无误且零 Emoji', () => {

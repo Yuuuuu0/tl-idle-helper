@@ -10,22 +10,32 @@ import { message } from 'ant-design-vue';
 import {
   AlertTriangle,
   ArrowRight,
+  BarChart3,
   Check,
   CheckCircle2,
   Coins,
   Gem,
+  History,
   Layers,
   Loader2,
   Lock,
   RefreshCw,
+  Scale,
   Shield,
   ShoppingBag,
   Sparkles,
   Swords,
+  Trash2,
+  TrendingDown,
+  TrendingUp,
   Wand2,
   XCircle,
 } from 'lucide-vue-next';
-import { fetchGemSynthPreview, saveGemSynthConfig } from '../services/api.js';
+import {
+  clearGemSynthHistory,
+  fetchGemSynthPreview,
+  saveGemSynthConfig,
+} from '../services/api.js';
 import { formatCoins, formatExactYuanbao, formatSectName } from '../utils/format.js';
 
 const props = defineProps({
@@ -47,10 +57,13 @@ const emit = defineEmits(['update:open']);
 
 const loadingPreview = ref(false);
 const savingConfig = ref(false);
+const clearingHistory = ref(false);
 const executing = ref(false);
 const errorMessage = ref('');
 const preview = ref(null);
 const synthResult = ref(null);
+const activeTab = ref('synth');
+const historyFilter = ref('all');
 const advancedExpanded = ref([]);
 const stepsExpanded = ref([]);
 const presetSelectVal = ref(null);
@@ -89,6 +102,24 @@ function getStepRule(level, strategy) {
     return { units: 2, charmKind: 'low' };
   }
   return { units: 2, charmKind: 'high' };
+}
+
+/** 格式化带正负号的数值偏差 */
+function formatSigned(val, suffix = '') {
+  const num = Number(val) || 0;
+  const fixed = Math.abs(num).toFixed(2).replace(/\.00$/, '');
+  if (num > 0) return `+${fixed}${suffix}`;
+  if (num < 0) return `-${fixed}${suffix}`;
+  return `0${suffix}`;
+}
+
+/** 格式化记录时间戳（MM-DD HH:mm:ss） */
+function formatRecordTime(ts) {
+  const num = Number(ts) || 0;
+  if (!num) return '--';
+  const d = new Date(num);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 /** 格式化商店合成符价格文案 */
@@ -147,6 +178,8 @@ watch(
     if (!visible || !accountId) return;
     if (visible === prevVisible && accountId === prevAccountId) return;
     synthResult.value = null;
+    activeTab.value = 'synth';
+    historyFilter.value = 'all';
     errorMessage.value = '';
     presetSelectVal.value = null;
     advancedExpanded.value = [];
@@ -265,6 +298,66 @@ const disabledReason = computed(() => {
 
 const canExecute = computed(() => !disabledReason.value);
 
+/** 累计合成记录与数学期望对比视图 */
+const historyView = computed(() => {
+  const h = preview.value?.history;
+  if (h && h.overall) return h;
+  return {
+    overall: {
+      runs: 0,
+      totalAttempts: 0,
+      totalSuccesses: 0,
+      totalFails: 0,
+      totalGemsConsumed: 0,
+      actualRate: 0,
+      expectedRate: 0,
+      deltaRate: 0,
+      expectedSuccesses: 0,
+      deltaSuccesses: 0,
+      stdDev: 0,
+      zScore: 0,
+      verdict: 'empty',
+      verdictLabel: '暂无合成记录',
+      verdictTone: 'neutral',
+      lowCharmsUsed: 0,
+      highCharmsUsed: 0,
+      lowCharmsBought: 0,
+      highCharmsBought: 0,
+      yuanbaoSpent: 0,
+      copperSpent: 0,
+    },
+    byTier: [],
+    records: [],
+    maxRecords: 200,
+  };
+});
+
+const tabOptions = computed(() => {
+  const count = historyView.value.overall.totalAttempts || 0;
+  return [
+    { label: '一键最优合成', value: 'synth' },
+    { label: count > 0 ? `合成记录与期望（${count} 次）` : '合成记录与期望', value: 'history' },
+  ];
+});
+
+const historyFilterOptions = computed(() => {
+  const list = historyView.value.records || [];
+  const okCount = list.filter((r) => r.success).length;
+  const failCount = list.length - okCount;
+  return [
+    { label: `全部 (${list.length})`, value: 'all' },
+    { label: `成功 (${okCount})`, value: 'success' },
+    { label: `失败 (${failCount})`, value: 'fail' },
+  ];
+});
+
+const filteredHistoryRecords = computed(() => {
+  const list = historyView.value.records || [];
+  if (historyFilter.value === 'success') return list.filter((r) => r.success);
+  if (historyFilter.value === 'fail') return list.filter((r) => !r.success);
+  return list;
+});
+
 /** 执行结果的展示辅助数据 */
 const resultMeta = computed(() => {
   const res = synthResult.value;
@@ -280,6 +373,16 @@ const resultMeta = computed(() => {
   const totalProduced = producedList.reduce((sum, item) => sum + item.count, 0);
   const successRate =
     res.totalAttempts > 0 ? ((res.successCount / res.totalAttempts) * 100).toFixed(1) : '0.0';
+  const expectedSuccesses =
+    res.expectedSuccesses != null
+      ? Number(res.expectedSuccesses)
+      : Number(
+          (res.steps || []).reduce((sum, st) => sum + (Number(st.successRate) || 0) / 100, 0).toFixed(2),
+        );
+  const deltaSuccesses =
+    res.deltaSuccesses != null
+      ? Number(res.deltaSuccesses)
+      : Number(((res.successCount || 0) - expectedSuccesses).toFixed(2));
   const tone =
     res.totalAttempts === 0
       ? 'warn'
@@ -291,6 +394,8 @@ const resultMeta = computed(() => {
     consumedList,
     totalProduced,
     successRate,
+    expectedSuccesses,
+    deltaSuccesses,
     tone,
   };
 });
@@ -416,6 +521,33 @@ function handleBackToConfig() {
   void loadPreview({ silent: true });
 }
 
+/** 清空当前账号累计合成记录 */
+async function handleClearHistory() {
+  const accountId = props.account?.id;
+  if (!accountId || clearingHistory.value || executing.value) return;
+  clearingHistory.value = true;
+  try {
+    const res = await clearGemSynthHistory(accountId);
+    if (preview.value) {
+      preview.value = {
+        ...preview.value,
+        history: {
+          overall: res.overall,
+          byTier: res.byTier,
+          records: res.records,
+          maxRecords: res.maxRecords,
+        },
+      };
+    }
+    historyFilter.value = 'all';
+    message.success('已清空该账号的宝石合成统计记录');
+  } catch (err) {
+    message.error(`清空记录失败：${err?.message || '未知错误'}`);
+  } finally {
+    clearingHistory.value = false;
+  }
+}
+
 /** 关闭弹窗（执行中锁定） */
 function handleClose() {
   if (executing.value) return;
@@ -445,8 +577,242 @@ function handleClose() {
     </template>
 
     <a-spin :spinning="loadingPreview" tip="正在读取角色背包与商店价格…">
+      <div class="modal-nav-bar">
+        <a-segmented
+          v-model:value="activeTab"
+          :options="tabOptions"
+          :disabled="executing"
+          size="small"
+        />
+        <span v-if="historyView.overall.totalAttempts > 0" class="nav-ev-chip tabular-nums" :class="`nav-ev-chip--${historyView.overall.verdictTone}`">
+          <TrendingUp v-if="historyView.overall.verdictTone === 'lucky'" :size="12" />
+          <TrendingDown v-else-if="historyView.overall.verdictTone === 'unlucky'" :size="12" />
+          <Scale v-else :size="12" />
+          <span>
+            累计 {{ historyView.overall.verdictLabel }}（{{ formatSigned(historyView.overall.deltaSuccesses, ' 颗') }}）
+          </span>
+        </span>
+      </div>
+
+      <!-- 零、累计合成记录与数学期望对比视图 -->
+      <div v-if="activeTab === 'history'" class="gem-layout">
+        <section
+          class="ev-banner"
+          :class="`ev-banner--${historyView.overall.verdictTone}`"
+        >
+          <div class="ev-banner-left">
+            <span class="ev-icon-box" :class="`ev-icon-box--${historyView.overall.verdictTone}`">
+              <TrendingUp v-if="historyView.overall.verdictTone === 'lucky'" :size="18" />
+              <TrendingDown v-else-if="historyView.overall.verdictTone === 'unlucky'" :size="18" />
+              <Scale v-else :size="18" />
+            </span>
+            <div>
+              <div class="ev-headline-row">
+                <strong class="ev-headline">{{ historyView.overall.verdictLabel }}</strong>
+                <a-tag
+                  v-if="historyView.overall.totalAttempts > 0"
+                  :color="
+                    historyView.overall.verdictTone === 'lucky'
+                      ? 'success'
+                      : historyView.overall.verdictTone === 'unlucky'
+                        ? 'error'
+                        : 'gold'
+                  "
+                  class="tabular-nums"
+                >
+                  相对期望 {{ formatSigned(historyView.overall.deltaSuccesses, ' 颗') }}
+                </a-tag>
+                <a-tag v-if="historyView.overall.totalAttempts > 0" class="tabular-nums">
+                  Z = {{ formatSigned(historyView.overall.zScore, 'σ') }}
+                </a-tag>
+              </div>
+              <div class="ev-subline tabular-nums">
+                <template v-if="historyView.overall.totalAttempts > 0">
+                  共记录 {{ historyView.overall.runs }} 轮 · {{ historyView.overall.totalAttempts }} 次合成，实际产出
+                  {{ historyView.overall.totalSuccesses }} 颗，理论期望
+                  {{ historyView.overall.expectedSuccesses }} 颗（实测胜率
+                  {{ historyView.overall.actualRate }}% vs 加权期望 {{ historyView.overall.expectedRate }}%，差值
+                  {{ formatSigned(historyView.overall.deltaRate, '%') }}）
+                </template>
+                <template v-else>
+                  执行一次「一键最优合成」后，系统会自动持久化每次合成结果并与各档位理论概率对比计算数学期望偏差。
+                </template>
+              </div>
+            </div>
+          </div>
+
+          <a-popconfirm
+            v-if="historyView.overall.totalAttempts > 0"
+            title="确认清空该账号的全部历史合成记录与期望统计？"
+            ok-text="确认清空"
+            cancel-text="取消"
+            :disabled="clearingHistory || executing"
+            @confirm="handleClearHistory"
+          >
+            <a-button size="small" danger ghost :loading="clearingHistory" :disabled="executing">
+              <Trash2 :size="12" />
+              <span>清空记录</span>
+            </a-button>
+          </a-popconfirm>
+        </section>
+
+        <div class="kpi-grid kpi-grid--4 tabular-nums">
+          <div class="kpi-card">
+            <span class="kpi-label">累计产出 / 总次数</span>
+            <strong class="kpi-value">
+              {{ historyView.overall.totalSuccesses }} / {{ historyView.overall.totalAttempts }}
+            </strong>
+            <span class="kpi-sub">
+              失败 {{ historyView.overall.totalFails }} 次 · 耗底料 {{ historyView.overall.totalGemsConsumed }} 颗
+            </span>
+          </div>
+          <div
+            class="kpi-card"
+            :class="{
+              'kpi-card--accent': historyView.overall.verdictTone === 'lucky',
+              'kpi-card--danger': historyView.overall.verdictTone === 'unlucky',
+            }"
+          >
+            <span class="kpi-label">实际 vs 数学期望产出</span>
+            <strong
+              class="kpi-value"
+              :class="{
+                'kpi-value--jade': historyView.overall.deltaSuccesses > 0,
+                'kpi-value--crimson': historyView.overall.deltaSuccesses < 0,
+              }"
+            >
+              {{ formatSigned(historyView.overall.deltaSuccesses, ' 颗') }}
+            </strong>
+            <span class="kpi-sub">
+              理论期望 {{ historyView.overall.expectedSuccesses }} 颗（σ = {{ historyView.overall.stdDev }}）
+            </span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">实测胜率 vs 加权期望</span>
+            <strong
+              class="kpi-value"
+              :class="{
+                'kpi-value--jade': historyView.overall.deltaRate > 0,
+                'kpi-value--crimson': historyView.overall.deltaRate < 0,
+              }"
+            >
+              {{ historyView.overall.actualRate }}%
+            </strong>
+            <span class="kpi-sub">
+              加权理论 {{ historyView.overall.expectedRate }}%（{{ formatSigned(historyView.overall.deltaRate, '%') }}）
+            </span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">累计耗符与补买花费</span>
+            <strong class="kpi-value kpi-value--gold">
+              低 {{ historyView.overall.lowCharmsUsed }} / 高 {{ historyView.overall.highCharmsUsed }}
+            </strong>
+            <span class="kpi-sub">
+              <template v-if="historyView.overall.yuanbaoSpent > 0">
+                补买低{{ historyView.overall.lowCharmsBought }}/高{{ historyView.overall.highCharmsBought }} ·
+                {{ formatExactYuanbao(historyView.overall.yuanbaoSpent) }} 元宝
+              </template>
+              <template v-else-if="historyView.overall.copperSpent > 0">
+                补买花费 {{ formatCoins(historyView.overall.copperSpent) }}
+              </template>
+              <template v-else>暂未产生额外买符花费</template>
+            </span>
+          </div>
+        </div>
+
+        <!-- 分档位期望对比表 -->
+        <section v-if="historyView.byTier.length" class="detail-panel">
+          <div class="panel-heading">
+            <BarChart3 :size="14" class="icon-gold" />
+            <span>分档位数学期望对比（金色竖线为理论成功率）</span>
+          </div>
+          <div class="tier-list tabular-nums">
+            <div v-for="tier in historyView.byTier" :key="tier.key" class="tier-row">
+              <div class="tier-head">
+                <span class="tier-title">
+                  {{ tier.fromLevel }}→{{ tier.toLevel }} 级
+                  <span class="tier-rule">{{ tier.units }} 颗 + 符 · 理论 {{ tier.theoreticalRate }}%</span>
+                </span>
+                <span class="tier-nums">
+                  <span>{{ tier.successes }}/{{ tier.attempts }} 次（实测 {{ tier.actualRate }}%）</span>
+                  <span class="tier-sep">·</span>
+                  <span>期望 {{ tier.expectedSuccesses }} 颗</span>
+                  <span class="tier-sep">·</span>
+                  <strong
+                    :class="
+                      tier.deltaSuccesses > 0
+                        ? 'text-jade'
+                        : tier.deltaSuccesses < 0
+                          ? 'text-crimson'
+                          : 'text-gold'
+                    "
+                  >
+                    {{ formatSigned(tier.deltaSuccesses, ' 颗') }}（{{ formatSigned(tier.deltaRate, '%') }}）
+                  </strong>
+                </span>
+              </div>
+              <div class="tier-bar-track">
+                <div
+                  class="tier-bar-fill"
+                  :class="
+                    tier.actualRate >= tier.theoreticalRate
+                      ? 'tier-bar-fill--lucky'
+                      : 'tier-bar-fill--unlucky'
+                  "
+                  :style="{ width: `${Math.min(100, Math.max(0, tier.actualRate))}%` }"
+                />
+                <div
+                  class="tier-bar-marker"
+                  :style="{ left: `${Math.min(100, Math.max(0, tier.theoreticalRate))}%` }"
+                  :title="`理论期望胜率 ${tier.theoreticalRate}%`"
+                />
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 最近合成逐次明细 -->
+        <section class="detail-panel">
+          <div class="panel-heading panel-heading--between">
+            <div class="panel-heading-left">
+              <History :size="14" class="icon-gold" />
+              <span>最近合成明细（最多保留 {{ historyView.maxRecords }} 条，统计为全量累计）</span>
+            </div>
+            <a-segmented
+              v-if="historyView.records.length"
+              v-model:value="historyFilter"
+              :options="historyFilterOptions"
+              size="small"
+            />
+          </div>
+
+          <div v-if="filteredHistoryRecords.length" class="steps-scroll history-scroll tabular-nums">
+            <div
+              v-for="rec in filteredHistoryRecords"
+              :key="rec.id"
+              class="step-row"
+              :class="rec.success ? 'step-row--ok' : 'step-row--fail'"
+            >
+              <span class="record-time">{{ formatRecordTime(rec.at) }}</span>
+              <span class="step-name">
+                {{ rec.sourceName }} ×{{ rec.units }}
+                <ArrowRight :size="11" />
+                {{ rec.targetName }}
+              </span>
+              <span class="step-meta">
+                理论 {{ rec.successRate }}% · {{ rec.charmName }}{{ rec.boughtCharm ? '（自动购买）' : '' }}
+              </span>
+              <a-tag :color="rec.success ? 'success' : 'default'" class="step-tag">
+                {{ rec.success ? '成功' : '失败' }}
+              </a-tag>
+            </div>
+          </div>
+          <a-empty v-else description="暂无合成记录" />
+        </section>
+      </div>
+
       <!-- 一、执行结果明细视图 -->
-      <div v-if="synthResult && resultMeta" class="gem-layout">
+      <div v-else-if="synthResult && resultMeta" class="gem-layout">
         <section class="result-banner" :class="`result-banner--${resultMeta.tone}`">
           <div class="result-banner-left">
             <CheckCircle2 v-if="resultMeta.tone === 'ok'" :size="20" class="icon-jade" />
@@ -474,7 +840,7 @@ function handleClose() {
             <span class="kpi-label">成功产出高阶宝石</span>
             <strong class="kpi-value kpi-value--jade">{{ resultMeta.totalProduced }} 颗</strong>
             <span class="kpi-sub">
-              共合成 {{ synthResult.totalAttempts }} 次 · 实测成功率 {{ resultMeta.successRate }}%
+              共 {{ synthResult.totalAttempts }} 次 · 实测 {{ resultMeta.successRate }}% · 期望 {{ resultMeta.expectedSuccesses }} 颗（{{ formatSigned(resultMeta.deltaSuccesses, ' 颗') }}）
             </span>
           </div>
           <div class="kpi-card">
@@ -569,6 +935,10 @@ function handleClose() {
         </a-collapse>
 
         <footer class="modal-footer">
+          <a-button @click="activeTab = 'history'">
+            <BarChart3 :size="13" />
+            <span>查看累计记录与期望</span>
+          </a-button>
           <a-button @click="handleBackToConfig">返回配置与预览</a-button>
           <a-button type="primary" @click="handleClose">完成关闭</a-button>
         </footer>
@@ -1449,6 +1819,239 @@ function handleClose() {
   color: #ffb454;
 }
 
+.text-crimson,
+.kpi-value--crimson {
+  color: #ff8c98;
+}
+
+.modal-nav-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.nav-ev-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.04);
+  color: #e6e2d8;
+}
+
+.nav-ev-chip--lucky {
+  color: #8ee582;
+  background: rgba(108, 203, 95, 0.14);
+  border-color: rgba(108, 203, 95, 0.36);
+}
+
+.nav-ev-chip--unlucky {
+  color: #ff9ba6;
+  background: rgba(255, 140, 152, 0.14);
+  border-color: rgba(255, 140, 152, 0.36);
+}
+
+.nav-ev-chip--neutral {
+  color: #f2d38a;
+  background: rgba(226, 189, 107, 0.12);
+  border-color: rgba(226, 189, 107, 0.32);
+}
+
+.ev-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #171920;
+}
+
+.ev-banner--lucky {
+  background: linear-gradient(135deg, rgba(108, 203, 95, 0.14) 0%, rgba(23, 25, 32, 0.95) 68%);
+  border-color: rgba(108, 203, 95, 0.38);
+}
+
+.ev-banner--unlucky {
+  background: linear-gradient(135deg, rgba(255, 140, 152, 0.14) 0%, rgba(23, 25, 32, 0.95) 68%);
+  border-color: rgba(255, 140, 152, 0.38);
+}
+
+.ev-banner--neutral {
+  background: linear-gradient(135deg, rgba(226, 189, 107, 0.12) 0%, rgba(23, 25, 32, 0.95) 68%);
+  border-color: rgba(226, 189, 107, 0.32);
+}
+
+.ev-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ev-icon-box {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ev-icon-box--lucky {
+  color: #7ee071;
+  background: rgba(108, 203, 95, 0.16);
+  border: 1px solid rgba(108, 203, 95, 0.4);
+}
+
+.ev-icon-box--unlucky {
+  color: #ff8c98;
+  background: rgba(255, 140, 152, 0.16);
+  border: 1px solid rgba(255, 140, 152, 0.4);
+}
+
+.ev-icon-box--neutral {
+  color: #f2d38a;
+  background: rgba(226, 189, 107, 0.16);
+  border: 1px solid rgba(226, 189, 107, 0.4);
+}
+
+.ev-headline-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ev-headline {
+  font-size: 14px;
+  color: #f4f2ec;
+}
+
+.ev-subline {
+  font-size: 12px;
+  color: #b7b2a6;
+  margin-top: 3px;
+  line-height: 1.5;
+}
+
+.kpi-grid--4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.kpi-card--danger {
+  border-color: rgba(255, 140, 152, 0.36);
+  background: rgba(255, 140, 152, 0.06);
+}
+
+.tier-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tier-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tier-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.tier-title {
+  font-weight: 600;
+  color: #f2efe8;
+}
+
+.tier-rule {
+  margin-left: 6px;
+  font-weight: 400;
+  font-size: 11px;
+  color: #9e998e;
+}
+
+.tier-nums {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: #c7c2b6;
+}
+
+.tier-sep {
+  color: #6f6c64;
+}
+
+.tier-bar-track {
+  position: relative;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  overflow: visible;
+}
+
+.tier-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.tier-bar-fill--lucky {
+  background: linear-gradient(90deg, rgba(108, 203, 95, 0.55) 0%, #7ee071 100%);
+}
+
+.tier-bar-fill--unlucky {
+  background: linear-gradient(90deg, rgba(255, 140, 152, 0.55) 0%, #ff8c98 100%);
+}
+
+.tier-bar-marker {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 2px;
+  background: #f4d68c;
+  box-shadow: 0 0 6px rgba(244, 214, 140, 0.8);
+  transform: translateX(-1px);
+  pointer-events: none;
+}
+
+.panel-heading--between {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.panel-heading-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.history-scroll {
+  max-height: 260px;
+}
+
+.record-time {
+  font-size: 11px;
+  color: #8f8a80;
+  flex-shrink: 0;
+  min-width: 96px;
+}
+
 .icon-spin {
   animation: spin 1s linear infinite;
 }
@@ -1469,7 +2072,8 @@ function handleClose() {
   .family-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .kpi-grid {
+  .kpi-grid,
+  .kpi-grid--4 {
     grid-template-columns: 1fr;
   }
   .summary-bar {
