@@ -6,9 +6,12 @@
  */
 
 export const GEM_SYNTH_STORAGE_KEY = 'tl-cli:smart-gem-synth-config';
+export const GEM_SYNTH_HISTORY_STORAGE_KEY = 'tl-cli:smart-gem-synth-history';
 export const LOW_SYNTH_CHARM_ID = 5058;
 export const HIGH_SYNTH_CHARM_ID = 5059;
 export const GEM_MERCHANT_NPC_ID = 'npc_gem_merchant';
+
+const MAX_HISTORY_RECORDS = 200;
 
 const MIN_SYNTH_LEVEL = 3;
 const DEFAULT_TARGET_MAX_LEVEL = 6;
@@ -627,7 +630,298 @@ export function selectNextSynthCandidate({
 }
 
 /**
- * 构建单账号背包宝石一键合成只读预览（含全量系列库存、符库存与商城价格、首轮可执行统计）。
+ * 创建空的宝石合成历史持久化数据结构。
+ *
+ * @returns {{ version: number, buckets: Record<string, object>, totals: object, records: Array<object> }}
+ */
+export function createEmptyGemSynthHistory() {
+  return {
+    version: 1,
+    buckets: {},
+    totals: {
+      runs: 0,
+      lowCharmsUsed: 0,
+      highCharmsUsed: 0,
+      lowCharmsBought: 0,
+      highCharmsBought: 0,
+      yuanbaoSpent: 0,
+      copperSpent: 0,
+    },
+    records: [],
+  };
+}
+
+/**
+ * 规范化已持久化的宝石合成历史结构，兼容缺省或历史损坏字段。
+ *
+ * @param {object | null | undefined} raw 原始持久化对象
+ * @returns {{ version: number, buckets: Record<string, object>, totals: object, records: Array<object> }}
+ */
+export function normalizeGemSynthHistory(raw) {
+  const empty = createEmptyGemSynthHistory();
+  if (!raw || typeof raw !== 'object') return empty;
+
+  const buckets = {};
+  if (raw.buckets && typeof raw.buckets === 'object') {
+    for (const [key, item] of Object.entries(raw.buckets)) {
+      if (!item || typeof item !== 'object') continue;
+      const fromLevel = Math.floor(Number(item.fromLevel) || 0);
+      const toLevel = Math.floor(Number(item.toLevel) || fromLevel + 1);
+      const units = Math.floor(Number(item.units) || 0);
+      const successRate = Number(item.successRate) || 0;
+      const attempts = Math.max(0, Math.floor(Number(item.attempts) || 0));
+      const successes = Math.max(0, Math.min(attempts, Math.floor(Number(item.successes) || 0)));
+      const fails = Math.max(0, attempts - successes);
+      if (fromLevel < 1 || units < 1 || attempts <= 0) continue;
+      buckets[key] = {
+        fromLevel,
+        toLevel,
+        units,
+        successRate,
+        attempts,
+        successes,
+        fails,
+        gemsConsumed: Math.max(0, Math.floor(Number(item.gemsConsumed) || attempts * units)),
+      };
+    }
+  }
+
+  const rawTotals = raw.totals && typeof raw.totals === 'object' ? raw.totals : {};
+  const totals = {
+    runs: Math.max(0, Math.floor(Number(rawTotals.runs) || 0)),
+    lowCharmsUsed: Math.max(0, Math.floor(Number(rawTotals.lowCharmsUsed) || 0)),
+    highCharmsUsed: Math.max(0, Math.floor(Number(rawTotals.highCharmsUsed) || 0)),
+    lowCharmsBought: Math.max(0, Math.floor(Number(rawTotals.lowCharmsBought) || 0)),
+    highCharmsBought: Math.max(0, Math.floor(Number(rawTotals.highCharmsBought) || 0)),
+    yuanbaoSpent: Math.max(0, Math.floor(Number(rawTotals.yuanbaoSpent) || 0)),
+    copperSpent: Math.max(0, Math.floor(Number(rawTotals.copperSpent) || 0)),
+  };
+
+  const records = Array.isArray(raw.records)
+    ? raw.records
+        .filter((r) => r && typeof r === 'object' && r.sourceName)
+        .slice(0, MAX_HISTORY_RECORDS)
+        .map((r) => ({
+          id: String(r.id || `${r.at || 0}-${r.seq || 0}`),
+          at: Number(r.at) || 0,
+          family: String(r.family || ''),
+          sourceName: String(r.sourceName || ''),
+          targetName: String(r.targetName || ''),
+          fromLevel: Math.floor(Number(r.fromLevel) || 0),
+          toLevel: Math.floor(Number(r.toLevel) || 0),
+          units: Math.floor(Number(r.units) || 0),
+          successRate: Number(r.successRate) || 0,
+          charmName: String(r.charmName || ''),
+          boughtCharm: Boolean(r.boughtCharm),
+          success: Boolean(r.success),
+          message: String(r.message || ''),
+        }))
+    : [];
+
+  return {
+    version: 1,
+    buckets,
+    totals,
+    records,
+  };
+}
+
+/**
+ * 将一次一键合成执行产生的步骤与消耗合并入累计历史记录（不可变返回新对象）。
+ *
+ * @param {object | null | undefined} currentRaw 当前已保存历史
+ * @param {object} runData 本次合成执行数据
+ * @param {Array<object>} runData.steps 逐次合成步骤列表
+ * @param {{ low?: number, high?: number }} [runData.charmsUsed] 本次消耗符统计
+ * @param {{ low?: number, high?: number, yuanbaoSpent?: number, copperSpent?: number }} [runData.charmsBought] 本次自动买符统计
+ * @param {number} [runData.at] 执行时间戳（毫秒）
+ * @returns {{ version: number, buckets: Record<string, object>, totals: object, records: Array<object> }}
+ */
+export function appendRunToGemSynthHistory(currentRaw, { steps = [], charmsUsed = {}, charmsBought = {}, at = Date.now() } = {}) {
+  const next = normalizeGemSynthHistory(currentRaw);
+  const validSteps = Array.isArray(steps) ? steps.filter((s) => s && typeof s === 'object') : [];
+  if (validSteps.length === 0) return next;
+
+  next.totals.runs += 1;
+  next.totals.lowCharmsUsed += Math.max(0, Math.floor(Number(charmsUsed.low) || 0));
+  next.totals.highCharmsUsed += Math.max(0, Math.floor(Number(charmsUsed.high) || 0));
+  next.totals.lowCharmsBought += Math.max(0, Math.floor(Number(charmsBought.low) || 0));
+  next.totals.highCharmsBought += Math.max(0, Math.floor(Number(charmsBought.high) || 0));
+  next.totals.yuanbaoSpent += Math.max(0, Math.floor(Number(charmsBought.yuanbaoSpent) || 0));
+  next.totals.copperSpent += Math.max(0, Math.floor(Number(charmsBought.copperSpent) || 0));
+
+  const newRecords = [];
+  for (let i = 0; i < validSteps.length; i += 1) {
+    const st = validSteps[i];
+    const fromLevel = Math.floor(Number(st.fromLevel) || 0);
+    const toLevel = Math.floor(Number(st.toLevel) || fromLevel + 1);
+    const units = Math.floor(Number(st.units) || 0);
+    const successRate = Number(st.successRate) || 0;
+    const succeeded = Boolean(st.success);
+    const stepAt = Number(st.at) || at;
+
+    if (fromLevel >= 1 && units >= 1) {
+      const key = `${fromLevel}->${toLevel}:${units}:${successRate}`;
+      const bucket = next.buckets[key] || {
+        fromLevel,
+        toLevel,
+        units,
+        successRate,
+        attempts: 0,
+        successes: 0,
+        fails: 0,
+        gemsConsumed: 0,
+      };
+      bucket.attempts += 1;
+      if (succeeded) bucket.successes += 1;
+      else bucket.fails += 1;
+      bucket.gemsConsumed += units;
+      next.buckets[key] = bucket;
+    }
+
+    newRecords.push({
+      id: `${stepAt}-${st.seq ?? i + 1}-${i}`,
+      at: stepAt,
+      family: String(st.family || ''),
+      sourceName: String(st.sourceName || ''),
+      targetName: String(st.targetName || ''),
+      fromLevel,
+      toLevel,
+      units,
+      successRate,
+      charmName: String(st.charmName || ''),
+      boughtCharm: Boolean(st.boughtCharm),
+      success: succeeded,
+      message: String(st.message || ''),
+    });
+  }
+
+  // 最新记录排在最前，上限保留最近 MAX_HISTORY_RECORDS 条明细（聚合桶始终全量精确保留）
+  next.records = [...newRecords.reverse(), ...next.records].slice(0, MAX_HISTORY_RECORDS);
+  return next;
+}
+
+/**
+ * 基于泊松二项分布计算累计宝石合成的数学期望对比统计（实测产出 vs 期望产出、胜率偏差与 Z 分数）。
+ *
+ * @param {object | null | undefined} rawHistory 持久化的合成历史
+ * @returns {object} 含总体期望统计、分档位对比表与最近合成记录列表的展示视图
+ */
+export function summarizeGemSynthHistory(rawHistory) {
+  const history = normalizeGemSynthHistory(rawHistory);
+
+  const byTier = Object.entries(history.buckets)
+    .map(([key, b]) => {
+      const p = Math.max(0, Math.min(1, b.successRate / 100));
+      const expectedSuccesses = b.attempts * p;
+      const variance = b.attempts * p * (1 - p);
+      const stdDev = Math.sqrt(variance);
+      const deltaSuccesses = b.successes - expectedSuccesses;
+      const actualRate = b.attempts > 0 ? (b.successes / b.attempts) * 100 : 0;
+      const deltaRate = actualRate - b.successRate;
+      const zScore = stdDev > 0 ? deltaSuccesses / stdDev : 0;
+      return {
+        key,
+        fromLevel: b.fromLevel,
+        toLevel: b.toLevel,
+        units: b.units,
+        theoreticalRate: b.successRate,
+        attempts: b.attempts,
+        successes: b.successes,
+        fails: b.fails,
+        gemsConsumed: b.gemsConsumed,
+        actualRate: Number(actualRate.toFixed(2)),
+        expectedSuccesses: Number(expectedSuccesses.toFixed(2)),
+        deltaSuccesses: Number(deltaSuccesses.toFixed(2)),
+        deltaRate: Number(deltaRate.toFixed(2)),
+        zScore: Number(zScore.toFixed(2)),
+      };
+    })
+    .sort((a, b) => a.fromLevel - b.fromLevel || a.units - b.units || a.theoreticalRate - b.theoreticalRate);
+
+  let totalAttempts = 0;
+  let totalSuccesses = 0;
+  let totalFails = 0;
+  let totalGemsConsumed = 0;
+  let expectedSuccesses = 0;
+  let totalVariance = 0;
+
+  for (const b of Object.values(history.buckets)) {
+    const p = Math.max(0, Math.min(1, b.successRate / 100));
+    totalAttempts += b.attempts;
+    totalSuccesses += b.successes;
+    totalFails += b.fails;
+    totalGemsConsumed += b.gemsConsumed;
+    expectedSuccesses += b.attempts * p;
+    totalVariance += b.attempts * p * (1 - p);
+  }
+
+  const stdDev = Math.sqrt(totalVariance);
+  const deltaSuccesses = totalSuccesses - expectedSuccesses;
+  const actualRate = totalAttempts > 0 ? (totalSuccesses / totalAttempts) * 100 : 0;
+  const expectedRate = totalAttempts > 0 ? (expectedSuccesses / totalAttempts) * 100 : 0;
+  const deltaRate = actualRate - expectedRate;
+  const zScore = stdDev > 0 ? deltaSuccesses / stdDev : 0;
+
+  let verdict = 'empty';
+  let verdictLabel = '暂无合成记录';
+  let verdictTone = 'neutral';
+  if (totalAttempts > 0) {
+    if (zScore >= 1.5) {
+      verdict = 'very_lucky';
+      verdictLabel = '大幅高于期望';
+      verdictTone = 'lucky';
+    } else if (zScore >= 0.35 || deltaSuccesses >= 0.5) {
+      verdict = 'lucky';
+      verdictLabel = '高于数学期望';
+      verdictTone = 'lucky';
+    } else if (zScore <= -1.5) {
+      verdict = 'very_unlucky';
+      verdictLabel = '大幅低于期望';
+      verdictTone = 'unlucky';
+    } else if (zScore <= -0.35 || deltaSuccesses <= -0.5) {
+      verdict = 'unlucky';
+      verdictLabel = '低于数学期望';
+      verdictTone = 'unlucky';
+    } else {
+      verdict = 'expected';
+      verdictLabel = '贴近数学期望';
+      verdictTone = 'neutral';
+    }
+  }
+
+  return {
+    overall: {
+      runs: history.totals.runs,
+      totalAttempts,
+      totalSuccesses,
+      totalFails,
+      totalGemsConsumed,
+      actualRate: Number(actualRate.toFixed(2)),
+      expectedRate: Number(expectedRate.toFixed(2)),
+      deltaRate: Number(deltaRate.toFixed(2)),
+      expectedSuccesses: Number(expectedSuccesses.toFixed(2)),
+      deltaSuccesses: Number(deltaSuccesses.toFixed(2)),
+      stdDev: Number(stdDev.toFixed(2)),
+      zScore: Number(zScore.toFixed(2)),
+      verdict,
+      verdictLabel,
+      verdictTone,
+      lowCharmsUsed: history.totals.lowCharmsUsed,
+      highCharmsUsed: history.totals.highCharmsUsed,
+      lowCharmsBought: history.totals.lowCharmsBought,
+      highCharmsBought: history.totals.highCharmsBought,
+      yuanbaoSpent: history.totals.yuanbaoSpent,
+      copperSpent: history.totals.copperSpent,
+    },
+    byTier,
+    records: history.records,
+    maxRecords: MAX_HISTORY_RECORDS,
+  };
+}
+
+/**
+ * 构建单账号背包宝石一键合成只读预览（含全量系列库存、符库存与商城价格、首轮可执行统计与历史期望统计）。
  *
  * @param {import('./account-session.mjs').AccountSession} session 账号会话
  * @param {object | null} [configOverrides=null] 可选临时配置覆盖（用于前端切换选项即时预览）
@@ -803,6 +1097,7 @@ export function buildGemSynthPreview(session, configOverrides = null) {
       lowCharmShortfall: Math.max(0, readyLowCharmAttempts - lowCharmBag.total),
       highCharmShortfall: Math.max(0, readyHighCharmAttempts - highCharmBag.total),
     },
+    history: summarizeGemSynthHistory(session.getGemSynthHistory ? session.getGemSynthHistory() : null),
   };
 }
 
@@ -1093,6 +1388,7 @@ export async function executeSmartGemSynth({
 
       steps.push({
         seq: totalAttempts,
+        at: Date.now(),
         sourceName: candidate.name,
         targetName,
         family: candidate.family,
@@ -1113,6 +1409,15 @@ export async function executeSmartGemSynth({
 
     if (totalAttempts >= stepCap) {
       stopReason = `已达到单次一键合成上限（${stepCap} 次），可再次点击继续合成剩余宝石`;
+    }
+
+    if (steps.length > 0 && session.appendGemSynthHistory) {
+      session.appendGemSynthHistory({
+        steps,
+        charmsUsed,
+        charmsBought,
+        at: Date.now(),
+      });
     }
 
     session.controller?.log(
@@ -1153,6 +1458,11 @@ export async function executeSmartGemSynth({
     }
   }
 
+  const runExpectedSuccesses = Number(
+    steps.reduce((sum, st) => sum + (Number(st.successRate) || 0) / 100, 0).toFixed(2),
+  );
+  const runDeltaSuccesses = Number((successCount - runExpectedSuccesses).toFixed(2));
+
   return {
     ok: true,
     accountId: session.config.id,
@@ -1160,6 +1470,8 @@ export async function executeSmartGemSynth({
     totalAttempts,
     successCount,
     failCount,
+    expectedSuccesses: runExpectedSuccesses,
+    deltaSuccesses: runDeltaSuccesses,
     consumedGemsByName,
     producedGemsByName,
     charmsUsed,

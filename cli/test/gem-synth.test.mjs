@@ -9,10 +9,12 @@ import { AccountManager } from '../src/account-manager.mjs';
 import {
   HIGH_SYNTH_CHARM_ID,
   LOW_SYNTH_CHARM_ID,
+  appendRunToGemSynthHistory,
   buildGemSynthPreview,
   getOptimalStepPlan,
   normalizeGemSynthConfig,
   selectNextSynthCandidate,
+  summarizeGemSynthHistory,
 } from '../src/gem-synth.mjs';
 import { DEFAULT_SCRIPT_PATH } from '../src/runtime-loader.mjs';
 import { ScriptUpdater } from '../src/script-updater.mjs';
@@ -621,5 +623,142 @@ describe('背包高阶宝石一键最优合成：端到端协议与 REST API 测
     assert.equal(buildGemSynthPreview(makeFakeSession(20054)).inRestrictedMap, false);
     assert.equal(buildGemSynthPreview(makeFakeSession(20055)).inRestrictedMap, false);
     assert.equal(buildGemSynthPreview(makeFakeSession(20100)).inRestrictedMap, true);
+  });
+
+  it('合成历史数学期望与 Z 分数统计精确对齐泊松二项分布，且支持持久化与清空', async () => {
+    // 1. 纯数学期望验证：3->4(40%) 做 10 次成 6 次（期望 4，+2 颗），4->5(37.5%) 做 4 次成 2 次（期望 1.5，+0.5 颗）
+    const steps = [];
+    for (let i = 0; i < 10; i += 1) {
+      steps.push({
+        seq: i + 1,
+        at: 1733560000000 + i * 1000,
+        family: '红晶石',
+        sourceName: '红晶石(3级)',
+        targetName: '红晶石(4级)',
+        fromLevel: 3,
+        toLevel: 4,
+        units: 2,
+        successRate: 40,
+        charmName: '低级宝石合成符',
+        boughtCharm: false,
+        success: i < 6,
+      });
+    }
+    for (let i = 0; i < 4; i += 1) {
+      steps.push({
+        seq: 11 + i,
+        at: 1733560020000 + i * 1000,
+        family: '红晶石',
+        sourceName: '红晶石(4级)',
+        targetName: '红晶石(5级)',
+        fromLevel: 4,
+        toLevel: 5,
+        units: 2,
+        successRate: 37.5,
+        charmName: '低级宝石合成符',
+        boughtCharm: i === 0,
+        success: i < 2,
+      });
+    }
+
+    const hist = appendRunToGemSynthHistory(null, {
+      steps,
+      charmsUsed: { low: 14, high: 0 },
+      charmsBought: { low: 1, high: 0, yuanbaoSpent: 180, copperSpent: 0 },
+      at: 1733560025000,
+    });
+    const view = summarizeGemSynthHistory(hist);
+    assert.equal(view.overall.runs, 1);
+    assert.equal(view.overall.totalAttempts, 14);
+    assert.equal(view.overall.totalSuccesses, 8);
+    assert.equal(view.overall.totalFails, 6);
+    assert.equal(view.overall.expectedSuccesses, 5.5);
+    assert.equal(view.overall.deltaSuccesses, 2.5);
+    assert.equal(view.overall.verdictTone, 'lucky');
+    assert.equal(view.overall.yuanbaoSpent, 180);
+    assert.equal(view.byTier.length, 2);
+    assert.equal(view.byTier[0].fromLevel, 3);
+    assert.equal(view.byTier[0].expectedSuccesses, 4);
+    assert.equal(view.byTier[0].deltaSuccesses, 2);
+    assert.equal(view.byTier[1].fromLevel, 4);
+    assert.equal(view.byTier[1].expectedSuccesses, 1.5);
+    assert.equal(view.records.length, 14);
+
+    // 2. REST API 端到端持久化、读取与清空验证
+    const mock = await startGemSynthMockServer({
+      initialMapId: 4,
+      initialYuanbao: 500,
+      initialBagItems: [
+        { id: 401, itemId: 4052, count: 4, isBound: 0, itemTmpl: GEM_TEMPLATES.get(4052) },
+        { id: 402, itemId: LOW_SYNTH_CHARM_ID, count: 2, isBound: 1, itemTmpl: GEM_TEMPLATES.get(LOW_SYNTH_CHARM_ID) },
+      ],
+      synthOutcomes: [false, false],
+    });
+
+    const dataDir = path.join(tempRoot, 'e2e-history');
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: {
+        reconnectBaseMs: 50,
+        reconnectMaxMs: 120,
+        heartbeatIntervalMs: 0,
+        watchdogIntervalMs: 0,
+        autoResumeSettleMs: 30,
+      },
+    });
+    const control = new ControlServer({
+      accountManager: manager,
+      webDistDir: path.join(tempRoot, 'missing-dist'),
+      snapshotIntervalMs: 5000,
+      panelTickIntervalMs: 5000,
+    });
+    const { url: apiBase } = await control.listen({ host: '127.0.0.1', port: 0 });
+
+    try {
+      const created = manager.createAccount({
+        label: '历史测试号',
+        roleTag: 'main',
+        serverUrl: mock.baseUrl,
+        authType: 'password',
+        username: 'hist_user',
+        password: 'pwd',
+      });
+      const session = manager.requireSession(created.id);
+      session.connect();
+      await waitFor(() => session.connectionState === 'online' && session.characterStore.role?.id === 1001, 4000, '角色上线');
+
+      const execRes = await fetch(`${apiBase}/api/accounts/${created.id}/gem-synth/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabledFamilies: ['红晶石'],
+          targetMaxLevel: 6,
+          level3Strategy: 'optimal_2',
+          autoBuyCharm: false,
+          avoidMixBound: true,
+        }),
+      }).then((r) => r.json());
+      assert.equal(execRes.totalAttempts, 2);
+      assert.equal(execRes.expectedSuccesses, 0.8);
+      assert.equal(execRes.deltaSuccesses, -0.8);
+      assert.equal(execRes.preview.history.overall.totalAttempts, 2);
+      assert.equal(execRes.preview.history.overall.verdictTone, 'unlucky');
+
+      const histRes = await fetch(`${apiBase}/api/accounts/${created.id}/gem-synth/history`).then((r) => r.json());
+      assert.equal(histRes.ok, true);
+      assert.equal(histRes.overall.totalAttempts, 2);
+      assert.equal(histRes.records.length, 2);
+
+      const clearRes = await fetch(`${apiBase}/api/accounts/${created.id}/gem-synth/history`, {
+        method: 'DELETE',
+      }).then((r) => r.json());
+      assert.equal(clearRes.ok, true);
+      assert.equal(clearRes.overall.totalAttempts, 0);
+      assert.equal(clearRes.records.length, 0);
+    } finally {
+      await control.close();
+      manager.shutdown();
+      await mock.close();
+    }
   });
 });

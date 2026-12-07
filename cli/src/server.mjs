@@ -1879,6 +1879,20 @@ export class ControlServer {
       return;
     }
 
+    // GET /api/accounts/:id/gem-synth/history（获取累计合成记录与数学期望统计）
+    if (method === 'GET' && subRoute === 'gem-synth/history') {
+      const history = this.accountManager.getGemSynthHistory(accountId);
+      sendJson(res, 200, history);
+      return;
+    }
+
+    // DELETE /api/accounts/:id/gem-synth/history（清空累计合成记录与期望统计）
+    if (method === 'DELETE' && subRoute === 'gem-synth/history') {
+      const history = this.accountManager.clearGemSynthHistory(accountId);
+      sendJson(res, 200, history);
+      return;
+    }
+
     // POST /api/accounts/:id/gem-synth/execute（一键按数学最优策略合成背包 3 级及以上宝石）
     if (method === 'POST' && subRoute === 'gem-synth/execute') {
       const body = await readOptionalJsonBody(req);

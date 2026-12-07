@@ -4,7 +4,14 @@ import path from 'node:path';
 import WebSocket from 'ws';
 import { CharacterStore, ShopStore } from './character-store.mjs';
 import { GameClient } from './game-client.mjs';
-import { GEM_SYNTH_STORAGE_KEY, normalizeGemSynthConfig } from './gem-synth.mjs';
+import {
+  GEM_SYNTH_HISTORY_STORAGE_KEY,
+  GEM_SYNTH_STORAGE_KEY,
+  appendRunToGemSynthHistory,
+  createEmptyGemSynthHistory,
+  normalizeGemSynthConfig,
+  normalizeGemSynthHistory,
+} from './gem-synth.mjs';
 import { createHeadlessRuntime } from './runtime-loader.mjs';
 import { stringifyTagged } from './serializer.mjs';
 import { FileLocalStorage, FileLogStore, MemoryStorage } from './storage.mjs';
@@ -713,6 +720,54 @@ export class AccountSession extends EventEmitter {
       // 忽略存储异常
     }
     return normalized;
+  }
+
+  /**
+   * 读取当前账号持久化的一键合宝石累计历史数据。
+   *
+   * @returns {{ version: number, buckets: Record<string, object>, totals: object, records: Array<object> }}
+   */
+  getGemSynthHistory() {
+    try {
+      const raw = this.localStorage?.getItem?.(GEM_SYNTH_HISTORY_STORAGE_KEY);
+      if (!raw) return createEmptyGemSynthHistory();
+      return normalizeGemSynthHistory(JSON.parse(raw));
+    } catch {
+      return createEmptyGemSynthHistory();
+    }
+  }
+
+  /**
+   * 追加一次一键合宝石执行记录并落盘。
+   *
+   * @param {object} runData 本次合成步骤与资源消耗
+   * @returns {{ version: number, buckets: Record<string, object>, totals: object, records: Array<object> }}
+   */
+  appendGemSynthHistory(runData) {
+    const next = appendRunToGemSynthHistory(this.getGemSynthHistory(), runData);
+    try {
+      this.localStorage?.setItem?.(GEM_SYNTH_HISTORY_STORAGE_KEY, JSON.stringify(next));
+      this.localStorage?.flushSync?.();
+    } catch {
+      // 忽略存储异常
+    }
+    return next;
+  }
+
+  /**
+   * 清空当前账号持久化的一键合宝石累计历史记录。
+   *
+   * @returns {{ version: number, buckets: Record<string, object>, totals: object, records: Array<object> }}
+   */
+  clearGemSynthHistory() {
+    const empty = createEmptyGemSynthHistory();
+    try {
+      this.localStorage?.removeItem?.(GEM_SYNTH_HISTORY_STORAGE_KEY);
+      this.localStorage?.flushSync?.();
+    } catch {
+      // 忽略存储异常
+    }
+    return empty;
   }
 
   /**

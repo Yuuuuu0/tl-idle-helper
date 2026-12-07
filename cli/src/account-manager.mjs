@@ -3,7 +3,11 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AccountSession } from './account-session.mjs';
-import { buildGemSynthPreview, executeSmartGemSynth } from './gem-synth.mjs';
+import {
+  buildGemSynthPreview,
+  executeSmartGemSynth,
+  summarizeGemSynthHistory,
+} from './gem-synth.mjs';
 import { ItemCatalog } from './item-catalog.mjs';
 import { atomicWriteFileSync } from './storage.mjs';
 import { executeYuanbaoTransfer } from './yuanbao-transfer.mjs';
@@ -907,6 +911,37 @@ export class AccountManager extends EventEmitter {
       ok: true,
       config,
       preview: buildGemSynthPreview(session),
+    };
+  }
+
+  /**
+   * 获取指定账号的一键宝石合成累计历史记录与数学期望对比统计。
+   *
+   * @param {string} accountId 账号 ID
+   * @returns {object} 历史统计视图
+   */
+  getGemSynthHistory(accountId) {
+    const session = this.requireSession(accountId);
+    return {
+      ok: true,
+      accountId: session.config.id,
+      ...summarizeGemSynthHistory(session.getGemSynthHistory()),
+    };
+  }
+
+  /**
+   * 清空指定账号的一键宝石合成累计历史记录。
+   *
+   * @param {string} accountId 账号 ID
+   * @returns {object} 清空后的历史统计视图
+   */
+  clearGemSynthHistory(accountId) {
+    const session = this.requireSession(accountId);
+    const empty = session.clearGemSynthHistory();
+    return {
+      ok: true,
+      accountId: session.config.id,
+      ...summarizeGemSynthHistory(empty),
     };
   }
 
