@@ -10,7 +10,7 @@ import { AccountManager } from '../src/account-manager.mjs';
 import { DEFAULT_SCRIPT_PATH } from '../src/runtime-loader.mjs';
 import { ScriptUpdater } from '../src/script-updater.mjs';
 import { parseTagged } from '../src/serializer.mjs';
-import { ControlServer } from '../src/server.mjs';
+import { ControlServer, getServerAssetKey } from '../src/server.mjs';
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tl-cli-test-takeover-'));
 
@@ -499,17 +499,18 @@ describe('弹窗接管全生命周期（HTTP 入口、HTML 注入、静态代理
         playHtml.includes('<meta name="referrer" content="same-origin" />'),
         'HTML <head> 应包含 same-origin referrer meta 标签',
       );
+      const expectedServerKey = getServerAssetKey(new URL(gameMock.serverUrl).origin);
       assert.ok(
-        playHtml.includes(`'/api/play-proxy/${encodeURIComponent(created.id)}/assets/fallback-app.js'`),
-        'onerror 兜底 /assets/ 应指向同源代理以防上游源站缺少 CORS 头',
+        playHtml.includes(`'/api/play-assets/${expectedServerKey}/assets/fallback-app.js'`),
+        'onerror 兜底 /assets/ 应指向跨账号共享同源代理以防上游源站缺少 CORS 头',
       );
       assert.ok(
         playHtml.includes('"https://tlbb-cdn.example.com/assets/chunk-123.js"'),
         '主资源 /assets/ 应直接指向官方静态 CDN（全账号共享缓存、零服务器中转）',
       );
       assert.ok(
-        playHtml.includes(`data-tlbb-fallback="/api/play-proxy/${encodeURIComponent(created.id)}/assets/index.css"`),
-        'data-tlbb-fallback="/assets/..." 应指向同源代理兜底',
+        playHtml.includes(`data-tlbb-fallback="/api/play-assets/${expectedServerKey}/assets/index.css"`),
+        'data-tlbb-fallback="/assets/..." 应指向跨账号共享同源代理兜底',
       );
       assert.ok(
         playHtml.includes('https://cdn.example.com/assets/app.js'),

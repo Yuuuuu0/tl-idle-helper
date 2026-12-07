@@ -1,8 +1,10 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import WebSocket, { WebSocketServer } from 'ws';
+import { DEFAULT_ASSET_CACHE_MAX_BYTES, GameAssetCache } from './asset-cache.mjs';
 import { buildBrowserVendorBundle } from './runtime-loader.mjs';
 import { ScriptUpdater } from './script-updater.mjs';
 import { parseTagged, stringifyTagged } from './serializer.mjs';
@@ -19,8 +21,6 @@ const TAKEOVER_PASSWORD_PROXY_TOKEN = '__CLI_PASSWORD_PROXY__';
 const UPSTREAM_FETCH_TIMEOUT_MS = 15000;
 const PLAY_HTML_CACHE_TTL_MS = 60000;
 const MAX_PENDING_PROXY_MESSAGES = 256;
-const MAX_ASSET_CACHE_ENTRIES = 256;
-const MAX_ASSET_CACHE_ITEM_BYTES = 512 * 1024;
 const DEFAULT_GAME_SERVER_URL = 'https://tl2.jayczee.top:11212';
 
 const GAME_ASSET_PREFIXES = [
@@ -42,7 +42,7 @@ const GAME_ASSET_EXACT_PATHS = new Set([
 ]);
 
 const GAME_ASSET_EXT_RE =
-  /\.(?:png|jpe?g|webp|gif|svg|ico|woff2?|ttf|otf|eot|css|m?js|json|mp3|wav|ogg|glb|wasm)$/i;
+  /\.(?:avif|png|jpe?g|webp|gif|svg|ico|woff2?|ttf|otf|eot|css|m?js|json|mp3|wav|ogg|glb|wasm|gz)$/i;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -51,6 +51,7 @@ const MIME_TYPES = {
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
+  '.avif': 'image/avif',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
@@ -67,6 +68,7 @@ const MIME_TYPES = {
   '.ogg': 'audio/ogg',
   '.glb': 'model/gltf-binary',
   '.wasm': 'application/wasm',
+  '.gz': 'application/gzip',
   '.map': 'application/json; charset=utf-8',
 };
 
@@ -328,6 +330,20 @@ function isProxyableGameAssetPath(decodedPath) {
 }
 
 /**
+ * 根据区服源站生成确定性短哈希键，使同区服多账号共享同一浏览器静态缓存路径并杜绝任意源站 SSRF。
+ *
+ * @param {string} serverOrigin 规范化区服源站（如 https://tl2.jayczee.top:11212）
+ * @returns {string} 16 位十六进制区服静态资源键
+ */
+export function getServerAssetKey(serverOrigin) {
+  return crypto
+    .createHash('sha256')
+    .update(String(serverOrigin || '').replace(/\/+$/, ''))
+    .digest('hex')
+    .slice(0, 16);
+}
+
+/**
  * 从上游游戏首页 HTML 的 `<meta name="tlbb-static-cdn">` 中提取官方静态 CDN 源站地址。
  *
  * @param {string} rawHtml 上游原始 HTML
@@ -390,7 +406,7 @@ function buildTakeoverBootstrapScript({
   const cleanDirectWs =
     effectiveToken !== TAKEOVER_PASSWORD_PROXY_TOKEN ? String(directWsBaseUrl || '').trim() : '';
 
-  return `<script data-tl-takeover-bootstrap="1">(function(){var titleText=${safeJsonForInlineScript(titleText)};var accountIdEnc=${safeJsonForInlineScript(encodedId)};var ticketVal=${safeJsonForInlineScript(ticket)};var initTokenVal=${safeJsonForInlineScript(effectiveToken)};var assetOriginVal=${safeJsonForInlineScript(cleanAssetOrigin)};var directWsVal=${safeJsonForInlineScript(cleanDirectWs)};try{sessionStorage.setItem('game_session',${safeJsonForInlineScript(JSON.stringify(sessionPayload))});if(typeof sessionStorage.removeItem==='function'){sessionStorage.removeItem('account_logout_notice');}if(typeof localStorage.removeItem==='function'){localStorage.removeItem('tlbb-static-cache-enabled');}localStorage.setItem('game_creds',${safeJsonForInlineScript(JSON.stringify(credsPayload))});localStorage.setItem('tlbb_custom_tab_meta',${safeJsonForInlineScript(JSON.stringify(tabMetaPayload))});document.title=titleText;if(!window.location.hash||window.location.hash.indexOf('#/login')!==-1||window.location.search){if(window.history&&typeof window.history.replaceState==='function'){window.history.replaceState(null,titleText,window.location.pathname+'#/');}else{window.location.hash='#/';}}}catch(e){}var assetPrefixRe=/^\\/(?:appearance|gems|skill-hits|fonts|battlefield|models|audio|assets|src)\\//;function rewriteAssetUrl(raw){if(typeof raw!=='string'||!assetOriginVal)return raw;if(assetPrefixRe.test(raw)||raw==='/art-manifest.json'||raw==='/favicon.png'||raw==='/favicon.ico'){return assetOriginVal+raw;}return raw;}if(assetOriginVal){if(typeof window.fetch==='function'){var nativeFetch=window.fetch;window.fetch=function(input,init){var nextInput=typeof input==='string'?rewriteAssetUrl(input):input;return arguments.length>1?nativeFetch.call(this,nextInput,init):nativeFetch.call(this,nextInput);};}if(typeof Element!=='undefined'&&Element.prototype&&typeof Element.prototype.setAttribute==='function'){var nativeSetAttr=Element.prototype.setAttribute;Element.prototype.setAttribute=function(name,val){var nextVal=(name==='src'||name==='href')&&typeof val==='string'?rewriteAssetUrl(val):val;return nativeSetAttr.call(this,name,nextVal);};}if(typeof HTMLImageElement!=='undefined'&&HTMLImageElement.prototype){var imgDesc=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'src');if(imgDesc&&typeof imgDesc.set==='function'){try{Object.defineProperty(HTMLImageElement.prototype,'src',{configurable:true,enumerable:imgDesc.enumerable,get:imgDesc.get,set:function(v){return imgDesc.set.call(this,typeof v==='string'?rewriteAssetUrl(v):v);}});}catch(e){}}}}if(typeof window.addEventListener==='function'){window.addEventListener('pagehide',function(){try{if(typeof navigator!=='undefined'&&typeof navigator.sendBeacon==='function'){navigator.sendBeacon('/api/accounts/'+accountIdEnc+'/takeover/unload?tk='+encodeURIComponent(ticketVal),'pagehide');}}catch(e){}});}var NativeWebSocket=window.WebSocket;if(typeof NativeWebSocket!=='function')return;function rewriteWsUrl(rawUrl){try{var parsed=new URL(String(rawUrl),window.location.href);if(parsed.pathname==='/ws'){if(directWsVal){var directTarget=new URL(directWsVal);parsed.searchParams.forEach(function(val,key){if(key!=='tk'&&key!=='ticket')directTarget.searchParams.append(key,val);});return{url:directTarget.toString(),isGameWs:true};}var proto=window.location.protocol==='https:'?'wss:':'ws:';var proxyTarget=new URL(proto+'//'+window.location.host+'/api/play-ws/'+accountIdEnc);parsed.searchParams.forEach(function(val,key){if(key!=='tk'&&key!=='ticket')proxyTarget.searchParams.append(key,val);});proxyTarget.searchParams.set('tk',ticketVal);return{url:proxyTarget.toString(),isGameWs:true};}}catch(e){}return{url:rawUrl,isGameWs:false};}function ProxyWebSocket(url,protocols){var resolved=rewriteWsUrl(url);var rewritten=resolved.url;var sock=arguments.length>1?new NativeWebSocket(rewritten,protocols):new NativeWebSocket(rewritten);if(directWsVal&&resolved.isGameWs&&String(rewritten).indexOf('lane=')===-1&&typeof sock.addEventListener==='function'){var onLoginMsg=function(ev){if(!ev||typeof ev.data!=='string')return;if(ev.data.indexOf('LOGIN_RESPONSE')===-1&&ev.data.indexOf('ENTER_GAME_RESPONSE')===-1)return;try{var pkt=JSON.parse(ev.data);if(pkt&&pkt.type==='LOGIN_RESPONSE'){if(pkt.success){sock.removeEventListener('message',onLoginMsg);var nextTok=pkt.data&&typeof pkt.data.sessionToken==='string'?pkt.data.sessionToken.trim():'';if(nextTok&&nextTok!==initTokenVal&&typeof window.fetch==='function'){initTokenVal=nextTok;window.fetch('/api/accounts/'+accountIdEnc+'/takeover/sync-token?tk='+encodeURIComponent(ticketVal),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionToken:nextTok})}).catch(function(){});}}}else if(pkt&&pkt.type==='ENTER_GAME_RESPONSE'){sock.removeEventListener('message',onLoginMsg);}}catch(e){}};sock.addEventListener('message',onLoginMsg);}return sock;}ProxyWebSocket.prototype=NativeWebSocket.prototype;ProxyWebSocket.CONNECTING=NativeWebSocket.CONNECTING;ProxyWebSocket.OPEN=NativeWebSocket.OPEN;ProxyWebSocket.CLOSING=NativeWebSocket.CLOSING;ProxyWebSocket.CLOSED=NativeWebSocket.CLOSED;try{Object.setPrototypeOf(ProxyWebSocket,NativeWebSocket);}catch(e){}window.WebSocket=ProxyWebSocket;})();</script>`;
+  return `<script data-tl-takeover-bootstrap="1">(function(){var titleText=${safeJsonForInlineScript(titleText)};var accountIdEnc=${safeJsonForInlineScript(encodedId)};var ticketVal=${safeJsonForInlineScript(ticket)};var initTokenVal=${safeJsonForInlineScript(effectiveToken)};var assetOriginVal=${safeJsonForInlineScript(cleanAssetOrigin)};var directWsVal=${safeJsonForInlineScript(cleanDirectWs)};try{sessionStorage.setItem('game_session',${safeJsonForInlineScript(JSON.stringify(sessionPayload))});if(typeof sessionStorage.removeItem==='function'){sessionStorage.removeItem('account_logout_notice');}if(typeof localStorage.removeItem==='function'){localStorage.removeItem('tlbb-static-cache-enabled');}localStorage.setItem('game_creds',${safeJsonForInlineScript(JSON.stringify(credsPayload))});localStorage.setItem('tlbb_custom_tab_meta',${safeJsonForInlineScript(JSON.stringify(tabMetaPayload))});document.title=titleText;if(!window.location.hash||window.location.hash.indexOf('#/login')!==-1||window.location.search){if(window.history&&typeof window.history.replaceState==='function'){window.history.replaceState(null,titleText,window.location.pathname+'#/');}else{window.location.hash='#/';}}}catch(e){}var assetPrefixRe=/^\\/(?:appearance|gems|skill-hits|fonts|battlefield|models|audio|assets|src)\\//;function rewriteAssetUrl(raw){if(typeof raw!=='string'||!assetOriginVal)return raw;if(assetPrefixRe.test(raw)||raw==='/art-manifest.json'||raw==='/favicon.png'||raw==='/favicon.ico'){return assetOriginVal+raw;}return raw;}if(assetOriginVal){if(typeof window.fetch==='function'){var nativeFetch=window.fetch;window.fetch=function(input,init){var nextInput=typeof input==='string'?rewriteAssetUrl(input):input;return arguments.length>1?nativeFetch.call(this,nextInput,init):nativeFetch.call(this,nextInput);};}if(typeof XMLHttpRequest!=='undefined'&&XMLHttpRequest.prototype&&typeof XMLHttpRequest.prototype.open==='function'){var nativeXhrOpen=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var args=Array.prototype.slice.call(arguments);if(typeof u==='string')args[1]=rewriteAssetUrl(u);return nativeXhrOpen.apply(this,args);};}if(typeof Element!=='undefined'&&Element.prototype&&typeof Element.prototype.setAttribute==='function'){var nativeSetAttr=Element.prototype.setAttribute;Element.prototype.setAttribute=function(name,val){var nextVal=(name==='src'||name==='href')&&typeof val==='string'?rewriteAssetUrl(val):val;return nativeSetAttr.call(this,name,nextVal);};}function hookUrlProp(Ctor,prop){if(!Ctor||!Ctor.prototype)return;var desc=Object.getOwnPropertyDescriptor(Ctor.prototype,prop);if(desc&&typeof desc.set==='function'){try{Object.defineProperty(Ctor.prototype,prop,{configurable:true,enumerable:desc.enumerable,get:desc.get,set:function(v){return desc.set.call(this,typeof v==='string'?rewriteAssetUrl(v):v);}});}catch(e){}}}if(typeof HTMLImageElement!=='undefined')hookUrlProp(HTMLImageElement,'src');if(typeof HTMLMediaElement!=='undefined')hookUrlProp(HTMLMediaElement,'src');if(typeof HTMLScriptElement!=='undefined')hookUrlProp(HTMLScriptElement,'src');if(typeof HTMLSourceElement!=='undefined')hookUrlProp(HTMLSourceElement,'src');if(typeof HTMLLinkElement!=='undefined')hookUrlProp(HTMLLinkElement,'href');}if(typeof window.addEventListener==='function'){window.addEventListener('pagehide',function(){try{if(typeof navigator!=='undefined'&&typeof navigator.sendBeacon==='function'){navigator.sendBeacon('/api/accounts/'+accountIdEnc+'/takeover/unload?tk='+encodeURIComponent(ticketVal),'pagehide');}}catch(e){}});}var NativeWebSocket=window.WebSocket;if(typeof NativeWebSocket!=='function')return;function rewriteWsUrl(rawUrl){try{var parsed=new URL(String(rawUrl),window.location.href);if(parsed.pathname==='/ws'){if(directWsVal){var directTarget=new URL(directWsVal);parsed.searchParams.forEach(function(val,key){if(key!=='tk'&&key!=='ticket')directTarget.searchParams.append(key,val);});return{url:directTarget.toString(),isGameWs:true};}var proto=window.location.protocol==='https:'?'wss:':'ws:';var proxyTarget=new URL(proto+'//'+window.location.host+'/api/play-ws/'+accountIdEnc);parsed.searchParams.forEach(function(val,key){if(key!=='tk'&&key!=='ticket')proxyTarget.searchParams.append(key,val);});proxyTarget.searchParams.set('tk',ticketVal);return{url:proxyTarget.toString(),isGameWs:true};}}catch(e){}return{url:rawUrl,isGameWs:false};}function ProxyWebSocket(url,protocols){var resolved=rewriteWsUrl(url);var rewritten=resolved.url;var sock=arguments.length>1?new NativeWebSocket(rewritten,protocols):new NativeWebSocket(rewritten);if(directWsVal&&resolved.isGameWs&&String(rewritten).indexOf('lane=')===-1&&typeof sock.addEventListener==='function'){var onLoginMsg=function(ev){if(!ev||typeof ev.data!=='string')return;if(ev.data.indexOf('LOGIN_RESPONSE')===-1&&ev.data.indexOf('ENTER_GAME_RESPONSE')===-1)return;try{var pkt=JSON.parse(ev.data);if(pkt&&pkt.type==='LOGIN_RESPONSE'){if(pkt.success){sock.removeEventListener('message',onLoginMsg);var nextTok=pkt.data&&typeof pkt.data.sessionToken==='string'?pkt.data.sessionToken.trim():'';if(nextTok&&nextTok!==initTokenVal&&typeof window.fetch==='function'){initTokenVal=nextTok;window.fetch('/api/accounts/'+accountIdEnc+'/takeover/sync-token?tk='+encodeURIComponent(ticketVal),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionToken:nextTok})}).catch(function(){});}}}else if(pkt&&pkt.type==='ENTER_GAME_RESPONSE'){sock.removeEventListener('message',onLoginMsg);}}catch(e){}};sock.addEventListener('message',onLoginMsg);}return sock;}ProxyWebSocket.prototype=NativeWebSocket.prototype;ProxyWebSocket.CONNECTING=NativeWebSocket.CONNECTING;ProxyWebSocket.OPEN=NativeWebSocket.OPEN;ProxyWebSocket.CLOSING=NativeWebSocket.CLOSING;ProxyWebSocket.CLOSED=NativeWebSocket.CLOSED;try{Object.setPrototypeOf(ProxyWebSocket,NativeWebSocket);}catch(e){}window.WebSocket=ProxyWebSocket;})();</script>`;
 }
 
 /**
@@ -403,8 +419,12 @@ function buildTakeoverBootstrapScript({
 function rewritePlayHtml(rawHtml, params) {
   const encodedId = encodeURIComponent(params.accountId);
   const serverOrigin = String(params.serverOrigin || '').replace(/\/+$/, '');
+  const proxyOrigin = String(params.proxyOrigin || `/api/play-proxy/${encodedId}`).replace(
+    /\/+$/,
+    '',
+  );
   const assetOrigin = String(params.assetOrigin || serverOrigin).replace(/\/+$/, '');
-  const sameOriginProxyAssets = `/api/play-proxy/${encodedId}/assets/`;
+  const sameOriginProxyAssets = `${proxyOrigin}/assets/`;
   let rewritten = String(rawHtml || '')
     .replace(
       /data-tlbb-fallback=(["'])\/assets\//g,
@@ -486,6 +506,9 @@ export class ControlServer {
    * @param {import('./script-updater.mjs').ScriptUpdater} [options.scriptUpdater] 可选脚本更新器实例
    * @param {number} [options.snapshotIntervalMs=2000] 全量账号摘要推送周期（毫秒）
    * @param {number} [options.panelTickIntervalMs=1000] 订阅账号详情增量推送周期（毫秒）
+   * @param {string} [options.assetCacheDir] 静态资源磁盘缓存目录（默认 `<dataDir>/asset-cache`）
+   * @param {number} [options.assetCacheMaxBytes=DEFAULT_ASSET_CACHE_MAX_BYTES] 静态资源磁盘缓存总容量上限（默认 1 GB）
+   * @param {GameAssetCache} [options.assetCache] 可选注入自定义静态资源缓存实例
    */
   constructor({
     accountManager,
@@ -494,6 +517,9 @@ export class ControlServer {
     scriptUpdater,
     snapshotIntervalMs = 2000,
     panelTickIntervalMs = 1000,
+    assetCacheDir,
+    assetCacheMaxBytes = DEFAULT_ASSET_CACHE_MAX_BYTES,
+    assetCache,
   }) {
     this.accountManager = accountManager;
     this.webDistDir = path.resolve(webDistDir);
@@ -527,7 +553,21 @@ export class ControlServer {
     });
     this.clients = new Set();
     this.playProxyPairs = new Set();
-    this._assetCache = new Map();
+    const resolvedAssetCacheDir =
+      assetCacheDir !== undefined
+        ? assetCacheDir
+        : accountManager?.dataDir
+          ? path.join(accountManager.dataDir, 'asset-cache')
+          : '';
+    this.assetCache =
+      assetCache ||
+      new GameAssetCache({
+        cacheDir: resolvedAssetCacheDir,
+        maxBytes: assetCacheMaxBytes,
+        upstreamTimeoutMs: UPSTREAM_FETCH_TIMEOUT_MS,
+        userAgent: CHROME_USER_AGENT,
+      });
+    this._serverOriginByAssetKey = new Map();
     this._playHtmlCache = new Map();
     this._cdnOriginByServerOrigin = new Map();
     this._stateSeq = 0;
@@ -1188,14 +1228,15 @@ export class ControlServer {
 
     const serverOrigin = serverParsed.origin;
     const encodedId = encodeURIComponent(accountId);
-    // 仅官方 CDN 提供 CORS 响应头可供浏览器直连；游戏服源站不带 CORS，crossorigin 模块脚本与 fetch 直连会被拦截，故无 CDN 时回退同源代理
+    const { proxyOrigin } = this._registerServerAssetOrigin(serverOrigin);
+    // 仅官方 CDN 提供 CORS 响应头可供浏览器直连；游戏服源站不带 CORS，crossorigin 模块脚本与 fetch 直连会被拦截，故无 CDN 时回退跨账号共享同源缓存代理
     const cdnOrigin = extractStaticCdnOrigin(upstreamHtml, '');
     let assetOrigin;
     if (cdnOrigin) {
       assetOrigin = cdnOrigin;
       this._cdnOriginByServerOrigin.set(serverOrigin, cdnOrigin);
     } else {
-      assetOrigin = `/api/play-proxy/${encodedId}`;
+      assetOrigin = proxyOrigin;
       this._cdnOriginByServerOrigin.delete(serverOrigin);
     }
     const wsProto = serverParsed.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -1211,6 +1252,7 @@ export class ControlServer {
       sessionToken: effectiveSessionToken,
       label: session.config.label,
       serverOrigin,
+      proxyOrigin,
       assetOrigin,
       directWsBaseUrl,
     });
@@ -1226,6 +1268,61 @@ export class ControlServer {
   }
 
   /**
+   * 登记区服源站并返回跨账号共享的同源静态资源前缀 `/api/play-assets/:serverKey`。
+   *
+   * @param {string} serverUrl 区服地址
+   * @returns {{ key: string, origin: string, proxyOrigin: string }} 登记结果
+   */
+  _registerServerAssetOrigin(serverUrl) {
+    const origin = new URL(serverUrl).origin;
+    const key = getServerAssetKey(origin);
+    this._serverOriginByAssetKey.set(key, origin);
+    return {
+      key,
+      origin,
+      proxyOrigin: `/api/play-assets/${key}`,
+    };
+  }
+
+  /**
+   * 根据 16 位区服静态标识解析已配置的合法区服源站（仅匹配已配置账号或默认区服，防止任意源站 SSRF）。
+   *
+   * @param {string} assetKey 区服静态资源标识
+   * @returns {string | null} 匹配到的区服源站，未命中返回 null
+   */
+  _resolveServerOriginByAssetKey(assetKey) {
+    if (!assetKey || !/^[0-9a-f]{16}$/.test(assetKey)) return null;
+    const cached = this._serverOriginByAssetKey.get(assetKey);
+    if (cached) return cached;
+
+    if (this.accountManager?.sessions) {
+      for (const session of this.accountManager.sessions.values()) {
+        if (!session?.config?.serverUrl) continue;
+        try {
+          const origin = new URL(session.config.serverUrl).origin;
+          if (getServerAssetKey(origin) === assetKey) {
+            this._serverOriginByAssetKey.set(assetKey, origin);
+            return origin;
+          }
+        } catch {
+          // 忽略异常区服配置
+        }
+      }
+    }
+
+    try {
+      const defaultOrigin = new URL(DEFAULT_GAME_SERVER_URL).origin;
+      if (getServerAssetKey(defaultOrigin) === assetKey) {
+        this._serverOriginByAssetKey.set(assetKey, defaultOrigin);
+        return defaultOrigin;
+      }
+    } catch {
+      // 忽略异常默认地址
+    }
+    return null;
+  }
+
+  /**
    * 根据请求 Referer 或当前活跃账号解析回源游戏静态资源的区服地址。
    *
    * @param {http.IncomingMessage} req HTTP 请求
@@ -1236,6 +1333,11 @@ export class ControlServer {
     if (referer) {
       try {
         const refUrl = new URL(referer, 'http://127.0.0.1');
+        const sharedAssetMatch = refUrl.pathname.match(/^\/api\/play-assets\/([0-9a-f]{16})(?:\/|$)/);
+        if (sharedAssetMatch) {
+          const resolvedOrigin = this._resolveServerOriginByAssetKey(sharedAssetMatch[1]);
+          if (resolvedOrigin) return resolvedOrigin;
+        }
         const playRefMatch =
           refUrl.pathname.match(/^\/play\/([^/?#]+)/) ||
           refUrl.pathname.match(/^\/api\/play-proxy\/([^/?#]+)\//);
@@ -1267,7 +1369,7 @@ export class ControlServer {
   }
 
   /**
-   * 向上游游戏区服透明代理单个静态资源（带同源校验、超时保护与有界内存缓存）。
+   * 向上游游戏区服透明代理单个静态资源（带同源校验、磁盘持久化 LRU 缓存、Gzip 预压缩与 304 协商校验）。
    *
    * @param {string} serverUrl 目标游戏区服地址
    * @param {string} subpath 不含前导斜杠的相对路径
@@ -1312,71 +1414,38 @@ export class ControlServer {
       return;
     }
 
-    const cacheKey = targetUrl.toString();
-    const cached = this._assetCache.get(cacheKey);
-    if (cached) {
-      // 刷新 LRU 访问顺序
-      this._assetCache.delete(cacheKey);
-      this._assetCache.set(cacheKey, cached);
-      const outHeaders = { ...cached.headers, 'content-length': cached.body.length };
-      res.writeHead(200, outHeaders);
-      if (method === 'HEAD') res.end();
-      else res.end(cached.body);
+    await this.assetCache.serve({
+      targetUrl,
+      subpath: decodedSubpath,
+      method,
+      req,
+      res,
+      sendError: sendJson,
+    });
+  }
+
+  /**
+   * 跨账号共享透明代理目标区服静态资源 `/api/play-assets/:serverKey/*`（同服所有账号共用同一浏览器与磁盘缓存）。
+   *
+   * @param {string} assetKey 16 位区服静态标识
+   * @param {string} subpath 资源相对路径
+   * @param {string} rawSearch 原始查询串
+   * @param {string} method HTTP 方法
+   * @param {http.IncomingMessage} req HTTP 请求
+   * @param {http.ServerResponse} res HTTP 响应
+   * @returns {Promise<void>}
+   */
+  async _handleSharedPlayAssetProxy(assetKey, subpath, rawSearch, method, req, res) {
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendJson(res, 405, { error: '静态资源代理仅支持 GET 或 HEAD 请求' });
       return;
     }
-
-    let upstreamRes;
-    try {
-      upstreamRes = await fetch(cacheKey, {
-        method,
-        redirect: 'manual',
-        headers: {
-          'User-Agent': CHROME_USER_AGENT,
-          ...(req.headers.accept ? { Accept: req.headers.accept } : {}),
-        },
-        signal: AbortSignal.timeout(UPSTREAM_FETCH_TIMEOUT_MS),
-      });
-    } catch (err) {
-      sendJson(res, 502, { error: `代理上游静态资源失败：${err?.message || '网络异常'}` });
+    const serverOrigin = this._resolveServerOriginByAssetKey(assetKey);
+    if (!serverOrigin) {
+      sendJson(res, 404, { error: '未知的区服静态资源标识' });
       return;
     }
-
-    const headers = {};
-    for (const key of ['content-type', 'cache-control', 'etag', 'last-modified']) {
-      const val = upstreamRes.headers.get(key);
-      if (val) headers[key] = val;
-    }
-    const contentType = String(headers['content-type'] || '').toLowerCase();
-    const isHtmlPayload = contentType.includes('text/html');
-    if (upstreamRes.status === 200 && !isHtmlPayload && !headers['cache-control']) {
-      headers['cache-control'] = 'public, max-age=86400';
-    }
-
-    if (method === 'HEAD') {
-      res.writeHead(upstreamRes.status, headers);
-      res.end();
-      return;
-    }
-
-    const bodyBuf = Buffer.from(await upstreamRes.arrayBuffer());
-    if (
-      upstreamRes.status === 200 &&
-      !isHtmlPayload &&
-      bodyBuf.length > 0 &&
-      bodyBuf.length <= MAX_ASSET_CACHE_ITEM_BYTES
-    ) {
-      if (this._assetCache.has(cacheKey)) {
-        this._assetCache.delete(cacheKey);
-      } else if (this._assetCache.size >= MAX_ASSET_CACHE_ENTRIES) {
-        const oldestKey = this._assetCache.keys().next().value;
-        if (oldestKey !== undefined) this._assetCache.delete(oldestKey);
-      }
-      this._assetCache.set(cacheKey, { headers: { ...headers }, body: bodyBuf });
-    }
-
-    headers['content-length'] = bodyBuf.length;
-    res.writeHead(upstreamRes.status, headers);
-    res.end(bodyBuf);
+    await this._proxyUpstreamGameAsset(serverOrigin, subpath, rawSearch, method, req, res);
   }
 
   /**
@@ -1465,7 +1534,20 @@ export class ControlServer {
    * @returns {Promise<void>}
    */
   async _handleApiRequest(method, pathname, searchParams, rawSearch, req, res) {
-    // GET/HEAD /api/play-proxy/:id/*（透明代理目标区服静态资源）
+    // GET/HEAD /api/play-assets/:serverKey/*（跨账号共享区服静态资源缓存代理）
+    const sharedAssetMatch = pathname.match(/^\/api\/play-assets\/([^/]+)\/(.+)$/);
+    if (sharedAssetMatch) {
+      await this._handleSharedPlayAssetProxy(
+        sharedAssetMatch[1],
+        sharedAssetMatch[2],
+        rawSearch,
+        method,
+        req,
+        res,
+      );
+      return;
+    }
+    // GET/HEAD /api/play-proxy/:id/*（兼容按账号透明代理目标区服静态资源）
     const playProxyMatch = pathname.match(/^\/api\/play-proxy\/([^/]+)\/(.+)$/);
     if (playProxyMatch) {
       let proxyAccountId;

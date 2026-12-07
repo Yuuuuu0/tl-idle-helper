@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AccountManager } from './account-manager.mjs';
+import { DEFAULT_ASSET_CACHE_MAX_BYTES } from './asset-cache.mjs';
 import { ScriptUpdater } from './script-updater.mjs';
 import { ControlServer } from './server.mjs';
 
@@ -8,18 +9,23 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const CLI_ROOT_DIR = path.resolve(__dirname, '..');
 
+const DEFAULT_ASSET_CACHE_MAX_MB = Math.round(DEFAULT_ASSET_CACHE_MAX_BYTES / (1024 * 1024));
+
 /**
- * 解析 CLI 启动命令行参数（支持 --host / --port / --data-dir / --no-auto-connect / --help）。
+ * 解析 CLI 启动命令行参数（支持 --host / --port / --data-dir / --asset-cache-mb / --no-auto-connect / --help）。
  *
  * @param {Array<string>} [argv=process.argv.slice(2)] 命令行参数数组
- * @returns {{ host: string, port: number, dataDir: string, autoConnect: boolean, help: boolean }} 解析结果
+ * @returns {{ host: string, port: number, dataDir: string, scriptUrl: string, assetCacheMb: number, autoConnect: boolean, help: boolean }} 解析结果
  */
 export function parseCliArgs(argv = process.argv.slice(2)) {
+  const envCacheMb = Number(process.env.ASSET_CACHE_MAX_MB);
   const options = {
     host: process.env.HOST || '127.0.0.1',
     port: Number(process.env.PORT) || 3210,
     dataDir: path.resolve(CLI_ROOT_DIR, 'data'),
     scriptUrl: process.env.SCRIPT_URL || '',
+    assetCacheMb:
+      Number.isFinite(envCacheMb) && envCacheMb >= 0 ? envCacheMb : DEFAULT_ASSET_CACHE_MAX_MB,
     autoConnect: true,
     help: false,
   };
@@ -50,6 +56,16 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
       options.scriptUrl = argv[++i];
     } else if (arg.startsWith('--script-url=')) {
       options.scriptUrl = arg.slice('--script-url='.length);
+    } else if (arg === '--asset-cache-mb' && argv[i + 1]) {
+      const parsed = Number(argv[++i]);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        options.assetCacheMb = parsed;
+      }
+    } else if (arg.startsWith('--asset-cache-mb=')) {
+      const parsed = Number(arg.slice('--asset-cache-mb='.length));
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        options.assetCacheMb = parsed;
+      }
     } else if (arg === '--no-auto-connect') {
       options.autoConnect = false;
     }
@@ -70,8 +86,9 @@ function printHelp() {
 选项:
   --host <地址>       监听主机地址（默认: 127.0.0.1，支持环境变量 HOST）
   --port <端口>       监听端口（默认: 3210，支持环境变量 PORT）
-  --data-dir <目录>   数据与日志持久化目录（默认: ./data）
-  --script-url <链接> 首次启动自动下载挂机脚本的上游链接（默认使用 GitHub 加速通道）
+  --data-dir <目录>        数据与日志持久化目录（默认: ./data）
+  --asset-cache-mb <MB>    静态资源磁盘缓存上限 MB（默认: 1024，即 1GB；支持环境变量 ASSET_CACHE_MAX_MB）
+  --script-url <链接>      首次启动自动下载挂机脚本的上游链接（默认使用 GitHub 加速通道）
   --no-auto-connect   启动时不自动连接 autoConnect=true 的账号
   -h, --help          显示帮助信息
 `);
@@ -105,7 +122,11 @@ export async function main() {
   }
 
   const accountManager = new AccountManager({ dataDir: options.dataDir, scriptPath });
-  const server = new ControlServer({ accountManager, scriptPath });
+  const server = new ControlServer({
+    accountManager,
+    scriptPath,
+    assetCacheMaxBytes: Math.floor(options.assetCacheMb * 1024 * 1024),
+  });
   const listening = await server.listen({ host: options.host, port: options.port });
 
   const totalAccounts = accountManager.sessions.size;
