@@ -19,6 +19,7 @@ import AccountFormModal from './components/AccountFormModal.vue';
 import CloneConfigModal from './components/CloneConfigModal.vue';
 import MatrixBackupModal from './components/MatrixBackupModal.vue';
 import ScriptUpdateModal from './components/ScriptUpdateModal.vue';
+import GemSynthModal from './components/GemSynthModal.vue';
 import TradeCatalogModal from './components/TradeCatalogModal.vue';
 import YuanbaoTransferModal from './components/YuanbaoTransferModal.vue';
 
@@ -91,6 +92,7 @@ const {
   handleAccountAction,
   handleTakeoverAccount,
   handleTransferYuanbao,
+  handleExecuteGemSynth,
   handleBatchAction,
   handleCloneConfig,
   handleExportSingleAccount,
@@ -105,6 +107,7 @@ const sidebarFilter = ref('all');
 const backupModalOpen = ref(false);
 const scriptModalOpen = ref(false);
 const transferModalOpen = ref(false);
+const gemSynthModalOpen = ref(false);
 const tradeCatalogModalOpen = ref(false);
 const tradeCatalogInitialTab = ref('catalog');
 
@@ -263,6 +266,10 @@ function openTransferYuanbaoModal() {
   transferModalOpen.value = true;
 }
 
+function openGemSynthModal() {
+  gemSynthModalOpen.value = true;
+}
+
 function openTradeCatalogModal(initialTab = 'catalog') {
   tradeCatalogInitialTab.value = typeof initialTab === 'string' ? initialTab : 'catalog';
   tradeCatalogModalOpen.value = true;
@@ -344,6 +351,7 @@ async function handleCloneSubmit(payload) {
           @edit="openEditModal"
           @open-create="openCreateModal"
           @open-clone="openCloneModal"
+          @open-gem-synth="openGemSynthModal"
           @open-trade-catalog="openTradeCatalogModal"
           @export-account="handleExportSingleAccount"
           @import-account-file="handleImportSingleAccountFile"
@@ -383,6 +391,12 @@ async function handleCloneSubmit(payload) {
         v-model:open="transferModalOpen"
         :accounts="accounts"
         :executor="handleTransferYuanbao"
+      />
+
+      <GemSynthModal
+        v-model:open="gemSynthModalOpen"
+        :account="selectedAccount"
+        :executor="handleExecuteGemSynth"
       />
 
       <TradeCatalogModal

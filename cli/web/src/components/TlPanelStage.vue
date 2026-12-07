@@ -14,6 +14,7 @@ import {
   Crown,
   Download,
   ExternalLink,
+  Gem,
   KeyRound,
   Layers,
   Loader2,
@@ -72,6 +73,7 @@ const emit = defineEmits([
   'edit',
   'open-create',
   'open-clone',
+  'open-gem-synth',
   'open-trade-catalog',
   'export-account',
   'import-account-file',
@@ -393,6 +395,18 @@ onBeforeUnmount(() => {
           <span>立即连接</span>
         </a-button>
 
+        <a-tooltip title="跳过 1~2 级宝石，按数学最优策略一键合成背包 3 级及以上指定宝石，支持自动补买合成符">
+          <a-button
+            size="small"
+            class="stage-gem-synth-btn"
+            :disabled="!isOnline || busy"
+            @click="emit('open-gem-synth')"
+          >
+            <Gem :size="13" />
+            <span>一键合宝石</span>
+          </a-button>
+        </a-tooltip>
+
         <a-tooltip title="从全量游戏物品清单盲选或以自定义列表方式批量配置商会上架（支持最多 200 条）">
           <a-button
             size="small"
@@ -670,6 +684,17 @@ onBeforeUnmount(() => {
   border-color: rgba(242, 211, 138, 0.72) !important;
   background: rgba(226, 189, 107, 0.18) !important;
   color: #fff6dc !important;
+}
+
+.stage-gem-synth-btn:not(:disabled) {
+  border-color: rgba(108, 203, 95, 0.36) !important;
+  color: #c5f3bc !important;
+}
+
+.stage-gem-synth-btn:not(:disabled):hover {
+  border-color: rgba(126, 224, 113, 0.72) !important;
+  background: rgba(108, 203, 95, 0.16) !important;
+  color: #e9ffe4 !important;
 }
 
 .stage-actions {

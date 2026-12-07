@@ -302,3 +302,38 @@ export function syncItemCatalog(payload = {}) {
     body: JSON.stringify(payload),
   });
 }
+
+/**
+ * 获取指定账号的背包 3 级及以上宝石一键最优合成预览与配置。
+ * @param {string} id 账号实例 ID
+ * @returns {Promise<object>} 预览对象
+ */
+export function fetchGemSynthPreview(id) {
+  return request(`/api/accounts/${encodeURIComponent(id)}/gem-synth/preview`);
+}
+
+/**
+ * 保存指定账号的一键宝石合成勾选与补符配置。
+ * @param {string} id 账号实例 ID
+ * @param {object} config 合成配置
+ * @returns {Promise<{ ok: boolean, config: object, preview: object }>}
+ */
+export function saveGemSynthConfig(id, config) {
+  return request(`/api/accounts/${encodeURIComponent(id)}/gem-synth/config`, {
+    method: 'PUT',
+    body: JSON.stringify(config || {}),
+  });
+}
+
+/**
+ * 触发指定账号执行背包 3 级及以上宝石一键最优合成。
+ * @param {string} id 账号实例 ID
+ * @param {object} config 本次合成配置（执行前自动持久化）
+ * @returns {Promise<object>} 执行结果统计与最新预览
+ */
+export function executeGemSynth(id, config) {
+  return request(`/api/accounts/${encodeURIComponent(id)}/gem-synth/execute`, {
+    method: 'POST',
+    body: JSON.stringify(config || {}),
+  });
+}

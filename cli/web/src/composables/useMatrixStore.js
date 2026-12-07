@@ -10,6 +10,7 @@ import {
   closeAccountTakeover,
   createAccount,
   deleteAccount,
+  executeGemSynth,
   exportAccountData,
   exportMatrixBundle,
   fetchAccounts,
@@ -695,6 +696,22 @@ export function useMatrixStore(options = {}) {
     }
   }
 
+  /**
+   * 为指定账号执行背包 3 级及以上宝石一键最优合成，并同步最新账号摘要。
+   * @param {string} accountId 账号实例 ID
+   * @param {object} config 合成配置
+   * @returns {Promise<object>} 执行汇总结果
+   */
+  async function handleExecuteGemSynth(accountId, config) {
+    const res = await executeGemSynth(accountId, config);
+    if (Array.isArray(res?.accounts)) {
+      applyAccountsSnapshot(res.accounts, res.seq);
+    } else {
+      await refreshAccounts({ silent: true });
+    }
+    return res;
+  }
+
   let clockTimer = null;
 
   onMounted(() => {
@@ -740,6 +757,7 @@ export function useMatrixStore(options = {}) {
     handleAccountAction,
     handleTakeoverAccount,
     handleTransferYuanbao,
+    handleExecuteGemSynth,
     handleBatchAction,
     handleCloneConfig,
     handleExportSingleAccount,
