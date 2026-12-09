@@ -1,8 +1,9 @@
 <script setup>
 /**
- * 小号未绑定物品一键归集给目标账号工作台弹窗（配置选品预览 + 执行结果明细二合一）。
- * 支持选择目标接收账号并实时检视三栏背包容量、按同区服勾选来源账号、
- * 按分类与关键字筛选背包未绑定物品、1 铜币九州商会定向归集并展示逐项入包/待领战报。
+ * 小号未绑定物品一键归集给目标账号工作台弹窗（高密度 RPG 背包选品预览 + 执行结果战报二合一）。
+ * 支持紧凑检视目标接收账号三栏背包容量、可折叠多小号来源勾选、
+ * 一级分类 × 细分子类 × 多等级（碎片/1~5级+/≥2~4级）二维联动筛选、
+ * 批量加选/减选/高价值精选，以及 1 铜币九州商会定向归集与逐号明细展示。
  */
 import { computed, ref, watch } from 'vue';
 import { message } from 'ant-design-vue';
@@ -10,20 +11,26 @@ import {
   AlertTriangle,
   ArrowRight,
   Backpack,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Coins,
   Crown,
+  Gem,
   Inbox,
   Info,
+  Layers,
   Loader2,
   Lock,
   Package,
   RefreshCw,
+  RotateCcw,
   Search,
   Server,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Users,
   XCircle,
@@ -37,11 +44,14 @@ import {
 } from '../utils/format.js';
 import {
   buildCategoryCounts,
+  buildSubKindCounts,
+  buildTierFilterCounts,
   buildTransferItemsSubmission,
   filterSelectedAccountGroups,
   getInventorySlotSeverity,
   isAccountOnlineReady,
   pickDefaultMainAccountId,
+  pickHighValueItemUids,
   pickInitialSourceAccountIds,
   pickRecommendedItemUids,
   reconcileSelectionOnRefresh,
@@ -51,6 +61,16 @@ import {
   summarizeTransferItemsResult,
   toggleSourceAccountSelection,
 } from '../utils/item-transfer.js';
+
+const SHORT_CATEGORY_BADGE_MAP = {
+  material: '材料',
+  gem: '宝石',
+  fragment: '残页',
+  pet: '珍兽',
+  consumable: '消耗',
+  equip: '装备',
+  other: '其他',
+};
 
 const props = defineProps({
   open: {
@@ -83,7 +103,10 @@ const transferResult = ref(null);
 const selectedSourceIds = ref([]);
 const selectedItemUids = ref([]);
 const activeCategory = ref('all');
+const activeSubKind = ref('all');
+const activeTierFilter = ref('all');
 const searchKeyword = ref('');
+const sourceSectionCollapsed = ref(false);
 const collapsedAccountIds = ref([]);
 
 /** 预览请求递增序号，丢弃切换大号或快速刷新时滞后返回的旧响应 */
@@ -175,7 +198,7 @@ const selectedCountByAccount = computed(() => {
   return map;
 });
 
-/** 当前已选来源账号下各分类的可选格数统计 */
+/** 当前已选来源账号下各一级分类的可选格数统计 */
 const categoryCounts = computed(() => {
   return buildCategoryCounts(sourceAccounts.value, selectedSourceIds.value);
 });
@@ -188,7 +211,47 @@ const categorySegmentedOptions = computed(() => {
   }));
 });
 
-/** 按已选来源账号分组并应用分类与关键字筛选后的物品列表 */
+/** 当前一级分类下的细分子类胶囊计数列表 */
+const subKindCounts = computed(() => {
+  return buildSubKindCounts(sourceAccounts.value, selectedSourceIds.value, activeCategory.value);
+});
+
+/** 当前分类与细分子类下的等级筛选胶囊计数列表 */
+const tierFilterCounts = computed(() => {
+  return buildTierFilterCounts(
+    sourceAccounts.value,
+    selectedSourceIds.value,
+    activeCategory.value,
+    activeSubKind.value,
+  );
+});
+
+/** 等级筛选中的阈值快捷项（>=2级 / >=3级 / >=4级） */
+const tierRangeOptions = computed(() => {
+  return tierFilterCounts.value.filter((opt) => opt.group === 'range');
+});
+
+/** 等级筛选中的精确等级项（碎片 / 1级~5级+） */
+const tierExactOptions = computed(() => {
+  return tierFilterCounts.value.filter((opt) => opt.group === 'exact');
+});
+
+/** 等级筛选的「全部等级」入口项 */
+const tierAllOption = computed(() => {
+  return tierFilterCounts.value.find((opt) => opt.key === 'all') || null;
+});
+
+/** 当前是否激活了任意筛选条件（分类、子类、等级或关键字） */
+const hasActiveFilter = computed(() => {
+  return (
+    activeCategory.value !== 'all' ||
+    activeSubKind.value !== 'all' ||
+    activeTierFilter.value !== 'all' ||
+    Boolean(String(searchKeyword.value || '').trim())
+  );
+});
+
+/** 按已选来源账号分组并应用二维筛选与关键字后的完整分组列表 */
 const visibleGroups = computed(() => {
   return filterSelectedAccountGroups({
     sourceAccounts: sourceAccounts.value,
@@ -196,7 +259,21 @@ const visibleGroups = computed(() => {
     selectedItemUids: selectedItemUids.value,
     category: activeCategory.value,
     keyword: searchKeyword.value,
+    subKind: activeSubKind.value,
+    tierFilter: activeTierFilter.value,
   });
+});
+
+/** 实际渲染的账号分组：处于筛选态时自动隐藏无匹配物品的空账号分组 */
+const displayedGroups = computed(() => {
+  if (!hasActiveFilter.value) return visibleGroups.value;
+  return visibleGroups.value.filter((group) => group.visibleItems.length > 0);
+});
+
+/** 筛选态下被自动折叠隐藏的空账号数量 */
+const hiddenEmptyGroupCount = computed(() => {
+  if (!hasActiveFilter.value) return 0;
+  return Math.max(0, visibleGroups.value.length - displayedGroups.value.length);
 });
 
 /** 当前筛选条件下的全部可见可选物品统计 */
@@ -258,6 +335,23 @@ function formatReceiverOption(acc) {
 }
 
 /**
+ * 格式化来源账号胶囊的悬浮提示详情。
+ * @param {object} acc 来源账号条目
+ * @returns {string} 提示文案
+ */
+function formatSourceTooltip(acc) {
+  const identity = acc.roleName
+    ? `${acc.label}（${acc.roleName}${acc.roleLevel > 0 ? ` Lv.${acc.roleLevel}` : ''}）`
+    : acc.label || acc.accountId;
+  if (!acc.eligible) {
+    return `${identity} · ${acc.disabledReason || '不可选'}`;
+  }
+  const checked = selectedCountByAccount.value[acc.accountId] || 0;
+  const lockedText = acc.lockedSlotCount > 0 ? ` · ${acc.lockedSlotCount} 格受限` : '';
+  return `${identity} · 已选 ${checked}/${acc.tradableSlotCount} 格可交易物品${lockedText}`;
+}
+
+/**
  * 判断某来源账号的背包分组当前是否处于折叠状态。
  * @param {string} accountId 来源账号 ID
  * @returns {boolean} 是否折叠
@@ -276,6 +370,23 @@ function toggleGroupCollapse(accountId) {
   } else {
     collapsedAccountIds.value = [...collapsedAccountIds.value, accountId];
   }
+}
+
+/**
+ * 折叠或展开区块 02「选择来源账号」，动态释放背包网格纵向可视高度。
+ */
+function toggleSourceSectionCollapse() {
+  sourceSectionCollapsed.value = !sourceSectionCollapsed.value;
+}
+
+/**
+ * 重置全部物品筛选条件（分类、细分子类、等级与搜索关键字）。
+ */
+function resetItemFilters() {
+  activeCategory.value = 'all';
+  activeSubKind.value = 'all';
+  activeTierFilter.value = 'all';
+  searchKeyword.value = '';
 }
 
 /**
@@ -341,7 +452,10 @@ watch(
     errorMessage.value = '';
     transferResult.value = null;
     activeCategory.value = 'all';
+    activeSubKind.value = 'all';
+    activeTierFilter.value = 'all';
     searchKeyword.value = '';
+    sourceSectionCollapsed.value = false;
     collapsedAccountIds.value = [];
     const defaultMain = pickDefaultMainAccountId(props.accounts);
     mainAccountId.value = defaultMain;
@@ -355,17 +469,51 @@ watch(mainAccountId, (nextId, prevId) => {
   if (!props.open || transferResult.value || !nextId || nextId === prevId) return;
   if (nextId === lastRequestedMainId) return;
   activeCategory.value = 'all';
+  activeSubKind.value = 'all';
+  activeTierFilter.value = 'all';
   searchKeyword.value = '';
   collapsedAccountIds.value = [];
   void loadPreview({ targetMainId: nextId, mode: 'reset' });
 });
 
+// 切换一级分类时自动重置细分子类与等级筛选
+watch(activeCategory, () => {
+  activeSubKind.value = 'all';
+  activeTierFilter.value = 'all';
+});
+
+// 切换细分子类或等级选项集合变化时，若当前等级筛选已不适用则自动重置
+watch(
+  [activeSubKind, () => tierFilterCounts.value.map((opt) => opt.key).join(',')],
+  () => {
+    if (activeTierFilter.value === 'all') return;
+    const availableKeys = new Set(tierFilterCounts.value.map((opt) => opt.key));
+    if (availableKeys.size === 0 || !availableKeys.has(activeTierFilter.value)) {
+      activeTierFilter.value = 'all';
+    }
+  },
+);
+
+// 来源账号或数据刷新导致当前已选细分子类不可用时自动回退至全部子类
+watch(
+  () => subKindCounts.value.map((opt) => opt.key).join(','),
+  () => {
+    if (activeSubKind.value === 'all') return;
+    const availableKeys = new Set(subKindCounts.value.map((opt) => opt.key));
+    if (availableKeys.size === 0 || !availableKeys.has(activeSubKind.value)) {
+      activeSubKind.value = 'all';
+    }
+  },
+);
+
 /**
- * 手动刷新同区服账号实时背包，同时保留用户已勾选且依然存在的账号与物品 uid。
+ * 手动刷新同区服账号实时背包：已有预览时保留用户已勾选且依然存在的账号与物品 uid；
+ * 若当前预览为空（如首次加载或切号失败后重试），则按默认推荐策略重新初始化勾选。
  */
 function handleRefreshPreview() {
   if (submitting.value || loadingPreview.value) return;
-  void loadPreview({ targetMainId: mainAccountId.value, mode: 'preserve' });
+  const mode = preview.value ? 'preserve' : 'reset';
+  void loadPreview({ targetMainId: mainAccountId.value, mode });
 }
 
 /**
@@ -453,9 +601,9 @@ function toggleGroupVisibleItems(group) {
 }
 
 /**
- * 将当前所选账号下符合当前分类与搜索条件的全部可交易物品加入已选集合。
+ * 加选当前筛选：将当前筛选条件下全部可见可交易物品并入已选集合。
  */
-function selectAllVisibleItems() {
+function selectCurrentFilter() {
   if (submitting.value) return;
   const merged = new Set(selectedItemUids.value);
   for (const group of visibleGroups.value) {
@@ -467,9 +615,32 @@ function selectAllVisibleItems() {
 }
 
 /**
- * 应用「推荐勾选（排除消耗品）」策略，选中已选账号下全部 defaultChecked === true 的物品。
+ * 取消当前筛选：将当前筛选条件下全部可见可交易物品从已选集合中批量移除。
  */
-function selectRecommendedItems() {
+function deselectCurrentFilter() {
+  if (submitting.value) return;
+  const removeSet = new Set();
+  for (const group of visibleGroups.value) {
+    for (const uid of group.visibleTradableUids) {
+      removeSet.add(uid);
+    }
+  }
+  if (removeSet.size === 0) return;
+  selectedItemUids.value = selectedItemUids.value.filter((uid) => !removeSet.has(uid));
+}
+
+/**
+ * 高价值精选：一键勾选 >=3级宝石、成品棉布/秘银/精铁、>=3级万灵石、符咒精华、秘籍残页、珍兽用品及高星强化未绑装备。
+ */
+function applyHighValueSelection() {
+  if (submitting.value) return;
+  selectedItemUids.value = pickHighValueItemUids(sourceAccounts.value, selectedSourceIds.value);
+}
+
+/**
+ * 推荐勾选（排除消耗品）：选中已选账号下全部 `defaultChecked === true` 的未绑定物品。
+ */
+function applyRecommendedSelection() {
   if (submitting.value) return;
   selectedItemUids.value = pickRecommendedItemUids(sourceAccounts.value, selectedSourceIds.value);
 }
@@ -483,9 +654,9 @@ function clearSelectedItems() {
 }
 
 /**
- * 判断物品是否需要显示装备徽标（强化等级 / 星级）。
+ * 判断装备物品的星级与强化微标文案（如 `6星 +2`）。
  * @param {object} item 物品记录
- * @returns {string} 装备徽标文案，非装备或无强化星级时返回空串
+ * @returns {string} 装备微标文案，非装备或无强化星级时返回空串
  */
 function formatEquipBadge(item) {
   const parts = [];
@@ -495,7 +666,48 @@ function formatEquipBadge(item) {
 }
 
 /**
- * 判断副标题是否需要与分类标签分开展示（避免两者完全相同时重复渲染）。
+ * 解析 RPG 背包小格左上角的分级或分类角标文本。
+ * @param {object} item 附带分级元数据的物品记录
+ * @returns {string} 角标文案
+ */
+function getSlotCornerBadge(item) {
+  const badge = String(item?.tierBadge || '').trim();
+  if (badge) return badge;
+  return SHORT_CATEGORY_BADGE_MAP[item?.normalizedCategory] || '物品';
+}
+
+/**
+ * 按物品分级与子类映射 RPG 背包小格的色彩品质层级。
+ * @param {object} item 附带分级元数据的物品记录
+ * @returns {'mythic'|'epic'|'rare'|'common'|'piece'|'scroll'|'charm'|'pet'|'equip'|'muted'} 品质色调键
+ */
+function resolveSlotTierTone(item) {
+  if (!item) return 'muted';
+  if (item.isPiece) return 'piece';
+  if (item.hasTier) {
+    const lv = Number(item.tierLevel) || 0;
+    if (lv >= 5) return 'mythic';
+    if (lv === 4) return 'epic';
+    if (lv === 3) return 'rare';
+    if (lv >= 1) return 'common';
+  }
+  if (item.normalizedCategory === 'fragment' || item.subKind === 'pet_book') {
+    return 'scroll';
+  }
+  if (item.subKind === 'enhance_charm') {
+    return 'charm';
+  }
+  if (item.normalizedCategory === 'pet') {
+    return 'pet';
+  }
+  if (item.normalizedCategory === 'equip') {
+    return 'equip';
+  }
+  return 'muted';
+}
+
+/**
+ * 判断悬浮提示中是否需要额外展示副标题（避免与分类名完全重复）。
  * @param {object} item 物品记录
  * @returns {boolean} 是否展示副标题
  */
@@ -550,11 +762,13 @@ async function handleExecuteTransfer() {
 }
 
 /**
- * 从执行结果明细返回配置选品视图，并重新拉取最新背包预览。
+ * 从执行结果明细返回配置选品视图，重置筛选条件与折叠状态，并重新拉取最新背包预览。
  */
 function handleContinueTransfer() {
   transferResult.value = null;
   errorMessage.value = '';
+  resetItemFilters();
+  collapsedAccountIds.value = [];
   void loadPreview({ targetMainId: mainAccountId.value, mode: 'reset' });
 }
 
@@ -570,7 +784,8 @@ function handleClose() {
 <template>
   <a-modal
     :open="open"
-    :width="920"
+    :width="1040"
+    :style="{ top: '24px', maxWidth: 'calc(100vw - 32px)' }"
     :footer="null"
     :closable="!submitting"
     :mask-closable="!submitting"
@@ -665,7 +880,7 @@ function handleClose() {
         </div>
       </div>
 
-      <!-- 按账号分组的执行明细列表 -->
+      <!-- 按账号分组的执行明细多列网格 -->
       <section class="panel-section">
         <div class="section-head">
           <span class="step-index">明细</span>
@@ -686,41 +901,46 @@ function handleClose() {
                 <span v-if="accRes.roleName" class="row-role">{{ accRes.roleName }}</span>
               </div>
               <div class="result-account-stats tabular-nums">
-                <span class="acc-stat-ok">成功 {{ accRes.transferredSlots }} 格 · {{ formatExactYuanbao(accRes.transferredUnits) }} 件</span>
+                <span class="acc-stat-ok">
+                  成功 {{ accRes.transferredSlots }} 格 · {{ formatExactYuanbao(accRes.transferredUnits) }} 件
+                </span>
                 <span v-if="accRes.skippedSlots > 0" class="acc-stat-warn">跳过 {{ accRes.skippedSlots }}</span>
                 <span v-if="accRes.failedSlots > 0" class="acc-stat-err">失败 {{ accRes.failedSlots }}</span>
               </div>
             </div>
 
-            <div class="result-items-list">
-              <div
+            <div class="result-items-grid">
+              <a-tooltip
                 v-for="item in accRes.items || []"
                 :key="item.uid || `${accRes.accountId}:${item.id}`"
-                class="result-item-row"
-                :class="`result-item-row--${resolveResultItemBadge(item).rowTone}`"
+                :title="item.reason ? `${item.name} · ${item.reason}` : item.name"
               >
-                <div class="result-item-main">
-                  <strong class="result-item-name">{{ item.name }}</strong>
-                  <span class="result-item-qty tabular-nums">
-                    <template v-if="item.status === 'ok' && item.transferredCount !== item.requestedCount">
-                      {{ item.transferredCount }}/{{ item.requestedCount }}
-                    </template>
-                    <template v-else-if="item.status === 'ok'">
-                      ×{{ item.transferredCount }}
-                    </template>
-                    <template v-else>
-                      ×{{ item.requestedCount }}
-                    </template>
-                  </span>
+                <div
+                  class="result-item-card"
+                  :class="`result-item-card--${resolveResultItemBadge(item).rowTone}`"
+                >
+                  <div class="result-item-card-top">
+                    <strong class="result-item-name">{{ item.name }}</strong>
+                    <span class="result-item-qty tabular-nums">
+                      <template v-if="item.status === 'ok' && item.transferredCount !== item.requestedCount">
+                        {{ item.transferredCount }}/{{ item.requestedCount }}
+                      </template>
+                      <template v-else-if="item.status === 'ok'">
+                        ×{{ item.transferredCount }}
+                      </template>
+                      <template v-else>
+                        ×{{ item.requestedCount }}
+                      </template>
+                    </span>
+                  </div>
+                  <div class="result-item-card-foot">
+                    <a-tag :color="resolveResultItemBadge(item).color" class="compact-tag">
+                      {{ resolveResultItemBadge(item).label }}
+                    </a-tag>
+                    <span v-if="item.reason" class="result-item-reason">{{ item.reason }}</span>
+                  </div>
                 </div>
-
-                <div class="result-item-right">
-                  <span v-if="item.reason" class="result-item-reason">{{ item.reason }}</span>
-                  <a-tag :color="resolveResultItemBadge(item).color" class="compact-tag">
-                    {{ resolveResultItemBadge(item).label }}
-                  </a-tag>
-                </div>
-              </div>
+              </a-tooltip>
             </div>
           </div>
         </div>
@@ -731,7 +951,7 @@ function handleClose() {
         </div>
       </section>
 
-      <div class="modal-footer-bar">
+      <div class="result-footer-bar">
         <a-button @click="handleContinueTransfer">
           <RefreshCw :size="13" />
           <span>继续归集其余物品</span>
@@ -744,13 +964,88 @@ function handleClose() {
     </div>
 
     <!-- 视图一：配置选品预览视图 -->
-    <div v-else class="transfer-layout">
-      <!-- 区块 01 · 选择目标接收账号 -->
-      <section class="panel-section">
-        <div class="section-head">
-          <span class="step-index">01</span>
-          <strong class="section-title">选择目标接收账号</strong>
-          <div class="head-actions">
+    <div v-else class="transfer-layout transfer-layout--compact">
+      <!-- 区块 01 · 目标接收账号单行紧凑栏 -->
+      <section class="panel-section panel-section--receiver">
+        <div class="receiver-compact-bar">
+          <div class="receiver-select-slot">
+            <span class="step-index">01</span>
+            <span class="receiver-slot-label">接收</span>
+            <a-select
+              v-model:value="mainAccountId"
+              size="small"
+              placeholder="选择目标接收账号"
+              class="receiver-select-control"
+              :disabled="submitting"
+            >
+              <a-select-option
+                v-for="acc in receiverOptions"
+                :key="acc.id"
+                :value="acc.id"
+              >
+                {{ formatReceiverOption(acc) }}
+              </a-select-option>
+            </a-select>
+          </div>
+
+          <div v-if="receiverInfo" class="receiver-compact-status">
+            <span
+              class="mini-role-badge"
+              :class="receiverInfo.roleTag === 'main' ? 'mini-role-badge--main' : 'mini-role-badge--alt'"
+            >
+              <Crown v-if="receiverInfo.roleTag === 'main'" :size="10" />
+              <Users v-else :size="10" />
+              <span>{{ receiverInfo.roleTag === 'main' ? '大号' : '小号' }}</span>
+            </span>
+            <span
+              class="online-dot"
+              :class="receiverInfo.onlineReady ? 'online-dot--on' : 'online-dot--off'"
+              :title="receiverInfo.onlineReady ? '在线就绪' : '未在线'"
+            />
+            <strong class="receiver-compact-role" :title="receiverInfo.role?.nickname || receiverInfo.label">
+              {{
+                receiverInfo.role
+                  ? `${receiverInfo.role.nickname} · ${formatSectName(receiverInfo.role.sect)} Lv.${receiverInfo.role.level}`
+                  : receiverInfo.label || '未加载角色'
+              }}
+            </strong>
+            <span class="receiver-compact-meta tabular-nums">
+              <Server :size="11" />
+              <span>{{ formatServerHost(receiverInfo.serverUrl) }}</span>
+            </span>
+            <span class="receiver-compact-coins tabular-nums">
+              <Coins :size="11" class="coin-inline" />
+              <span>{{ formatCoins(receiverInfo.role?.money) }}</span>
+            </span>
+          </div>
+
+          <div class="receiver-compact-right">
+            <div v-if="inventoryBars.length > 0" class="usage-inline-pills tabular-nums">
+              <a-tooltip
+                v-for="bar in inventoryBars"
+                :key="bar.key"
+                :title="`${bar.label}栏已用 ${bar.used}/${bar.cap}（剩余 ${bar.free} 空位${bar.severity === 'full' ? ' · 满格将暂存商会待领' : ''}）`"
+              >
+                <div class="usage-pill" :class="`usage-pill--${bar.severity}`">
+                  <div class="usage-pill-row">
+                    <span class="usage-pill-name">{{ bar.label }}</span>
+                    <strong class="usage-pill-val">{{ bar.used }}/{{ bar.cap }}</strong>
+                  </div>
+                  <div class="usage-pill-track">
+                    <div class="usage-pill-fill" :style="{ width: `${bar.percent}%` }" />
+                  </div>
+                </div>
+              </a-tooltip>
+              <a-tooltip
+                v-if="hasTightInventory"
+                title="接收账号部分背包分栏接近或已满格，超出部分将安全存放在九州商会「待领取」"
+              >
+                <span class="usage-warn-badge">
+                  <Backpack :size="12" />
+                </span>
+              </a-tooltip>
+            </div>
+
             <a-tooltip title="重新扫描同区服账号实时背包与接收方格位（保留已勾选物品）">
               <a-button
                 size="small"
@@ -765,106 +1060,30 @@ function handleClose() {
           </div>
         </div>
 
-        <a-select
-          v-model:value="mainAccountId"
-          placeholder="请选择接收未绑定物品的目标账号"
-          style="width: 100%"
-          :disabled="submitting"
-        >
-          <a-select-option
-            v-for="acc in receiverOptions"
-            :key="acc.id"
-            :value="acc.id"
-          >
-            {{ formatReceiverOption(acc) }}
-          </a-select-option>
-        </a-select>
-
-        <div v-if="receiverInfo" class="receiver-stage">
-          <div class="receiver-identity">
-            <div class="receiver-name-row">
-              <span
-                class="mini-role-badge"
-                :class="receiverInfo.roleTag === 'main' ? 'mini-role-badge--main' : 'mini-role-badge--alt'"
-              >
-                <Crown v-if="receiverInfo.roleTag === 'main'" :size="10" />
-                <Users v-else :size="10" />
-                <span>{{ receiverInfo.roleTag === 'main' ? '大号' : '小号' }}</span>
-              </span>
-              <strong class="receiver-role">
-                {{
-                  receiverInfo.role
-                    ? `${receiverInfo.role.nickname} · ${formatSectName(receiverInfo.role.sect)} Lv.${receiverInfo.role.level}`
-                    : receiverInfo.label || '尚未加载角色'
-                }}
-              </strong>
-              <a-tag :color="receiverInfo.onlineReady ? 'success' : 'error'" class="compact-tag">
-                {{ receiverInfo.onlineReady ? '在线就绪' : '未在线' }}
-              </a-tag>
-            </div>
-            <div class="receiver-meta-row">
-              <span class="receiver-server">
-                <Server :size="11" />
-                <span>{{ formatServerHost(receiverInfo.serverUrl) }}</span>
-              </span>
-              <span class="meta-dot">·</span>
-              <span class="receiver-coins tabular-nums">
-                <Coins :size="11" class="coin-inline" />
-                <span>当前铜币 {{ formatCoins(receiverInfo.role?.money) }}</span>
-              </span>
-            </div>
-          </div>
-
-          <!-- 接收账号三栏背包容量占用 -->
-          <div v-if="inventoryBars.length > 0" class="inventory-usage-cluster tabular-nums">
-            <div class="usage-header-line">
-              <span class="usage-caption">
-                <Backpack :size="11" />
-                <span>接收背包容量</span>
-              </span>
-              <span v-if="hasTightInventory" class="usage-tight-hint">
-                满格物品将暂存商会待领
-              </span>
-            </div>
-            <div class="usage-pills-row">
-              <a-tooltip
-                v-for="bar in inventoryBars"
-                :key="bar.key"
-                :title="`${bar.label}栏已用 ${bar.used}/${bar.cap}（剩余 ${bar.free} 空位）`"
-              >
-                <div class="usage-meter" :class="`usage-meter--${bar.severity}`">
-                  <div class="usage-meter-top">
-                    <span class="usage-meter-name">{{ bar.label }}</span>
-                    <strong class="usage-meter-val">{{ bar.used }}/{{ bar.cap }}</strong>
-                  </div>
-                  <div class="usage-meter-track">
-                    <div
-                      class="usage-meter-fill"
-                      :style="{ width: `${bar.percent}%` }"
-                    />
-                  </div>
-                </div>
-              </a-tooltip>
-            </div>
-          </div>
-        </div>
-
         <div v-if="receiverInfo && !receiverInfo.onlineReady" class="inline-alert inline-alert--warn">
           <AlertTriangle :size="14" />
           <span>目标接收账号当前未在线或未完成角色加载，请先在左侧列表连接该账号后再执行归集。</span>
         </div>
       </section>
 
-      <!-- 区块 02 · 选择来源账号 -->
-      <section class="panel-section">
+      <!-- 区块 02 · 可折叠高密度来源账号胶囊区 -->
+      <section class="panel-section panel-section--source">
         <div class="section-head">
           <span class="step-index">02</span>
           <strong class="section-title">
             选择来源账号
             <span class="title-count tabular-nums">
-              （已选 {{ sourceStats.selectedCount }} / 可用 {{ sourceStats.eligibleCount }} / 共 {{ sourceStats.totalCount }} 个）
+              （已选 {{ sourceStats.selectedCount }} / 可用 {{ sourceStats.eligibleCount }} / 共 {{ sourceStats.totalCount }}）
             </span>
           </strong>
+          <a-tooltip
+            v-if="(preview?.otherServerCount || 0) > 0"
+            :title="`已自动过滤 ${preview.otherServerCount} 个非同区服账号（九州商会定向交易仅限同区服）`"
+          >
+            <span class="cross-server-pill tabular-nums">
+              已滤异服 {{ preview.otherServerCount }}
+            </span>
+          </a-tooltip>
 
           <div class="head-actions">
             <a-button
@@ -881,119 +1100,141 @@ function handleClose() {
               :disabled="sourceStats.eligibleIds.length === 0 || submitting"
               @click="selectAllEligibleSources"
             >
-              全选可用账号 ({{ sourceStats.eligibleIds.length }})
+              全选可用 ({{ sourceStats.eligibleIds.length }})
             </a-button>
             <a-button
               size="small"
               :disabled="selectedSourceIds.length === 0 || submitting"
               @click="clearSourceAccounts"
             >
-              清空账号
+              清空
+            </a-button>
+            <a-button
+              type="text"
+              size="small"
+              class="section-collapse-btn"
+              @click="toggleSourceSectionCollapse"
+            >
+              <ChevronDown v-if="sourceSectionCollapsed" :size="13" />
+              <ChevronUp v-else :size="13" />
+              <span>{{ sourceSectionCollapsed ? '展开' : '折叠' }}</span>
             </a-button>
           </div>
         </div>
 
-        <div v-if="loadingPreview && !preview" class="loading-box">
-          <Loader2 :size="16" class="icon-spin loading-icon" />
-          <span>正在扫描同区服来源账号背包未绑定物品…</span>
-        </div>
-
-        <div v-else-if="sourceAccounts.length > 0" class="source-grid">
-          <div
-            v-for="acc in sourceAccounts"
-            :key="acc.accountId"
-            class="source-card"
-            :class="{
-              'source-card--selected': selectedSourceIds.includes(acc.accountId),
-              'source-card--disabled': !acc.eligible,
-            }"
-            @click="toggleSourceAccount(acc)"
-          >
-            <div class="source-card-top">
-              <a-checkbox
-                :checked="selectedSourceIds.includes(acc.accountId)"
-                :disabled="!acc.eligible || submitting"
-                @click.stop
-                @change="toggleSourceAccount(acc)"
-              />
-              <strong class="source-label" :title="acc.label">{{ acc.label }}</strong>
-              <span
-                v-if="acc.roleTag === 'main'"
-                class="source-main-pill"
-              >
-                大号
-              </span>
-              <span
-                class="online-dot"
-                :class="acc.onlineReady ? 'online-dot--on' : 'online-dot--off'"
-                :title="acc.onlineReady ? '在线就绪' : '未在线'"
-              />
-            </div>
-
-            <div class="source-card-bottom tabular-nums">
-              <span class="source-role-meta" :title="acc.roleName || acc.username">
-                {{ acc.roleName || acc.username || '未登录角色' }}
-                <template v-if="acc.roleLevel > 0">· Lv.{{ acc.roleLevel }}</template>
-              </span>
-
-              <span
-                v-if="acc.eligible"
-                class="source-slot-chip"
-                :class="{ 'source-slot-chip--active': selectedSourceIds.includes(acc.accountId) }"
-              >
-                <template v-if="selectedSourceIds.includes(acc.accountId)">
-                  {{ selectedCountByAccount[acc.accountId] || 0 }}/{{ acc.tradableSlotCount }} 格
-                </template>
-                <template v-else>
-                  {{ acc.tradableSlotCount }} 格
-                </template>
-              </span>
-              <a-tag v-else class="reason-tag compact-tag">
-                {{ acc.disabledReason || '不可选' }}
-              </a-tag>
-            </div>
+        <template v-if="!sourceSectionCollapsed">
+          <div v-if="loadingPreview && !preview" class="loading-box loading-box--compact">
+            <Loader2 :size="15" class="icon-spin loading-icon" />
+            <span>正在扫描同区服来源账号背包未绑定物品…</span>
           </div>
-        </div>
 
-        <div v-else class="empty-state-box">
-          <Users :size="17" class="empty-icon" />
-          <span>当前目标账号所在区服暂无其他可用来源账号。</span>
-        </div>
+          <div v-else-if="sourceAccounts.length > 0" class="source-capsule-grid">
+            <a-tooltip
+              v-for="acc in sourceAccounts"
+              :key="acc.accountId"
+              :mouse-enter-delay="0.3"
+              :title="formatSourceTooltip(acc)"
+            >
+              <div
+                class="source-capsule"
+                :class="{
+                  'source-capsule--selected': selectedSourceIds.includes(acc.accountId),
+                  'source-capsule--disabled': !acc.eligible,
+                }"
+                @click="toggleSourceAccount(acc)"
+              >
+                <span
+                  class="source-capsule-check"
+                  :class="{
+                    'source-capsule-check--on': selectedSourceIds.includes(acc.accountId),
+                    'source-capsule-check--off': !acc.eligible,
+                  }"
+                >
+                  <Check v-if="selectedSourceIds.includes(acc.accountId)" :size="10" :stroke-width="3" />
+                </span>
+                <span
+                  class="online-dot"
+                  :class="acc.onlineReady ? 'online-dot--on' : 'online-dot--off'"
+                />
+                <span class="source-capsule-name">{{ acc.label }}</span>
+                <span v-if="acc.roleTag === 'main'" class="source-main-pill">主</span>
+                <span v-else-if="acc.roleName" class="source-capsule-role">{{ acc.roleName }}</span>
+                <span
+                  v-if="acc.eligible"
+                  class="source-slot-chip tabular-nums"
+                  :class="{ 'source-slot-chip--active': selectedSourceIds.includes(acc.accountId) }"
+                >
+                  <template v-if="selectedSourceIds.includes(acc.accountId)">
+                    {{ selectedCountByAccount[acc.accountId] || 0 }}/{{ acc.tradableSlotCount }}
+                  </template>
+                  <template v-else>
+                    {{ acc.tradableSlotCount }}格
+                  </template>
+                </span>
+                <span v-else class="source-disabled-chip">
+                  {{ acc.disabledReason || '离线' }}
+                </span>
+              </div>
+            </a-tooltip>
+          </div>
 
-        <div v-if="(preview?.otherServerCount || 0) > 0" class="cross-server-note">
-          已自动过滤 {{ preview.otherServerCount }} 个非同区服账号（九州商会定向交易仅限相同区服角色）。
-        </div>
+          <div v-else class="empty-state-box empty-state-box--compact">
+            <Users :size="15" class="empty-icon" />
+            <span>当前目标账号所在区服暂无其他可用来源账号。</span>
+          </div>
+        </template>
       </section>
 
-      <!-- 区块 03 · 背包未绑定物品（分类筛选 + 检索 + 按账号勾选） -->
-      <section class="panel-section">
+      <!-- 区块 03 · 背包未绑定物品清单（核心 RPG 背包方格矩阵 + 二维筛选） -->
+      <section class="panel-section panel-section--vault">
         <div class="section-head">
           <span class="step-index">03</span>
           <strong class="section-title">
             背包未绑定物品清单
             <span class="title-count tabular-nums">
-              （当前筛选可见 {{ visibleFilterStats.visibleSlotCount }} 格 · 已选 {{ submission.selectedSlotCount }} 格）
+              （筛选可见 {{ visibleFilterStats.visibleSlotCount }} 格 · 已选 {{ submission.selectedSlotCount }} 格）
             </span>
           </strong>
 
           <div class="head-actions">
-            <a-button
-              size="small"
-              :disabled="visibleFilterStats.visibleTradableCount === 0 || submitting"
-              @click="selectAllVisibleItems"
-            >
-              全选当前筛选
-            </a-button>
-            <a-tooltip title="仅勾选当前所选账号下推荐归集的非消耗类未绑定物品，避免误转小号挂机药水">
+            <a-tooltip title="将当前筛选条件下全部可见可交易物品并入已选">
+              <a-button
+                size="small"
+                :disabled="visibleFilterStats.visibleTradableCount === 0 || submitting"
+                @click="selectCurrentFilter"
+              >
+                加选当前筛选
+              </a-button>
+            </a-tooltip>
+            <a-tooltip title="将当前筛选条件下已勾选的物品批量取消勾选（例如快速剔除碎片或低级宝石）">
+              <a-button
+                size="small"
+                :disabled="visibleFilterStats.visibleCheckedCount === 0 || submitting"
+                @click="deselectCurrentFilter"
+              >
+                取消当前筛选
+              </a-button>
+            </a-tooltip>
+            <a-tooltip title="一键精选 >=3级宝石、成品棉布/秘银/精铁、>=3级万灵石、符咒精华、秘籍残页、珍兽用品与高星强化装备">
               <a-button
                 size="small"
                 type="primary"
                 ghost
                 :disabled="selectedSourceIds.length === 0 || submitting"
-                @click="selectRecommendedItems"
+                @click="applyHighValueSelection"
+              >
+                <Gem :size="11" />
+                <span>高价值精选</span>
+              </a-button>
+            </a-tooltip>
+            <a-tooltip title="勾选全部非消耗类未绑定物品，避免误转小号挂机药水">
+              <a-button
+                size="small"
+                :disabled="selectedSourceIds.length === 0 || submitting"
+                @click="applyRecommendedSelection"
               >
                 <Sparkles :size="11" />
-                <span>推荐勾选（排除消耗品）</span>
+                <span>推荐勾选 (排除消耗品)</span>
               </a-button>
             </a-tooltip>
             <a-button
@@ -1001,37 +1242,147 @@ function handleClose() {
               :disabled="selectedItemUids.length === 0 || submitting"
               @click="clearSelectedItems"
             >
-              清空已选物品
+              清空已选
             </a-button>
           </div>
         </div>
 
-        <!-- 分类筛选与关键字检索工具栏 -->
-        <div class="item-filter-toolbar">
-          <div class="category-segmented-scroll">
-            <a-segmented
-              v-model:value="activeCategory"
-              :options="categorySegmentedOptions"
+        <!-- 多维筛选控制台：一级分类 + 关键字 + 细分子类 + 多等级 -->
+        <div class="filter-dock">
+          <div class="filter-row-primary">
+            <div class="category-segmented-scroll">
+              <a-segmented
+                v-model:value="activeCategory"
+                :options="categorySegmentedOptions"
+                size="small"
+                :disabled="submitting"
+              />
+            </div>
+
+            <a-input
+              v-model:value="searchKeyword"
               size="small"
+              allow-clear
               :disabled="submitting"
-            />
+              placeholder="搜物品名 / 子类 / 等级 / ID"
+              class="item-search-input"
+            >
+              <template #prefix>
+                <Search :size="13" class="search-prefix-icon" />
+              </template>
+            </a-input>
           </div>
 
-          <a-input
-            v-model:value="searchKeyword"
-            size="small"
-            allow-clear
-            :disabled="submitting"
-            placeholder="搜索物品名称、分类、副标题或物品 ID"
-            class="item-search-input"
+          <!-- 二级细分子类胶囊条 -->
+          <div v-if="subKindCounts.length > 1" class="filter-pill-row">
+            <span class="filter-row-label">
+              <Layers :size="11" />
+              <span>子类</span>
+            </span>
+            <div class="filter-pills-wrap">
+              <button
+                v-for="sub in subKindCounts"
+                :key="sub.key"
+                type="button"
+                class="filter-pill tabular-nums"
+                :class="{
+                  'filter-pill--active': activeSubKind === sub.key,
+                  'filter-pill--empty': sub.key !== 'all' && sub.totalSlotCount === 0,
+                }"
+                :disabled="submitting"
+                @click="activeSubKind = sub.key"
+              >
+                <span>{{ sub.label }}</span>
+                <span class="filter-pill-count">{{ sub.slotCount }}</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 多等级二维筛选胶囊条（仅在当前范围包含可分级系列物品时出现） -->
+          <div v-if="tierFilterCounts.length > 0" class="filter-pill-row">
+            <span class="filter-row-label">
+              <SlidersHorizontal :size="11" />
+              <span>等级</span>
+            </span>
+            <div class="filter-pills-wrap">
+              <button
+                v-if="tierAllOption"
+                type="button"
+                class="filter-pill tabular-nums"
+                :class="{ 'filter-pill--active': activeTierFilter === 'all' }"
+                :disabled="submitting"
+                @click="activeTierFilter = 'all'"
+              >
+                <span>{{ tierAllOption.label }}</span>
+                <span class="filter-pill-count">{{ tierAllOption.slotCount }}</span>
+              </button>
+
+              <button
+                v-for="opt in tierRangeOptions"
+                :key="opt.key"
+                type="button"
+                class="filter-pill filter-pill--range tabular-nums"
+                :class="{
+                  'filter-pill--active': activeTierFilter === opt.key,
+                  'filter-pill--empty': opt.totalSlotCount === 0,
+                }"
+                :disabled="submitting"
+                @click="activeTierFilter = opt.key"
+              >
+                <span>{{ opt.label }}</span>
+                <span class="filter-pill-count">{{ opt.slotCount }}</span>
+              </button>
+
+              <span v-if="tierExactOptions.length > 0" class="filter-pill-divider" />
+
+              <button
+                v-for="opt in tierExactOptions"
+                :key="opt.key"
+                type="button"
+                class="filter-pill tabular-nums"
+                :class="{
+                  'filter-pill--active': activeTierFilter === opt.key,
+                  'filter-pill--empty': opt.totalSlotCount === 0,
+                  'filter-pill--mythic': opt.key === 'lv5plus',
+                }"
+                :disabled="submitting"
+                @click="activeTierFilter = opt.key"
+              >
+                <span>{{ opt.label }}</span>
+                <span class="filter-pill-count">{{ opt.slotCount }}</span>
+              </button>
+
+              <button
+                v-if="hasActiveFilter"
+                type="button"
+                class="filter-reset-chip"
+                :disabled="submitting"
+                @click="resetItemFilters"
+              >
+                <RotateCcw :size="11" />
+                <span>重置</span>
+              </button>
+            </div>
+          </div>
+
+          <div
+            v-else-if="hasActiveFilter"
+            class="filter-active-strip"
           >
-            <template #prefix>
-              <Search :size="13" class="search-prefix-icon" />
-            </template>
-          </a-input>
+            <span class="filter-active-hint">已应用筛选条件</span>
+            <button
+              type="button"
+              class="filter-reset-chip"
+              :disabled="submitting"
+              @click="resetItemFilters"
+            >
+              <RotateCcw :size="11" />
+              <span>重置筛选</span>
+            </button>
+          </div>
         </div>
 
-        <!-- 按所选账号分组渲染物品网格 -->
+        <!-- 按所选账号分组渲染高密度 RPG 背包方格 -->
         <div v-if="loadingPreview && !preview" class="loading-box loading-box--tall">
           <Loader2 :size="18" class="icon-spin loading-icon" />
           <span>正在加载背包未绑定物品明细…</span>
@@ -1042,9 +1393,22 @@ function handleClose() {
           <span>请在上方「选择来源账号」中勾选至少一个同区服可用账号，即可按背包检视并挑选物品。</span>
         </div>
 
-        <div v-else class="bag-groups-scroll">
+        <div v-else-if="displayedGroups.length === 0" class="empty-state-box empty-state-box--filter">
+          <Package :size="18" class="empty-icon" />
+          <span>当前筛选条件下暂无匹配的未绑定物品。</span>
+          <a-button size="small" type="primary" ghost @click="resetItemFilters">
+            <RotateCcw :size="12" />
+            <span>重置筛选</span>
+          </a-button>
+        </div>
+
+        <div
+          v-else
+          class="bag-groups-scroll"
+          :class="{ 'bag-groups-scroll--expanded': sourceSectionCollapsed }"
+        >
           <div
-            v-for="group in visibleGroups"
+            v-for="group in displayedGroups"
             :key="group.accountId"
             class="bag-group-panel"
           >
@@ -1062,11 +1426,20 @@ function handleClose() {
                   <template v-if="group.roleLevel > 0">Lv.{{ group.roleLevel }}</template>
                 </span>
                 <span class="group-progress-pill tabular-nums">
-                  已选 {{ group.totalCheckedCount }} / 可交易 {{ group.totalTradableCount }} 格
+                  已选 {{ group.totalCheckedCount }} / {{ group.totalTradableCount }} 格
                 </span>
-                <a-tag v-if="group.boundFilteredCount > 0" class="bound-filter-tag compact-tag tabular-nums">
-                  已过滤 {{ group.boundFilteredCount }} 格绑定物品
-                </a-tag>
+                <span
+                  v-if="hasActiveFilter"
+                  class="group-match-pill tabular-nums"
+                >
+                  命中 {{ group.visibleItems.length }} 格
+                </span>
+                <span
+                  v-if="group.boundFilteredCount > 0"
+                  class="group-subtle-meta tabular-nums"
+                >
+                  过滤绑定 {{ group.boundFilteredCount }}
+                </span>
                 <a-tag v-if="group.lockedSlotCount > 0" color="warning" class="compact-tag tabular-nums">
                   {{ group.lockedSlotCount }} 格受限
                 </a-tag>
@@ -1085,101 +1458,112 @@ function handleClose() {
             </div>
 
             <div v-if="!isGroupCollapsed(group.accountId)" class="bag-group-body">
-              <div v-if="group.visibleItems.length > 0" class="items-grid">
-                <div
+              <div v-if="group.visibleItems.length > 0" class="items-rpg-grid">
+                <a-tooltip
                   v-for="item in group.visibleItems"
                   :key="item.uid"
-                  class="item-card"
-                  :class="{
-                    'item-card--checked': item.checked,
-                    'item-card--disabled': !item.tradable,
-                  }"
-                  @click="toggleItem(item)"
+                  :mouse-enter-delay="0.22"
+                  placement="top"
                 >
-                  <div class="item-card-check" @click.stop>
-                    <a-checkbox
-                      :checked="item.checked"
-                      :disabled="!item.tradable || submitting"
-                      @change="toggleItem(item)"
-                    />
-                  </div>
-
-                  <div class="item-card-content">
-                    <div class="item-card-top">
-                      <span class="item-name" :title="item.name">{{ item.name }}</span>
-                      <div class="item-top-badges tabular-nums">
-                        <span v-if="formatEquipBadge(item)" class="equip-badge">
-                          {{ formatEquipBadge(item) }}
-                        </span>
-                        <span
-                          v-if="item.count > 1 || !formatEquipBadge(item)"
-                          class="qty-badge"
-                        >
-                          ×{{ item.count }}
-                        </span>
+                  <template #title>
+                    <div class="slot-tooltip">
+                      <div class="slot-tooltip-head">
+                        <strong class="slot-tooltip-name">{{ item.name }}</strong>
+                        <span v-if="item.highValue" class="slot-tooltip-hv">高价值</span>
+                      </div>
+                      <div class="slot-tooltip-meta">
+                        <span>{{ item.categoryLabel }}</span>
+                        <template v-if="item.subKindLabel && item.subKindLabel !== item.categoryLabel">
+                          <span>·</span>
+                          <span>{{ item.subKindLabel }}</span>
+                        </template>
+                        <template v-if="item.tierBadge">
+                          <span>·</span>
+                          <span>{{ item.tierBadge }}</span>
+                        </template>
+                      </div>
+                      <div v-if="shouldShowSubtitle(item)" class="slot-tooltip-sub">
+                        {{ item.subtitle }}
+                      </div>
+                      <div class="slot-tooltip-foot tabular-nums">
+                        <span>数量 ×{{ item.count }}</span>
+                        <span>ID {{ item.itemId }}</span>
+                      </div>
+                      <div v-if="!item.tradable" class="slot-tooltip-locked">
+                        不可选：{{ item.disabledReason || '不可交易' }}
                       </div>
                     </div>
+                  </template>
 
-                    <div class="item-card-bottom">
+                  <div
+                    class="rpg-slot"
+                    :class="[
+                      `rpg-slot--${resolveSlotTierTone(item)}`,
+                      {
+                        'rpg-slot--checked': item.checked,
+                        'rpg-slot--disabled': !item.tradable,
+                      },
+                    ]"
+                    @click="toggleItem(item)"
+                  >
+                    <div class="rpg-slot-top">
                       <span
-                        class="cat-chip"
-                        :class="`cat-chip--${item.normalizedCategory}`"
+                        class="rpg-tier-badge"
+                        :class="`rpg-tier-badge--${resolveSlotTierTone(item)}`"
                       >
-                        {{ item.categoryLabel }}
+                        {{ getSlotCornerBadge(item) }}
                       </span>
                       <span
-                        v-if="shouldShowSubtitle(item)"
-                        class="item-subtitle"
-                        :title="item.subtitle"
+                        class="rpg-slot-check"
+                        :class="{
+                          'rpg-slot-check--checked': item.checked,
+                          'rpg-slot-check--locked': !item.tradable,
+                        }"
                       >
-                        {{ item.subtitle }}
-                      </span>
-                      <span v-if="!item.tradable" class="item-locked-badge" :title="item.disabledReason">
-                        <Lock :size="10" />
-                        <span>{{ item.disabledReason || '不可交易' }}</span>
+                        <Lock v-if="!item.tradable" :size="9" />
+                        <Check v-else-if="item.checked" :size="9" :stroke-width="3" />
                       </span>
                     </div>
+
+                    <div class="rpg-slot-name">
+                      {{ item.shortName || item.name }}
+                    </div>
+
+                    <div class="rpg-slot-foot tabular-nums">
+                      <span
+                        v-if="item.highValue && item.tradable"
+                        class="rpg-hv-gem"
+                        title="高价值推荐"
+                      />
+                      <span
+                        v-if="item.kind === 'EQUIP' && formatEquipBadge(item)"
+                        class="rpg-equip-badge"
+                      >
+                        {{ formatEquipBadge(item) }}
+                      </span>
+                      <span v-else class="rpg-qty-badge">×{{ item.count }}</span>
+                    </div>
                   </div>
-                </div>
+                </a-tooltip>
               </div>
 
               <div v-else class="group-filter-empty">
-                当前分类或搜索条件下，该账号背包暂无匹配物品。
+                该账号背包暂无未绑定可归集物品。
               </div>
             </div>
           </div>
-        </div>
-      </section>
 
-      <!-- 底部汇总卡片与流程说明 -->
-      <section class="summary-card">
-        <div class="summary-metrics tabular-nums">
-          <div class="summary-metric">
-            <span class="summary-key">参与来源账号</span>
-            <strong class="summary-val">{{ submission.participatingAccountCount }} 个</strong>
+          <div v-if="hiddenEmptyGroupCount > 0" class="hidden-groups-banner">
+            <span>已自动折叠 {{ hiddenEmptyGroupCount }} 个当前筛选无匹配物品的账号</span>
+            <button
+              type="button"
+              class="hidden-groups-reset"
+              :disabled="submitting"
+              @click="resetItemFilters"
+            >
+              显示全部账号
+            </button>
           </div>
-          <div class="summary-metric">
-            <span class="summary-key">已选未绑物品</span>
-            <strong class="summary-val">{{ submission.selectedSlotCount }} 格</strong>
-          </div>
-          <div class="summary-metric">
-            <span class="summary-key">合计件数</span>
-            <strong class="summary-val">{{ formatExactYuanbao(submission.selectedUnitCount) }} 件</strong>
-          </div>
-          <div class="summary-metric summary-metric--gold">
-            <span class="summary-key">预计花费铜币</span>
-            <strong class="summary-val summary-val--gold">
-              {{ formatCoins(submission.estimatedCopperCost) }}
-            </strong>
-            <span class="summary-sub">1 铜/单 · 零元宝损耗</span>
-          </div>
-        </div>
-
-        <div class="workflow-note">
-          <Info :size="14" class="workflow-note-icon" />
-          <span>
-            小号将逐格以 1 铜币定向上架九州商会，接收账号即时买下并自动领入背包，全程自动暂停并在完成后恢复挂机。
-          </span>
         </div>
       </section>
 
@@ -1194,19 +1578,51 @@ function handleClose() {
         <span>{{ errorMessage }}</span>
       </div>
 
-      <!-- 底部确认操作栏 -->
-      <div class="modal-footer-bar">
-        <a-button :disabled="submitting" @click="handleClose">取消</a-button>
-        <a-button
-          type="primary"
-          :loading="submitting"
-          :disabled="!canExecute"
-          @click="handleExecuteTransfer"
-        >
-          <Package v-if="!submitting" :size="14" />
-          <span>{{ primaryActionLabel }}</span>
-          <ArrowRight v-if="!submitting" :size="13" />
-        </a-button>
+      <!-- 底部紧凑统计与操作栏 -->
+      <div class="modal-compact-footer">
+        <div class="footer-metrics-strip tabular-nums">
+          <div class="footer-metric">
+            <span class="footer-metric-label">参与账号</span>
+            <strong class="footer-metric-value">{{ submission.participatingAccountCount }}</strong>
+          </div>
+          <span class="footer-metric-sep" />
+          <div class="footer-metric">
+            <span class="footer-metric-label">已选格数</span>
+            <strong class="footer-metric-value">{{ submission.selectedSlotCount }}</strong>
+          </div>
+          <span class="footer-metric-sep" />
+          <div class="footer-metric">
+            <span class="footer-metric-label">合计件数</span>
+            <strong class="footer-metric-value">{{ formatExactYuanbao(submission.selectedUnitCount) }}</strong>
+          </div>
+          <span class="footer-metric-sep" />
+          <div class="footer-metric footer-metric--gold">
+            <span class="footer-metric-label">预计花费</span>
+            <strong class="footer-metric-value footer-metric-value--gold">
+              {{ formatCoins(submission.estimatedCopperCost) }}
+            </strong>
+          </div>
+          <a-tooltip title="小号将逐格以 1 铜币定向上架九州商会，接收账号即时买下并自动领入背包，全程自动暂停并在完成后恢复挂机（零元宝损耗）">
+            <span class="footer-policy-chip">
+              <Info :size="12" />
+              <span>1 铜/单 · 零元宝</span>
+            </span>
+          </a-tooltip>
+        </div>
+
+        <div class="footer-actions">
+          <a-button :disabled="submitting" @click="handleClose">取消</a-button>
+          <a-button
+            type="primary"
+            :loading="submitting"
+            :disabled="!canExecute"
+            @click="handleExecuteTransfer"
+          >
+            <Package v-if="!submitting" :size="14" />
+            <span>{{ primaryActionLabel }}</span>
+            <ArrowRight v-if="!submitting" :size="13" />
+          </a-button>
+        </div>
       </div>
     </div>
   </a-modal>
@@ -1220,21 +1636,22 @@ function handleClose() {
 }
 
 .title-crate-seal {
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   border-radius: 7px;
   display: grid;
   place-items: center;
   color: var(--gold-bright);
-  background: linear-gradient(145deg, rgba(242, 211, 138, 0.22), rgba(108, 203, 95, 0.1));
-  border: 1px solid rgba(242, 211, 138, 0.42);
-  box-shadow: inset 0 1px 0 rgba(255, 245, 220, 0.16);
+  background: linear-gradient(145deg, rgba(242, 211, 138, 0.24), rgba(108, 203, 95, 0.1));
+  border: 1px solid rgba(242, 211, 138, 0.44);
+  box-shadow: inset 0 1px 0 rgba(255, 245, 220, 0.18);
 }
 
 .title-main {
   font-size: 15px;
   font-weight: 700;
   color: var(--text-primary);
+  letter-spacing: 0.01em;
 }
 
 .title-tag {
@@ -1246,45 +1663,68 @@ function handleClose() {
 .transfer-layout {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
+}
+
+.transfer-layout--compact {
+  gap: 8px;
 }
 
 .panel-section {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 12px 14px;
+  gap: 8px;
+  padding: 10px 12px;
   border-radius: 10px;
-  background: rgba(12, 13, 17, 0.68);
+  background: rgba(12, 13, 17, 0.72);
   border: 1px solid var(--border-subtle);
+}
+
+.panel-section--receiver {
+  padding: 9px 12px;
+  background:
+    radial-gradient(420px 110px at 0% 50%, rgba(226, 189, 107, 0.09), transparent 70%),
+    rgba(13, 14, 19, 0.84);
+  border-color: rgba(226, 189, 107, 0.24);
+}
+
+.panel-section--source {
+  padding: 8px 12px;
+  gap: 7px;
+}
+
+.panel-section--vault {
+  padding: 10px 12px;
+  gap: 8px;
 }
 
 .section-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   flex-wrap: wrap;
 }
 
 .step-index {
   padding: 1px 6px;
   border-radius: 4px;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 700;
   color: var(--gold-bright);
   background: var(--gold-soft);
   border: 1px solid var(--border-gold-soft);
   font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
 }
 
 .section-title {
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--text-primary);
 }
 
 .title-count {
   font-weight: 400;
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text-secondary);
 }
 
@@ -1292,35 +1732,45 @@ function handleClose() {
   margin-left: auto;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-wrap: wrap;
 }
 
-/* 区块 01：接收账号状态与三栏容量 */
-.receiver-stage {
+/* 区块 01：单行紧凑接收账号栏 */
+.receiver-compact-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 14px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: linear-gradient(135deg, rgba(226, 189, 107, 0.1), rgba(18, 20, 27, 0.8));
-  border: 1px solid rgba(226, 189, 107, 0.26);
-  flex-wrap: wrap;
+  gap: 8px;
+  flex-wrap: nowrap;
+  min-height: 36px;
 }
 
-.receiver-identity {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
+.receiver-select-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
-.receiver-name-row {
+.receiver-slot-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.receiver-select-control {
+  width: 218px;
+}
+
+.receiver-compact-status {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
 }
 
 .mini-role-badge {
@@ -1344,37 +1794,41 @@ function handleClose() {
   background: rgba(108, 203, 95, 0.16);
 }
 
-.receiver-role {
-  font-size: 12.5px;
+.receiver-compact-role {
+  font-size: 12px;
   color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 0 1 auto;
 }
 
-.compact-tag {
-  margin-inline-end: 0;
-  font-size: 10.5px;
-  line-height: 18px;
-  padding-inline: 6px;
-}
-
-.receiver-meta-row {
-  display: flex;
+.receiver-compact-meta {
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
+  gap: 3px;
+  font-size: 11px;
   color: var(--text-muted);
-  flex-wrap: wrap;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 0 1 auto;
 }
 
-.receiver-server,
-.receiver-coins {
+.receiver-compact-coins {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-}
-
-.receiver-coins {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
   color: var(--gold-bright);
-  font-weight: 500;
+  background: rgba(226, 189, 107, 0.12);
+  border: 1px solid rgba(226, 189, 107, 0.24);
+  flex-shrink: 0;
 }
 
 .coin-inline {
@@ -1382,176 +1836,105 @@ function handleClose() {
   flex-shrink: 0;
 }
 
-.meta-dot {
-  color: var(--text-muted);
-}
-
-.inventory-usage-cluster {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  min-width: 276px;
-}
-
-.usage-header-line {
-  display: flex;
+.receiver-compact-right {
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 10.5px;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-left: auto;
 }
 
-.usage-caption {
+.usage-inline-pills {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  color: var(--text-secondary);
 }
 
-.usage-tight-hint {
-  color: var(--amber);
-  font-weight: 500;
-}
-
-.usage-pills-row {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
-}
-
-.usage-meter {
+.usage-pill {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 5px 8px;
+  gap: 2px;
+  min-width: 62px;
+  padding: 3px 6px;
   border-radius: 6px;
-  background: rgba(10, 11, 16, 0.72);
+  background: rgba(10, 11, 16, 0.78);
   border: 1px solid rgba(255, 255, 255, 0.08);
 }
 
-.usage-meter--warn {
-  background: rgba(255, 180, 84, 0.1);
+.usage-pill--warn {
+  background: rgba(255, 180, 84, 0.11);
   border-color: rgba(255, 180, 84, 0.42);
 }
 
-.usage-meter--full {
+.usage-pill--full {
   background: rgba(255, 107, 122, 0.14);
-  border-color: rgba(255, 107, 122, 0.48);
+  border-color: rgba(255, 107, 122, 0.5);
 }
 
-.usage-meter-top {
+.usage-pill-row {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 6px;
-  font-size: 11px;
+  gap: 4px;
+  font-size: 10.5px;
+  line-height: 1.2;
 }
 
-.usage-meter-name {
+.usage-pill-name {
   color: var(--text-secondary);
 }
 
-.usage-meter-val {
+.usage-pill-val {
   color: var(--text-primary);
   font-weight: 600;
 }
 
-.usage-meter--warn .usage-meter-val {
+.usage-pill--warn .usage-pill-val {
   color: var(--amber);
 }
 
-.usage-meter--full .usage-meter-val {
+.usage-pill--full .usage-pill-val {
   color: var(--cinnabar);
 }
 
-.usage-meter-track {
-  height: 3px;
+.usage-pill-track {
+  height: 2.5px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.09);
   overflow: hidden;
 }
 
-.usage-meter-fill {
+.usage-pill-fill {
   height: 100%;
   border-radius: 999px;
   background: linear-gradient(90deg, #b49249, #e2bd6b);
   transition: width 0.25s var(--ease-out-expo);
 }
 
-.usage-meter--warn .usage-meter-fill {
+.usage-pill--warn .usage-pill-fill {
   background: linear-gradient(90deg, #d88f32, #ffb454);
 }
 
-.usage-meter--full .usage-meter-fill {
+.usage-pill--full .usage-pill-fill {
   background: linear-gradient(90deg, #e04f5f, #ff8c98);
 }
 
-/* 区块 02：来源账号胶囊卡片网格 */
-.source-grid {
+.usage-warn-badge {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(198px, 1fr));
-  gap: 8px;
-  max-height: 152px;
-  overflow-y: auto;
-  padding-right: 2px;
+  place-items: center;
+  color: var(--amber);
+  background: rgba(255, 180, 84, 0.14);
+  border: 1px solid rgba(255, 180, 84, 0.4);
 }
 
-.source-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: rgba(18, 20, 26, 0.85);
-  border: 1px solid var(--border-subtle);
-  cursor: pointer;
-  transition:
-    background-color 0.16s var(--ease-out-expo),
-    border-color 0.16s var(--ease-out-expo),
-    box-shadow 0.16s var(--ease-out-expo);
-}
-
-.source-card:not(.source-card--disabled):hover {
-  background: rgba(27, 30, 39, 0.92);
-  border-color: rgba(226, 189, 107, 0.36);
-}
-
-.source-card--selected {
-  background: linear-gradient(135deg, rgba(226, 189, 107, 0.14), rgba(20, 22, 29, 0.92));
-  border-color: rgba(242, 211, 138, 0.52);
-  box-shadow: inset 3px 0 0 var(--gold);
-}
-
-.source-card--disabled {
-  opacity: 0.54;
-  cursor: not-allowed;
-  background: rgba(14, 15, 20, 0.65);
-}
-
-.source-card-top {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.source-label {
-  font-size: 12.5px;
-  color: var(--text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  flex: 1;
-}
-
-.source-main-pill {
-  padding: 0 5px;
-  border-radius: 3px;
-  font-size: 10px;
-  font-weight: 700;
-  color: #1c1403;
-  background: var(--gold);
-  flex-shrink: 0;
+.compact-tag {
+  margin-inline-end: 0;
+  font-size: 10.5px;
+  line-height: 17px;
+  padding-inline: 5px;
 }
 
 .online-dot {
@@ -1570,27 +1953,129 @@ function handleClose() {
   background: var(--slate-muted);
 }
 
-.source-card-bottom {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  min-width: 0;
-}
-
-.source-role-meta {
-  font-size: 11px;
-  color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.source-slot-chip {
+/* 区块 02：高密度单行来源账号胶囊网格 */
+.cross-server-pill {
   padding: 1px 6px;
   border-radius: 999px;
   font-size: 10.5px;
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.section-collapse-btn {
+  color: var(--text-secondary) !important;
+  font-size: 11.5px;
+  padding-inline: 6px !important;
+}
+
+.section-collapse-btn:hover {
+  color: var(--gold-bright) !important;
+}
+
+.source-capsule-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 6px;
+  max-height: 82px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.source-capsule {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 34px;
+  padding: 0 8px;
+  border-radius: 7px;
+  background: rgba(19, 21, 28, 0.88);
+  border: 1px solid var(--border-subtle);
+  cursor: pointer;
+  min-width: 0;
+  user-select: none;
+  transition:
+    background-color 0.14s var(--ease-out-expo),
+    border-color 0.14s var(--ease-out-expo),
+    box-shadow 0.14s var(--ease-out-expo);
+}
+
+.source-capsule:not(.source-capsule--disabled):hover {
+  background: rgba(29, 32, 42, 0.96);
+  border-color: rgba(226, 189, 107, 0.42);
+}
+
+.source-capsule--selected {
+  background: linear-gradient(135deg, rgba(226, 189, 107, 0.16), rgba(22, 24, 32, 0.94));
+  border-color: rgba(242, 211, 138, 0.54);
+  box-shadow: inset 2px 0 0 var(--gold);
+}
+
+.source-capsule--disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+  background: rgba(14, 15, 20, 0.65);
+}
+
+.source-capsule-check {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  display: grid;
+  place-items: center;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(10, 11, 15, 0.7);
+  flex-shrink: 0;
+  transition: all 0.14s var(--ease-out-expo);
+}
+
+.source-capsule-check--on {
+  background: linear-gradient(145deg, #f3d58c, #d9ab4d);
+  border-color: #f3d58c;
+  color: #1a1203;
+}
+
+.source-capsule-check--off {
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+.source-capsule-name {
+  font-size: 11.5px;
   font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.source-capsule-role {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 1;
+  min-width: 0;
+}
+
+.source-main-pill {
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #1c1403;
+  background: var(--gold);
+  flex-shrink: 0;
+}
+
+.source-slot-chip {
+  margin-left: auto;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
   color: var(--text-secondary);
   background: rgba(255, 255, 255, 0.06);
   border: 1px solid rgba(255, 255, 255, 0.1);
@@ -1600,26 +2085,32 @@ function handleClose() {
 .source-slot-chip--active {
   color: #fff3cf;
   background: rgba(226, 189, 107, 0.22);
-  border-color: rgba(242, 211, 138, 0.45);
+  border-color: rgba(242, 211, 138, 0.48);
 }
 
-.reason-tag {
-  color: var(--text-secondary);
-  background: rgba(255, 255, 255, 0.05);
-  border-color: rgba(255, 255, 255, 0.12);
-}
-
-.cross-server-note {
-  font-size: 11px;
+.source-disabled-chip {
+  margin-left: auto;
+  font-size: 10px;
   color: var(--text-muted);
+  flex-shrink: 0;
 }
 
-/* 区块 03：分类筛选与物品分组 */
-.item-filter-toolbar {
+/* 区块 03：二维筛选控制台 */
+.filter-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(16, 18, 24, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.065);
+}
+
+.filter-row-primary {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
@@ -1630,7 +2121,7 @@ function handleClose() {
 }
 
 .item-search-input {
-  width: 230px;
+  width: 218px;
   flex-shrink: 0;
 }
 
@@ -1638,19 +2129,153 @@ function handleClose() {
   color: var(--text-muted);
 }
 
+.filter-pill-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding-top: 5px;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.filter-row-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+  width: 40px;
+}
+
+.filter-pills-wrap {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: #c2beb4;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  cursor: pointer;
+  transition: all 0.14s var(--ease-out-expo);
+}
+
+.filter-pill:hover:not(:disabled) {
+  color: #fff4d6;
+  border-color: rgba(226, 189, 107, 0.45);
+  background: rgba(226, 189, 107, 0.1);
+}
+
+.filter-pill--range {
+  border-color: rgba(226, 189, 107, 0.24);
+  color: #dfd0ac;
+  background: rgba(226, 189, 107, 0.06);
+}
+
+.filter-pill--mythic:not(.filter-pill--empty) {
+  border-color: rgba(216, 166, 255, 0.34);
+  color: #ead3ff;
+}
+
+.filter-pill--empty {
+  opacity: 0.44;
+}
+
+.filter-pill--active {
+  opacity: 1;
+  color: #191203 !important;
+  font-weight: 700;
+  background: linear-gradient(180deg, #f1d489 0%, #dab057 100%) !important;
+  border-color: #f3d78f !important;
+  box-shadow: 0 1px 8px rgba(226, 189, 107, 0.25);
+}
+
+.filter-pill-count {
+  font-size: 10px;
+  opacity: 0.82;
+}
+
+.filter-pill--active .filter-pill-count {
+  color: #2c1f04;
+  opacity: 0.92;
+}
+
+.filter-pill-divider {
+  width: 1px;
+  height: 14px;
+  background: rgba(255, 255, 255, 0.12);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.filter-active-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.filter-active-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.filter-reset-chip {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  color: var(--gold-bright);
+  background: rgba(226, 189, 107, 0.1);
+  border: 1px solid rgba(226, 189, 107, 0.28);
+  cursor: pointer;
+  transition: all 0.14s var(--ease-out-expo);
+}
+
+.filter-reset-chip:hover:not(:disabled) {
+  background: rgba(226, 189, 107, 0.2);
+  border-color: rgba(242, 211, 138, 0.56);
+}
+
+/* 区块 03：背包分组滚动区（显式防止 Flexbox 挤压） */
 .bag-groups-scroll {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  max-height: 296px;
+  gap: 8px;
+  max-height: 440px;
   overflow-y: auto;
-  padding-right: 2px;
+  padding-right: 3px;
+  transition: max-height 0.2s var(--ease-out-expo);
+}
+
+.bag-groups-scroll--expanded {
+  max-height: 520px;
 }
 
 .bag-group-panel {
+  flex-shrink: 0;
   border-radius: 8px;
   border: 1px solid var(--border-subtle);
-  background: rgba(10, 11, 16, 0.72);
+  background: rgba(10, 11, 16, 0.78);
   overflow: hidden;
 }
 
@@ -1659,8 +2284,8 @@ function handleClose() {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 7px 11px;
-  background: rgba(255, 255, 255, 0.032);
+  padding: 5px 10px;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.042), rgba(255, 255, 255, 0.018));
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -1673,35 +2298,45 @@ function handleClose() {
 }
 
 .group-acc-label {
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--text-primary);
 }
 
 .group-role-name {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--text-secondary);
 }
 
 .group-progress-pill {
-  padding: 1px 7px;
+  padding: 0 7px;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
+  line-height: 18px;
   color: var(--gold-bright);
   background: rgba(226, 189, 107, 0.14);
   border: 1px solid rgba(226, 189, 107, 0.3);
 }
 
-.bound-filter-tag {
+.group-match-pill {
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 17px;
+  color: #9ae4ff;
+  background: rgba(120, 213, 255, 0.12);
+  border: 1px solid rgba(120, 213, 255, 0.28);
+}
+
+.group-subtle-meta {
+  font-size: 10.5px;
   color: var(--text-muted);
-  background: rgba(255, 255, 255, 0.04);
-  border-color: rgba(255, 255, 255, 0.08);
 }
 
 .group-collapse-btn {
   color: var(--text-secondary) !important;
-  font-size: 11.5px;
-  padding-inline: 6px !important;
+  font-size: 11px;
+  padding-inline: 5px !important;
   flex-shrink: 0;
 }
 
@@ -1710,183 +2345,376 @@ function handleClose() {
 }
 
 .bag-group-body {
-  padding: 9px 10px;
-}
-
-.items-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 7px;
-}
-
-.item-card {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
   padding: 8px 9px;
-  border-radius: 7px;
-  background: rgba(22, 24, 31, 0.88);
-  border: 1px solid rgba(255, 255, 255, 0.075);
-  cursor: pointer;
-  transition:
-    background-color 0.14s var(--ease-out-expo),
-    border-color 0.14s var(--ease-out-expo),
-    transform 0.14s var(--ease-out-expo);
 }
 
-.item-card:not(.item-card--disabled):hover {
-  background: rgba(30, 33, 43, 0.95);
-  border-color: rgba(226, 189, 107, 0.38);
+/* 高密度 RPG 背包方格矩阵（一行 11~12 格） */
+.items-rpg-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(78px, 1fr));
+  gap: 6px;
 }
 
-.item-card--checked {
-  background: linear-gradient(135deg, rgba(226, 189, 107, 0.13), rgba(24, 26, 34, 0.94));
-  border-color: rgba(242, 211, 138, 0.54);
-  box-shadow: inset 0 1px 0 rgba(255, 244, 214, 0.12);
-}
-
-.item-card--disabled {
-  opacity: 0.52;
-  cursor: not-allowed;
-  border-style: dashed;
-  background: rgba(15, 17, 22, 0.6);
-}
-
-.item-card-check {
-  padding-top: 1px;
-  flex-shrink: 0;
-}
-
-.item-card-content {
+.rpg-slot {
+  position: relative;
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  min-width: 0;
-  flex: 1;
-}
-
-.item-card-top {
-  display: flex;
-  align-items: flex-start;
   justify-content: space-between;
-  gap: 6px;
+  height: 70px;
+  padding: 4px 5px 4px;
+  border-radius: 7px;
+  background: linear-gradient(180deg, #1b1e28 0%, #11131a 100%);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.55);
+  cursor: pointer;
+  user-select: none;
+  overflow: hidden;
+  transition:
+    transform 0.15s var(--ease-out-expo),
+    border-color 0.15s var(--ease-out-expo),
+    box-shadow 0.15s var(--ease-out-expo),
+    background 0.15s var(--ease-out-expo);
+}
+
+/* 顶部稀有度暗金/玉色微光脊线 */
+.rpg-slot::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  opacity: 0.72;
+  pointer-events: none;
+}
+
+.rpg-slot--mythic::before {
+  background: linear-gradient(90deg, #e7c068, #f7df9d, #d89eff);
+  opacity: 0.95;
+}
+
+.rpg-slot--epic::before {
+  background: linear-gradient(90deg, #c287ff, #f0bc74);
+  opacity: 0.88;
+}
+
+.rpg-slot--rare::before {
+  background: linear-gradient(90deg, #5ec7f5, #7fe8db);
+  opacity: 0.82;
+}
+
+.rpg-slot--common::before {
+  background: linear-gradient(90deg, #7c89a1, #aeb9cc);
+  opacity: 0.45;
+}
+
+.rpg-slot--piece::before {
+  background: linear-gradient(90deg, #8f7054, #bfa081);
+  opacity: 0.45;
+}
+
+.rpg-slot--scroll::before {
+  background: linear-gradient(90deg, #62d4c2, #e9c979);
+  opacity: 0.85;
+}
+
+.rpg-slot--charm::before {
+  background: linear-gradient(90deg, #d89c54, #f0c980);
+  opacity: 0.78;
+}
+
+.rpg-slot--pet::before {
+  background: linear-gradient(90deg, #62bf57, #9ae590);
+  opacity: 0.72;
+}
+
+.rpg-slot--equip::before {
+  background: linear-gradient(90deg, #d6aa4e, #f7dc94);
+  opacity: 0.85;
+}
+
+.rpg-slot--muted::before {
+  background: rgba(138, 143, 155, 0.35);
+}
+
+.rpg-slot:not(.rpg-slot--disabled):hover {
+  transform: translateY(-1.5px);
+  border-color: rgba(242, 211, 138, 0.56);
+  background: linear-gradient(180deg, #232735 0%, #151822 100%);
+  box-shadow:
+    0 4px 12px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 244, 214, 0.14);
+}
+
+.rpg-slot--checked {
+  background:
+    radial-gradient(90px 64px at 50% 10%, rgba(235, 198, 114, 0.24), transparent 76%),
+    linear-gradient(180deg, #25221a 0%, #151412 100%) !important;
+  border-color: rgba(242, 211, 138, 0.84) !important;
+  box-shadow:
+    inset 0 0 12px rgba(226, 189, 107, 0.22),
+    inset 0 1px 0 rgba(255, 245, 214, 0.22),
+    0 0 0 1px rgba(226, 189, 107, 0.22);
+}
+
+.rpg-slot--disabled {
+  opacity: 0.46;
+  cursor: not-allowed;
+  border-style: dashed;
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(13, 15, 20, 0.72);
+}
+
+.rpg-slot-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
   min-width: 0;
 }
 
-.item-name {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--text-primary);
+.rpg-tier-badge {
+  display: inline-block;
+  max-width: calc(100% - 17px);
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 15px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  letter-spacing: 0.01em;
 }
 
-.item-top-badges {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+.rpg-tier-badge--mythic {
+  color: #fff2c2;
+  background: linear-gradient(135deg, rgba(226, 189, 107, 0.34), rgba(190, 128, 255, 0.34));
+  border: 1px solid rgba(245, 213, 134, 0.62);
+}
+
+.rpg-tier-badge--epic {
+  color: #ebd0ff;
+  background: rgba(178, 122, 255, 0.22);
+  border: 1px solid rgba(202, 154, 255, 0.46);
+}
+
+.rpg-tier-badge--rare {
+  color: #9de4ff;
+  background: rgba(94, 199, 245, 0.2);
+  border: 1px solid rgba(114, 210, 255, 0.42);
+}
+
+.rpg-tier-badge--common {
+  color: #c7d1e2;
+  background: rgba(140, 154, 178, 0.18);
+  border: 1px solid rgba(164, 178, 204, 0.32);
+}
+
+.rpg-tier-badge--piece {
+  color: #ccb091;
+  background: rgba(158, 126, 94, 0.18);
+  border: 1px solid rgba(176, 142, 108, 0.32);
+}
+
+.rpg-tier-badge--scroll {
+  color: #9cf2e3;
+  background: rgba(98, 212, 194, 0.18);
+  border: 1px solid rgba(126, 224, 206, 0.42);
+}
+
+.rpg-tier-badge--charm {
+  color: #f6cd92;
+  background: rgba(218, 158, 86, 0.2);
+  border: 1px solid rgba(232, 176, 104, 0.4);
+}
+
+.rpg-tier-badge--pet {
+  color: #a6ed9e;
+  background: rgba(108, 203, 95, 0.18);
+  border: 1px solid rgba(126, 218, 114, 0.38);
+}
+
+.rpg-tier-badge--equip {
+  color: #fae19e;
+  background: rgba(226, 189, 107, 0.22);
+  border: 1px solid rgba(242, 211, 138, 0.44);
+}
+
+.rpg-tier-badge--muted {
+  color: #a8aebc;
+  background: rgba(138, 143, 155, 0.14);
+  border: 1px solid rgba(138, 143, 155, 0.26);
+}
+
+.rpg-slot-check {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  display: grid;
+  place-items: center;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(8, 9, 13, 0.68);
   flex-shrink: 0;
+  transition: all 0.14s var(--ease-out-expo);
 }
 
-.qty-badge {
-  padding: 0 5px;
-  border-radius: 4px;
-  font-size: 11px;
-  font-weight: 700;
-  color: #fff3cf;
-  background: rgba(226, 189, 107, 0.18);
-  border: 1px solid rgba(226, 189, 107, 0.34);
+.rpg-slot-check--checked {
+  background: linear-gradient(145deg, #f5d88f, #d6a547);
+  border-color: #f7df9d;
+  color: #181102;
+  box-shadow: 0 0 8px rgba(242, 211, 138, 0.45);
 }
 
-.equip-badge {
-  padding: 0 5px;
-  border-radius: 4px;
+.rpg-slot-check--locked {
+  background: rgba(255, 180, 84, 0.16);
+  border-color: rgba(255, 180, 84, 0.42);
+  color: #ffd699;
+}
+
+.rpg-slot-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--text-primary);
+  text-align: center;
+  padding: 0 1px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-all;
+}
+
+.rpg-slot--checked .rpg-slot-name {
+  color: #fff8e6;
+}
+
+.rpg-slot-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+  min-height: 14px;
+}
+
+.rpg-hv-gem {
+  margin-right: auto;
+  width: 5px;
+  height: 5px;
+  border-radius: 1px;
+  transform: rotate(45deg);
+  background: var(--gold-bright);
+  box-shadow: 0 0 6px rgba(242, 211, 138, 0.75);
+  opacity: 0.88;
+}
+
+.rpg-qty-badge {
   font-size: 10.5px;
   font-weight: 700;
-  color: #1a1203;
-  background: linear-gradient(135deg, #f3d58c, #daa84a);
+  line-height: 1;
+  color: #ebd59c;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.7);
 }
 
-.item-card-bottom {
+.rpg-equip-badge {
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 14px;
+  color: #1b1303;
+  background: linear-gradient(135deg, #f4d68c, #d9a749);
+}
+
+/* 悬浮详情提示卡片排版 */
+.slot-tooltip {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 150px;
+}
+
+.slot-tooltip-head {
   display: flex;
   align-items: center;
-  gap: 5px;
-  flex-wrap: wrap;
-  min-width: 0;
+  justify-content: space-between;
+  gap: 8px;
 }
 
-.cat-chip {
-  padding: 0 5px;
-  border-radius: 4px;
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 17px;
+.slot-tooltip-name {
+  font-size: 12.5px;
+  color: #fff6de;
+}
+
+.slot-tooltip-hv {
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #1a1203;
+  background: var(--gold-bright);
   flex-shrink: 0;
 }
 
-.cat-chip--material {
-  color: #f0bc88;
-  background: rgba(214, 155, 99, 0.16);
-  border: 1px solid rgba(214, 155, 99, 0.32);
-}
-
-.cat-chip--gem {
-  color: #d8c2ff;
-  background: rgba(176, 138, 255, 0.16);
-  border: 1px solid rgba(176, 138, 255, 0.34);
-}
-
-.cat-chip--fragment {
-  color: #8ce8dc;
-  background: rgba(108, 212, 198, 0.15);
-  border: 1px solid rgba(108, 212, 198, 0.32);
-}
-
-.cat-chip--pet {
-  color: #9be592;
-  background: rgba(108, 203, 95, 0.16);
-  border: 1px solid rgba(108, 203, 95, 0.34);
-}
-
-.cat-chip--consumable {
-  color: #c7c3b8;
-  background: rgba(168, 164, 155, 0.14);
-  border: 1px solid rgba(168, 164, 155, 0.28);
-}
-
-.cat-chip--equip {
-  color: #f6dc9b;
-  background: rgba(226, 189, 107, 0.18);
-  border: 1px solid rgba(242, 211, 138, 0.4);
-}
-
-.cat-chip--other {
-  color: #b4bccb;
-  background: rgba(138, 143, 155, 0.14);
-  border: 1px solid rgba(138, 143, 155, 0.28);
-}
-
-.item-subtitle {
-  font-size: 11px;
-  color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
-}
-
-.item-locked-badge {
-  display: inline-flex;
+.slot-tooltip-meta {
+  display: flex;
   align-items: center;
-  gap: 3px;
-  padding: 0 5px;
-  border-radius: 4px;
-  font-size: 10px;
-  color: #ffd8a4;
-  background: rgba(255, 180, 84, 0.14);
-  border: 1px solid rgba(255, 180, 84, 0.32);
-  margin-left: auto;
+  gap: 4px;
+  font-size: 11px;
+  color: #c2beb4;
+}
+
+.slot-tooltip-sub {
+  font-size: 11px;
+  color: var(--gold-bright);
+}
+
+.slot-tooltip-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 3px;
+  margin-top: 2px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  font-size: 11px;
+  color: #a8a49b;
+}
+
+.slot-tooltip-locked {
+  font-size: 11px;
+  color: #ffb454;
+}
+
+.hidden-groups-banner {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px dashed rgba(255, 255, 255, 0.1);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.hidden-groups-reset {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--gold-bright);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.hidden-groups-reset:hover {
+  text-decoration: underline;
 }
 
 .group-filter-empty {
@@ -1909,8 +2737,17 @@ function handleClose() {
   font-size: 12px;
 }
 
+.loading-box--compact,
+.empty-state-box--compact {
+  padding: 10px 12px;
+}
+
 .loading-box--tall {
-  padding: 34px 14px;
+  padding: 40px 14px;
+}
+
+.empty-state-box--filter {
+  padding: 36px 14px;
 }
 
 .loading-icon,
@@ -1919,73 +2756,73 @@ function handleClose() {
   flex-shrink: 0;
 }
 
-/* 底部汇总卡片 */
-.summary-card {
+/* 底部紧凑统计与操作栏 */
+.modal-compact-footer {
   display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 12px 14px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
   border-radius: 10px;
   background:
-    radial-gradient(380px 120px at 100% 0%, rgba(226, 189, 107, 0.14), transparent 72%),
-    linear-gradient(180deg, rgba(25, 24, 21, 0.94) 0%, rgba(16, 17, 22, 0.96) 100%);
-  border: 1px solid rgba(226, 189, 107, 0.34);
+    radial-gradient(320px 90px at 0% 50%, rgba(226, 189, 107, 0.12), transparent 72%),
+    linear-gradient(180deg, rgba(24, 23, 21, 0.96) 0%, rgba(15, 16, 22, 0.98) 100%);
+  border: 1px solid rgba(226, 189, 107, 0.32);
 }
 
-.summary-metrics {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.summary-metric {
+.footer-metrics-strip {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 8px 10px;
-  border-radius: 7px;
-  background: rgba(11, 12, 16, 0.6);
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
-.summary-metric--gold {
-  background: linear-gradient(135deg, rgba(226, 189, 107, 0.16), rgba(16, 17, 22, 0.72));
-  border-color: rgba(242, 211, 138, 0.42);
+.footer-metric {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
 }
 
-.summary-key {
+.footer-metric-label {
   font-size: 11px;
   color: var(--text-muted);
 }
 
-.summary-val {
-  font-size: 15px;
+.footer-metric-value {
+  font-size: 14px;
   font-weight: 700;
   color: var(--text-primary);
 }
 
-.summary-val--gold {
+.footer-metric-value--gold {
   color: var(--gold-bright);
 }
 
-.summary-sub {
+.footer-metric-sep {
+  width: 1px;
+  height: 14px;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.footer-policy-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
   font-size: 10.5px;
   color: var(--text-secondary);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  cursor: help;
 }
 
-.workflow-note {
-  display: flex;
-  align-items: flex-start;
-  gap: 7px;
-  font-size: 11.5px;
-  color: var(--text-secondary);
-  line-height: 1.55;
-}
-
-.workflow-note-icon {
-  color: var(--gold);
-  flex-shrink: 0;
-  margin-top: 2px;
+.footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
 }
 
 /* 提示条 */
@@ -1993,7 +2830,7 @@ function handleClose() {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 9px 12px;
+  padding: 8px 11px;
   border-radius: 8px;
   font-size: 12px;
   line-height: 1.45;
@@ -2023,7 +2860,7 @@ function handleClose() {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 13px 15px;
+  padding: 12px 14px;
   border-radius: 10px;
   border: 1px solid var(--border-subtle);
   flex-wrap: wrap;
@@ -2175,16 +3012,17 @@ function handleClose() {
 .result-account-list {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  max-height: 290px;
+  gap: 8px;
+  max-height: 360px;
   overflow-y: auto;
   padding-right: 2px;
 }
 
 .result-account-block {
+  flex-shrink: 0;
   border-radius: 8px;
   border: 1px solid var(--border-subtle);
-  background: rgba(10, 11, 16, 0.72);
+  background: rgba(10, 11, 16, 0.76);
   overflow: hidden;
 }
 
@@ -2193,8 +3031,8 @@ function handleClose() {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 7px 11px;
-  background: rgba(255, 255, 255, 0.032);
+  padding: 6px 10px;
+  background: rgba(255, 255, 255, 0.035);
   border-bottom: 1px solid var(--border-subtle);
   flex-wrap: wrap;
 }
@@ -2235,71 +3073,78 @@ function handleClose() {
   color: var(--cinnabar);
 }
 
-.result-items-list {
+.result-items-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 6px;
+  padding: 8px 10px;
+}
+
+.result-item-card {
   display: flex;
   flex-direction: column;
+  gap: 5px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(20, 22, 29, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.065);
+  min-width: 0;
 }
 
-.result-item-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 7px 11px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.045);
-  font-size: 12px;
-}
-
-.result-item-row:last-child {
-  border-bottom: none;
-}
-
-.result-item-row--ok {
+.result-item-card--ok {
   border-left: 3px solid var(--jade);
 }
 
-.result-item-row--pending,
-.result-item-row--skipped {
+.result-item-card--pending,
+.result-item-card--skipped {
   border-left: 3px solid var(--amber);
 }
 
-.result-item-row--failed {
+.result-item-card--failed {
   border-left: 3px solid var(--cinnabar-strong);
 }
 
-.result-item-main {
+.result-item-card-top {
   display: flex;
   align-items: baseline;
-  gap: 7px;
+  justify-content: space-between;
+  gap: 6px;
   min-width: 0;
 }
 
 .result-item-name {
+  font-size: 12px;
   color: var(--text-primary);
   font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .result-item-qty {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--gold-bright);
-  font-weight: 600;
-}
-
-.result-item-right {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
+  font-weight: 700;
   flex-shrink: 0;
 }
 
-.result-item-reason {
-  font-size: 11px;
-  color: var(--text-secondary);
-  max-width: 300px;
-  text-align: right;
+.result-item-card-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
-.modal-footer-bar {
+.result-item-reason {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.result-footer-bar {
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -2308,30 +3153,40 @@ function handleClose() {
   border-top: 1px solid var(--border-subtle);
 }
 
-@media (max-width: 820px) {
-  .items-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+@media (max-width: 920px) {
+  .receiver-compact-bar {
+    flex-wrap: wrap;
   }
 
-  .summary-metrics,
-  .kpi-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .receiver-select-control {
+    width: 100%;
+  }
+
+  .receiver-select-slot {
+    width: 100%;
+  }
+
+  .receiver-compact-right {
+    width: 100%;
+    justify-content: space-between;
   }
 
   .item-search-input {
     width: 100%;
   }
+
+  .kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 560px) {
-  .items-grid,
-  .summary-metrics,
   .kpi-grid {
     grid-template-columns: 1fr;
   }
 
-  .inventory-usage-cluster {
-    min-width: 100%;
+  .usage-inline-pills {
+    flex-wrap: wrap;
   }
 }
 </style>

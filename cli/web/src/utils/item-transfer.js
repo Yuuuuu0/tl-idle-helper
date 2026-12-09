@@ -1,7 +1,7 @@
 /**
  * 小号未绑定物品一键归集（1 铜币九州商会定向交易）前端纯函数计算与筛选工具。
- * 涵盖目标账号排序、默认来源与推荐选品（排除消耗品）、增量刷新状态保留、
- * 分类统计与关键字过滤、提交载荷构造及执行结果摘要归类。
+ * 涵盖目标账号排序、默认来源与推荐/高价值选品、增量刷新状态保留、
+ * 多等级材料与宝石元数据兜底解析、细分子类与多等级二维筛选统计、提交载荷构造及执行结果摘要归类。
  */
 import { isAccountOnlineReady, pickDefaultMainAccountId } from './yuanbao-transfer.js';
 
@@ -34,6 +34,112 @@ export const ITEM_CATEGORY_LABEL_MAP = {
   other: '其他物品',
 };
 
+/** 细分子类中文名称映射（与后端 ITEM_SUB_KIND_LABEL_MAP 保持一致） */
+export const ITEM_SUB_KIND_LABEL_MAP = {
+  cotton: '棉布',
+  mithril: '秘银',
+  iron: '精铁',
+  wanling: '万灵石',
+  enhance_charm: '符咒·精华',
+  other_mat: '杂项材料',
+  mingjing: '冥晶石',
+  pure_gem: '纯净宝石',
+  mingshi: '冥石',
+  normal_gem: '普通宝石',
+  manual: '秘籍·要诀',
+  skill_frag: '绝学碎片',
+  sect_page: '门派残页',
+  pet_book: '珍兽技能书',
+  pet_item: '珍兽养成',
+  equip: '未绑装备',
+  consumable: '消耗道具',
+  other: '其他物品',
+};
+
+/** 等级筛选胶囊选项定义 */
+export const ITEM_TIER_FILTER_OPTIONS = [
+  { key: 'all', label: '全部等级', group: 'all' },
+  { key: 'gte2', label: '≥2级', group: 'range' },
+  { key: 'gte3', label: '≥3级', group: 'range' },
+  { key: 'gte4', label: '≥4级', group: 'range' },
+  { key: 'piece', label: '碎片', group: 'exact' },
+  { key: 'lv1', label: '1级', group: 'exact' },
+  { key: 'lv2', label: '2级', group: 'exact' },
+  { key: 'lv3', label: '3级', group: 'exact' },
+  { key: 'lv4', label: '4级', group: 'exact' },
+  { key: 'lv5plus', label: '5级+', group: 'exact' },
+];
+
+const ENHANCE_CHARM_KEYWORDS = [
+  '强化',
+  '神节',
+  '神符',
+  '神兵符',
+  '燕弦',
+  '兵魄',
+  '镶嵌符',
+  '合成符',
+  '摘除符',
+  '雕琢符',
+  '琢刻',
+  '熔炼符',
+  '刻铭符',
+  '打孔',
+  '鉴定',
+];
+
+const PIECE_CAPABLE_SUB_KINDS = new Set(['cotton', 'mithril', 'iron']);
+
+const INHERENT_TIERED_SUB_KINDS = new Set([
+  'cotton',
+  'mithril',
+  'iron',
+  'wanling',
+  'mingjing',
+  'pure_gem',
+  'mingshi',
+  'normal_gem',
+]);
+
+const SUB_KIND_CONFIG_BY_CATEGORY = {
+  material: {
+    allLabel: '全部材料',
+    keys: ['cotton', 'mithril', 'iron', 'wanling', 'enhance_charm', 'other_mat'],
+    optionalWhenEmpty: new Set(['iron']),
+  },
+  gem: {
+    allLabel: '全部宝石',
+    keys: ['normal_gem', 'pure_gem', 'mingshi', 'mingjing'],
+    optionalWhenEmpty: new Set(),
+  },
+  fragment: {
+    allLabel: '全部残页',
+    keys: ['manual', 'skill_frag', 'sect_page'],
+    optionalWhenEmpty: new Set(),
+  },
+  pet: {
+    allLabel: '全部珍兽',
+    keys: ['pet_book', 'pet_item'],
+    optionalWhenEmpty: new Set(),
+  },
+};
+
+const ALL_CATEGORY_HIGH_FREQ_SUB_KINDS = [
+  'cotton',
+  'mithril',
+  'iron',
+  'wanling',
+  'enhance_charm',
+  'normal_gem',
+  'pure_gem',
+  'mingshi',
+  'mingjing',
+  'manual',
+  'skill_frag',
+  'sect_page',
+  'pet_book',
+];
+
 /**
  * 归一化物品分类键，未识别分类统一归入 other 保证计数与筛选闭环。
  * @param {string|null|undefined} category 原始分类键
@@ -42,6 +148,489 @@ export const ITEM_CATEGORY_LABEL_MAP = {
 export function normalizeItemCategory(category) {
   const key = typeof category === 'string' ? category.trim() : '';
   return KNOWN_CATEGORY_KEYS.has(key) ? key : 'other';
+}
+
+/**
+ * 在缺少后端预解析字段时，按与后端一致的规则从基础属性推导细分子类与等级元数据。
+ * @param {object} raw 物品记录
+ * @returns {{
+ *   shortName: string,
+ *   subKind: string,
+ *   subKindLabel: string,
+ *   tierLevel: number,
+ *   subTierLevel: number,
+ *   isPiece: boolean,
+ *   hasTier: boolean,
+ *   tierBadge: string,
+ *   highValue: boolean,
+ * }} 推导后的元数据
+ */
+function inferFallbackItemTierMeta(raw = {}) {
+  const name = String(raw?.name || '').trim();
+  const category = normalizeItemCategory(raw?.category);
+  const rawGemLevel = Math.max(0, Math.floor(Number(raw?.gemLevel) || 0));
+  const reqLevel = Math.max(1, Math.floor(Number(raw?.reqLevel) || 1));
+  const starLevel = Math.max(0, Math.floor(Number(raw?.starLevel) || 0));
+  const enhanceLevel = Math.max(0, Math.floor(Number(raw?.enhanceLevel) || 0));
+  const quality = Math.max(0, Math.floor(Number(raw?.quality) || 0));
+
+  if (category === 'gem') {
+    const dualMatch = name.match(/^(.+?)[(（](\d+)级[·.](\d+)级[)）]$/);
+    if (dualMatch) {
+      const mainLv = rawGemLevel > 0 ? rawGemLevel : Number(dualMatch[2]);
+      const subLv = Number(dualMatch[3]);
+      return {
+        subKind: 'mingjing',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.mingjing,
+        tierLevel: mainLv,
+        subTierLevel: subLv,
+        isPiece: false,
+        hasTier: mainLv > 0,
+        tierBadge: `${Number(dualMatch[2])}·${subLv}级`,
+        shortName: dualMatch[1].trim(),
+        highValue: mainLv >= 3,
+      };
+    }
+
+    const gemMatch = name.match(/^(.+?)[(（](\d+)级[)）]$/);
+    const parsedLv = gemMatch ? Number(gemMatch[2]) : 0;
+    const tierLevel = rawGemLevel > 0 ? rawGemLevel : parsedLv;
+    const baseName = gemMatch ? gemMatch[1].trim() : name;
+    let subKind = 'normal_gem';
+    if (baseName.includes('冥晶石')) {
+      subKind = 'mingjing';
+    } else if (baseName.includes('冥石')) {
+      subKind = 'mingshi';
+    } else if (baseName.startsWith('纯净')) {
+      subKind = 'pure_gem';
+    }
+    return {
+      subKind,
+      subKindLabel: ITEM_SUB_KIND_LABEL_MAP[subKind],
+      tierLevel,
+      subTierLevel: 0,
+      isPiece: false,
+      hasTier: tierLevel > 0,
+      tierBadge: tierLevel > 0 ? `${tierLevel}级` : '',
+      shortName: baseName || name,
+      highValue: tierLevel >= 3,
+    };
+  }
+
+  if (category === 'material') {
+    if (name === '棉布碎片') {
+      return {
+        subKind: 'cotton',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.cotton,
+        tierLevel: 0,
+        subTierLevel: 0,
+        isPiece: true,
+        hasTier: true,
+        tierBadge: '碎片',
+        shortName: '棉布',
+        highValue: false,
+      };
+    }
+    const cottonMatch = name.match(/^(\d+)级棉布$/);
+    if (cottonMatch) {
+      const lv = Number(cottonMatch[1]);
+      return {
+        subKind: 'cotton',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.cotton,
+        tierLevel: lv,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: true,
+        tierBadge: `${lv}级`,
+        shortName: '棉布',
+        highValue: lv >= 1,
+      };
+    }
+
+    if (name === '秘银碎片') {
+      return {
+        subKind: 'mithril',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.mithril,
+        tierLevel: 0,
+        subTierLevel: 0,
+        isPiece: true,
+        hasTier: true,
+        tierBadge: '碎片',
+        shortName: '秘银',
+        highValue: false,
+      };
+    }
+    const mithrilMatch = name.match(/^(\d+)级秘银$/);
+    if (mithrilMatch) {
+      const lv = Number(mithrilMatch[1]);
+      return {
+        subKind: 'mithril',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.mithril,
+        tierLevel: lv,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: true,
+        tierBadge: `${lv}级`,
+        shortName: '秘银',
+        highValue: lv >= 1,
+      };
+    }
+
+    if (name === '精铁碎片') {
+      return {
+        subKind: 'iron',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.iron,
+        tierLevel: 0,
+        subTierLevel: 0,
+        isPiece: true,
+        hasTier: true,
+        tierBadge: '碎片',
+        shortName: '精铁',
+        highValue: false,
+      };
+    }
+    const ironMatch = name.match(/^(\d+)级精铁$/);
+    if (ironMatch) {
+      const lv = Number(ironMatch[1]);
+      return {
+        subKind: 'iron',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.iron,
+        tierLevel: lv,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: true,
+        tierBadge: `${lv}级`,
+        shortName: '精铁',
+        highValue: lv >= 1,
+      };
+    }
+
+    const wanlingMatch = name.match(/^万灵石(\d+)级$/) || name.match(/^(\d+)级万灵石$/);
+    if (wanlingMatch) {
+      const lv = Number(wanlingMatch[1]);
+      return {
+        subKind: 'wanling',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.wanling,
+        tierLevel: lv,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: true,
+        tierBadge: `${lv}级`,
+        shortName: '万灵石',
+        highValue: lv >= 3,
+      };
+    }
+
+    if (ENHANCE_CHARM_KEYWORDS.some((kw) => name.includes(kw))) {
+      const essenceMatch = name.match(/^(地煞|天罡|至尊)(强化精华)$/);
+      if (essenceMatch) {
+        return {
+          subKind: 'enhance_charm',
+          subKindLabel: ITEM_SUB_KIND_LABEL_MAP.enhance_charm,
+          tierLevel: 0,
+          subTierLevel: 0,
+          isPiece: false,
+          hasTier: false,
+          tierBadge: essenceMatch[1],
+          shortName: essenceMatch[2],
+          highValue: true,
+        };
+      }
+      const rankPrefixMatch = name.match(/^(低级|中级|高级)(.+)$/);
+      if (rankPrefixMatch && rankPrefixMatch[2].trim()) {
+        return {
+          subKind: 'enhance_charm',
+          subKindLabel: ITEM_SUB_KIND_LABEL_MAP.enhance_charm,
+          tierLevel: 0,
+          subTierLevel: 0,
+          isPiece: false,
+          hasTier: false,
+          tierBadge: rankPrefixMatch[1],
+          shortName: rankPrefixMatch[2].trim(),
+          highValue: true,
+        };
+      }
+      return {
+        subKind: 'enhance_charm',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.enhance_charm,
+        tierLevel: 0,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: false,
+        tierBadge: '',
+        shortName: name,
+        highValue: true,
+      };
+    }
+
+    const genericTierPre = name.match(/^(\d+)级(.+)$/);
+    const genericTierPost = !genericTierPre
+      ? name.match(/^(.+?)[(（]?(\d+)级[)）]?$/)
+      : null;
+    if (genericTierPre && genericTierPre[2].trim()) {
+      const lv = Number(genericTierPre[1]);
+      return {
+        subKind: 'other_mat',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.other_mat,
+        tierLevel: lv,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: lv >= 1 && lv <= 9,
+        tierBadge: `${lv}级`,
+        shortName: genericTierPre[2].trim(),
+        highValue: false,
+      };
+    }
+    if (genericTierPost && genericTierPost[1].trim()) {
+      const lv = Number(genericTierPost[2]);
+      return {
+        subKind: 'other_mat',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.other_mat,
+        tierLevel: lv,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: lv >= 1 && lv <= 9,
+        tierBadge: `${lv}级`,
+        shortName: genericTierPost[1].trim(),
+        highValue: false,
+      };
+    }
+
+    return {
+      subKind: 'other_mat',
+      subKindLabel: ITEM_SUB_KIND_LABEL_MAP.other_mat,
+      tierLevel: 0,
+      subTierLevel: 0,
+      isPiece: false,
+      hasTier: false,
+      tierBadge: '',
+      shortName: name,
+      highValue: false,
+    };
+  }
+
+  if (category === 'fragment') {
+    if (name.startsWith('秘籍：') || name.startsWith('要诀：')) {
+      const badge = name.slice(0, 2);
+      const clean = name.slice(3).trim() || name;
+      return {
+        subKind: 'manual',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.manual,
+        tierLevel: 0,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: false,
+        tierBadge: badge,
+        shortName: clean,
+        highValue: true,
+      };
+    }
+    if (name.startsWith('心法碎片：') || name.startsWith('招式碎片：')) {
+      const badge = name.slice(0, 2);
+      const clean = name.slice(5).trim() || name;
+      return {
+        subKind: 'skill_frag',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.skill_frag,
+        tierLevel: 0,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: false,
+        tierBadge: badge,
+        shortName: clean,
+        highValue: true,
+      };
+    }
+    const sectMatch = name.match(/^(.+)技能秘籍残页$/);
+    if (sectMatch) {
+      return {
+        subKind: 'sect_page',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.sect_page,
+        tierLevel: 0,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: false,
+        tierBadge: '残页',
+        shortName: `${sectMatch[1]}残页`,
+        highValue: true,
+      };
+    }
+    return {
+      subKind: 'sect_page',
+      subKindLabel: ITEM_SUB_KIND_LABEL_MAP.sect_page,
+      tierLevel: 0,
+      subTierLevel: 0,
+      isPiece: false,
+      hasTier: false,
+      tierBadge: '残页',
+      shortName: name,
+      highValue: true,
+    };
+  }
+
+  if (category === 'pet') {
+    if (name.startsWith('珍兽技能书·')) {
+      return {
+        subKind: 'pet_book',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.pet_book,
+        tierLevel: 0,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: false,
+        tierBadge: '技能书',
+        shortName: name.slice(6).trim() || name,
+        highValue: true,
+      };
+    }
+    const rankMatch = name.match(/^(低级|中级|高级)(.+)$/);
+    if (rankMatch && rankMatch[2].trim()) {
+      return {
+        subKind: 'pet_item',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.pet_item,
+        tierLevel: 0,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: false,
+        tierBadge: rankMatch[1],
+        shortName: rankMatch[2].trim(),
+        highValue: true,
+      };
+    }
+    return {
+      subKind: 'pet_item',
+      subKindLabel: ITEM_SUB_KIND_LABEL_MAP.pet_item,
+      tierLevel: 0,
+      subTierLevel: 0,
+      isPiece: false,
+      hasTier: false,
+      tierBadge: '',
+      shortName: name,
+      highValue: true,
+    };
+  }
+
+  if (category === 'equip') {
+    const isEquipHighValue =
+      (starLevel >= 5 || enhanceLevel > 0 || quality >= 4) && raw?.tradable !== false;
+    return {
+      subKind: 'equip',
+      subKindLabel: ITEM_SUB_KIND_LABEL_MAP.equip,
+      tierLevel: reqLevel,
+      subTierLevel: starLevel,
+      isPiece: false,
+      hasTier: false,
+      tierBadge: `${reqLevel}级`,
+      shortName: name,
+      highValue: isEquipHighValue,
+    };
+  }
+
+  const fallbackKind = category === 'consumable' ? 'consumable' : 'other';
+  return {
+    subKind: fallbackKind,
+    subKindLabel: ITEM_SUB_KIND_LABEL_MAP[fallbackKind],
+    tierLevel: 0,
+    subTierLevel: 0,
+    isPiece: false,
+    hasTier: false,
+    tierBadge: '',
+    shortName: name,
+    highValue: false,
+  };
+}
+
+/**
+ * 解析单件物品的分级、子类与高价值元数据。
+ * 优先复用后端预览返回的字段；若缺失则自动按同等规则兜底解析。
+ * @param {object} item 物品记录
+ * @returns {{
+ *   shortName: string,
+ *   subKind: string,
+ *   subKindLabel: string,
+ *   tierLevel: number,
+ *   subTierLevel: number,
+ *   isPiece: boolean,
+ *   hasTier: boolean,
+ *   tierBadge: string,
+ *   highValue: boolean,
+ * }} 统一的分级展示与筛选元数据
+ */
+export function resolveItemTierMeta(item = {}) {
+  const fallback = inferFallbackItemTierMeta(item);
+  const subKind =
+    typeof item?.subKind === 'string' && item.subKind.trim()
+      ? item.subKind.trim()
+      : fallback.subKind;
+  const subKindLabel =
+    typeof item?.subKindLabel === 'string' && item.subKindLabel.trim()
+      ? item.subKindLabel.trim()
+      : ITEM_SUB_KIND_LABEL_MAP[subKind] || fallback.subKindLabel;
+  const shortName =
+    typeof item?.shortName === 'string' && item.shortName.trim()
+      ? item.shortName.trim()
+      : fallback.shortName;
+  const tierLevel =
+    item?.tierLevel !== undefined && item?.tierLevel !== null && Number.isFinite(Number(item.tierLevel))
+      ? Math.max(0, Math.floor(Number(item.tierLevel)))
+      : fallback.tierLevel;
+  const subTierLevel =
+    item?.subTierLevel !== undefined &&
+    item?.subTierLevel !== null &&
+    Number.isFinite(Number(item.subTierLevel))
+      ? Math.max(0, Math.floor(Number(item.subTierLevel)))
+      : fallback.subTierLevel;
+  const isPiece = typeof item?.isPiece === 'boolean' ? item.isPiece : fallback.isPiece;
+  const hasTier = typeof item?.hasTier === 'boolean' ? item.hasTier : fallback.hasTier;
+  const tierBadge = typeof item?.tierBadge === 'string' ? item.tierBadge : fallback.tierBadge;
+  const highValue = typeof item?.highValue === 'boolean' ? item.highValue : fallback.highValue;
+
+  return {
+    shortName,
+    subKind,
+    subKindLabel,
+    tierLevel,
+    subTierLevel,
+    isPiece,
+    hasTier,
+    tierBadge,
+    highValue,
+  };
+}
+
+/**
+ * 判断物品的分级元数据是否命中指定的等级筛选条件。
+ * 数值等级筛选仅匹配 `hasTier === true && !isPiece` 的系列物品，不误伤装备需求等级或无等级道具。
+ * @param {object} meta `resolveItemTierMeta` 返回的元数据
+ * @param {string} [tierFilter='all'] 等级筛选键
+ * @returns {boolean} 是否匹配
+ */
+function matchesTierFilter(meta, tierFilter = 'all') {
+  if (!tierFilter || tierFilter === 'all') return true;
+  if (tierFilter === 'piece') {
+    return meta.isPiece === true;
+  }
+  if (!meta.hasTier || meta.isPiece) {
+    return false;
+  }
+  switch (tierFilter) {
+    case 'gte2':
+      return meta.tierLevel >= 2;
+    case 'gte3':
+      return meta.tierLevel >= 3;
+    case 'gte4':
+      return meta.tierLevel >= 4;
+    case 'lv1':
+      return meta.tierLevel === 1;
+    case 'lv2':
+      return meta.tierLevel === 2;
+    case 'lv3':
+      return meta.tierLevel === 3;
+    case 'lv4':
+      return meta.tierLevel === 4;
+    case 'lv5plus':
+      return meta.tierLevel >= 5;
+    default:
+      return true;
+  }
 }
 
 /**
@@ -94,6 +683,35 @@ export function pickRecommendedItemUids(sourceAccounts = [], selectedSourceIds =
     const items = Array.isArray(acc.items) ? acc.items : [];
     for (const item of items) {
       if (!item?.uid || !item.tradable || item.defaultChecked !== true) continue;
+      if (!seen.has(item.uid)) {
+        seen.add(item.uid);
+        uids.push(item.uid);
+      }
+    }
+  }
+  return uids;
+}
+
+/**
+ * 一键筛选所有已选小号中可交易且属于高价值的物品 uid 列表
+ * （>=3级宝石、>=1级成品棉布/秘银/精铁、>=3级万灵石、符咒精华、秘籍残页、珍兽用品及高星强化未绑装备）。
+ * @param {Array<object>} sourceAccounts 同区服来源账号列表
+ * @param {Array<string>|Set<string>} selectedSourceIds 当前已勾选的来源账号 ID 集合
+ * @returns {string[]} 高价值精选物品 uid 列表
+ */
+export function pickHighValueItemUids(sourceAccounts = [], selectedSourceIds = []) {
+  if (!Array.isArray(sourceAccounts)) return [];
+  const sourceSet = new Set(selectedSourceIds || []);
+  const uids = [];
+  const seen = new Set();
+
+  for (const acc of sourceAccounts) {
+    if (!acc?.eligible || !sourceSet.has(acc.accountId)) continue;
+    const items = Array.isArray(acc.items) ? acc.items : [];
+    for (const item of items) {
+      if (!item?.uid || !item.tradable) continue;
+      const meta = resolveItemTierMeta(item);
+      if (meta.highValue !== true) continue;
       if (!seen.has(item.uid)) {
         seen.add(item.uid);
         uids.push(item.uid);
@@ -266,16 +884,29 @@ export function toggleSourceAccountSelection({
 }
 
 /**
- * 判断单件物品是否匹配当前分类与关键字筛选条件（匹配名称、分类、副标题或模板 ID）。
+ * 判断单件物品是否匹配当前分类、细分子类、等级与关键字筛选条件。
+ * 保持 2/3 参数调用向后兼容，第 4 参数支持细分子类与多等级联动过滤。
  * @param {object} item 物品记录
- * @param {string} [category='all'] 当前分类筛选键
+ * @param {string} [category='all'] 一级分类筛选键
  * @param {string} [keyword=''] 搜索关键字
+ * @param {{ subKind?: string, tierFilter?: string }} [extra={}] 细分子类与等级扩展筛选条件
  * @returns {boolean} 是否匹配
  */
-export function matchesItemFilter(item, category = 'all', keyword = '') {
+export function matchesItemFilter(item, category = 'all', keyword = '', extra = {}) {
   if (!item) return false;
   const normalizedCat = normalizeItemCategory(item.category);
   if (category && category !== 'all' && normalizedCat !== category) {
+    return false;
+  }
+
+  const meta = resolveItemTierMeta(item);
+  const subKind = extra?.subKind || 'all';
+  const tierFilter = extra?.tierFilter || 'all';
+
+  if (subKind !== 'all' && meta.subKind !== subKind) {
+    return false;
+  }
+  if (tierFilter !== 'all' && !matchesTierFilter(meta, tierFilter)) {
     return false;
   }
 
@@ -284,9 +915,13 @@ export function matchesItemFilter(item, category = 'all', keyword = '') {
 
   const fields = [
     item.name,
+    meta.shortName,
     item.categoryLabel || ITEM_CATEGORY_LABEL_MAP[normalizedCat],
+    meta.subKindLabel,
+    meta.tierBadge,
     item.subtitle,
     normalizedCat,
+    meta.subKind,
     item.itemId != null ? String(item.itemId) : '',
   ];
   return fields.some((val) => String(val || '').toLowerCase().includes(q));
@@ -329,13 +964,166 @@ export function buildCategoryCounts(sourceAccounts = [], selectedSourceIds = [])
 }
 
 /**
- * 按已选来源账号分组，应用分类与关键字筛选，并计算各分组的勾选/半选状态。
+ * 按当前一级分类动态构建细分子类胶囊计数列表（如棉布/秘银/万灵石、冥晶石/纯净宝石等）。
+ * 无二级子类拆分的分类（装备、消耗品、其他）返回空数组。
+ * @param {Array<object>} sourceAccounts 同区服来源账号列表
+ * @param {Array<string>} selectedSourceIds 当前已选来源账号 ID 列表
+ * @param {string} [category='all'] 当前一级分类键
+ * @returns {Array<{ key: string, label: string, slotCount: number, totalSlotCount: number, unitCount: number, hasTier: boolean }>} 细分子类统计列表
+ */
+export function buildSubKindCounts(sourceAccounts = [], selectedSourceIds = [], category = 'all') {
+  const catKey = category || 'all';
+  if (catKey !== 'all' && !SUB_KIND_CONFIG_BY_CATEGORY[catKey]) {
+    return [];
+  }
+
+  const sourceSet = new Set(Array.isArray(selectedSourceIds) ? selectedSourceIds : []);
+  const config = SUB_KIND_CONFIG_BY_CATEGORY[catKey];
+  const candidateKeys = config ? config.keys : ALL_CATEGORY_HIGH_FREQ_SUB_KINDS;
+  const allLabel = config ? config.allLabel : '全部种类';
+
+  const allBucket = {
+    key: 'all',
+    label: allLabel,
+    slotCount: 0,
+    totalSlotCount: 0,
+    unitCount: 0,
+    hasTier: false,
+  };
+  const bucketMap = new Map(
+    candidateKeys.map((key) => [
+      key,
+      {
+        key,
+        label: ITEM_SUB_KIND_LABEL_MAP[key] || key,
+        slotCount: 0,
+        totalSlotCount: 0,
+        unitCount: 0,
+        hasTier: INHERENT_TIERED_SUB_KINDS.has(key),
+      },
+    ]),
+  );
+
+  for (const acc of Array.isArray(sourceAccounts) ? sourceAccounts : []) {
+    if (!acc?.accountId || !sourceSet.has(acc.accountId)) continue;
+    for (const item of Array.isArray(acc.items) ? acc.items : []) {
+      const normalizedCat = normalizeItemCategory(item?.category);
+      if (catKey !== 'all' && normalizedCat !== catKey) continue;
+      const meta = resolveItemTierMeta(item);
+      const qty = Math.max(1, Math.floor(Number(item?.count) || 1));
+
+      allBucket.totalSlotCount += 1;
+      if (meta.hasTier) allBucket.hasTier = true;
+      if (item?.tradable) {
+        allBucket.slotCount += 1;
+        allBucket.unitCount += qty;
+      }
+
+      const bucket = bucketMap.get(meta.subKind);
+      if (bucket) {
+        bucket.totalSlotCount += 1;
+        if (meta.hasTier) bucket.hasTier = true;
+        if (item?.tradable) {
+          bucket.slotCount += 1;
+          bucket.unitCount += qty;
+        }
+      }
+    }
+  }
+
+  if (catKey === 'all') {
+    const present = candidateKeys
+      .map((key) => bucketMap.get(key))
+      .filter((bucket) => bucket.totalSlotCount > 0);
+    return present.length > 0 ? [allBucket, ...present] : [];
+  }
+
+  const subBuckets = candidateKeys
+    .map((key) => bucketMap.get(key))
+    .filter(
+      (bucket) => !config.optionalWhenEmpty.has(bucket.key) || bucket.totalSlotCount > 0,
+    );
+  return [allBucket, ...subBuckets];
+}
+
+/**
+ * 按当前分类与细分子类统计等级筛选胶囊（全部等级 / >=2级 / >=3级 / >=4级 / 碎片 / 1~5级+）的格数。
+ * 当当前范围内无任何具备数值等级体系（`hasTier === true`）的物品时返回空数组。
+ * @param {Array<object>} sourceAccounts 同区服来源账号列表
+ * @param {Array<string>} selectedSourceIds 当前已选来源账号 ID 列表
+ * @param {string} [category='all'] 一级分类键
+ * @param {string} [subKind='all'] 细分子类键
+ * @returns {Array<{ key: string, label: string, group: string, slotCount: number, totalSlotCount: number, unitCount: number }>} 等级筛选统计数组
+ */
+export function buildTierFilterCounts(
+  sourceAccounts = [],
+  selectedSourceIds = [],
+  category = 'all',
+  subKind = 'all',
+) {
+  const sourceSet = new Set(Array.isArray(selectedSourceIds) ? selectedSourceIds : []);
+  const catKey = category || 'all';
+  const subKey = subKind || 'all';
+  const scopedItems = [];
+  let hasAnyTiered = false;
+  let hasAnyPiece = false;
+
+  for (const acc of Array.isArray(sourceAccounts) ? sourceAccounts : []) {
+    if (!acc?.accountId || !sourceSet.has(acc.accountId)) continue;
+    for (const item of Array.isArray(acc.items) ? acc.items : []) {
+      const normalizedCat = normalizeItemCategory(item?.category);
+      if (catKey !== 'all' && normalizedCat !== catKey) continue;
+      const meta = resolveItemTierMeta(item);
+      if (subKey !== 'all' && meta.subKind !== subKey) continue;
+      if (meta.hasTier) hasAnyTiered = true;
+      if (meta.isPiece) hasAnyPiece = true;
+      scopedItems.push({ item, meta });
+    }
+  }
+
+  if (!hasAnyTiered) {
+    return [];
+  }
+
+  const includePiece = hasAnyPiece || PIECE_CAPABLE_SUB_KINDS.has(subKey);
+  const options = ITEM_TIER_FILTER_OPTIONS.filter(
+    (opt) => opt.key !== 'piece' || includePiece,
+  );
+
+  return options.map((opt) => {
+    let slotCount = 0;
+    let totalSlotCount = 0;
+    let unitCount = 0;
+    for (const { item, meta } of scopedItems) {
+      if (!matchesTierFilter(meta, opt.key)) continue;
+      totalSlotCount += 1;
+      if (item?.tradable) {
+        slotCount += 1;
+        unitCount += Math.max(1, Math.floor(Number(item.count) || 1));
+      }
+    }
+    return {
+      key: opt.key,
+      label: opt.label,
+      group: opt.group,
+      slotCount,
+      totalSlotCount,
+      unitCount,
+    };
+  });
+}
+
+/**
+ * 按已选来源账号分组，应用分类、细分子类、等级与关键字筛选，并计算各分组的勾选/半选状态。
+ * 返回的 `visibleItems` 自动附带 `resolveItemTierMeta` 解析后的完整展示字段。
  * @param {object} params 筛选参数
  * @param {Array<object>} params.sourceAccounts 同区服来源账号列表
  * @param {Array<string>} params.selectedSourceIds 当前已选来源账号 ID 列表
  * @param {Array<string>} params.selectedItemUids 当前已选物品 uid 列表
- * @param {string} [params.category='all'] 分类筛选键
+ * @param {string} [params.category='all'] 一级分类筛选键
  * @param {string} [params.keyword=''] 搜索关键字
+ * @param {string} [params.subKind='all'] 细分子类筛选键
+ * @param {string} [params.tierFilter='all'] 等级筛选键
  * @returns {Array<object>} 分账号整理后的展示分组列表
  */
 export function filterSelectedAccountGroups({
@@ -344,6 +1132,8 @@ export function filterSelectedAccountGroups({
   selectedItemUids = [],
   category = 'all',
   keyword = '',
+  subKind = 'all',
+  tierFilter = 'all',
 }) {
   const sourceSet = new Set(Array.isArray(selectedSourceIds) ? selectedSourceIds : []);
   const uidSet = new Set(Array.isArray(selectedItemUids) ? selectedItemUids : []);
@@ -362,7 +1152,8 @@ export function filterSelectedAccountGroups({
     let visibleCheckedCount = 0;
 
     for (const item of rawItems) {
-      if (!matchesItemFilter(item, category, keyword)) continue;
+      if (!matchesItemFilter(item, category, keyword, { subKind, tierFilter })) continue;
+      const tierMeta = resolveItemTierMeta(item);
       const checked = Boolean(item?.tradable && uidSet.has(item.uid));
       if (item?.tradable && item.uid) {
         visibleTradableUids.push(item.uid);
@@ -370,6 +1161,7 @@ export function filterSelectedAccountGroups({
       }
       visibleItems.push({
         ...item,
+        ...tierMeta,
         normalizedCategory: normalizeItemCategory(item.category),
         checked,
       });
