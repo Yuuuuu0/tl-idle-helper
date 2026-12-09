@@ -2012,4 +2012,164 @@ describe('小号未绑定物品通过商会 1 铜币定向交易一键归集全�
       await gameMock.close();
     }
   });
+
+  it('多等级材料与宝石识别排序：精准提取 1~8 级棉布秘银、万灵石、1~9 级宝石/冥晶石与秘籍残页元数据并按系列等级降序排列', async () => {
+    const gameMock = await startItemMarketMockServer({
+      rolesByUsername: {
+        main_tier: { id: 1601, nickname: '分级主号', money: 50000 },
+        alt_tier: {
+          id: 2601,
+          nickname: '分级小号',
+          bagItems: [
+            { id: 9701, itemId: 5007, count: 12, isBound: false, itemTmpl: { id: 5007, name: '棉布碎片', type: 3, reqLevel: 1 } },
+            { id: 9702, itemId: 5008, count: 4, isBound: false, itemTmpl: { id: 5008, name: '1级棉布', type: 3, reqLevel: 1 } },
+            { id: 9703, itemId: 5011, count: 2, isBound: false, itemTmpl: { id: 5011, name: '4级棉布', type: 3, reqLevel: 1 } },
+            { id: 9704, itemId: 5016, count: 9, isBound: false, itemTmpl: { id: 5016, name: '秘银碎片', type: 3, reqLevel: 1 } },
+            { id: 9705, itemId: 5019, count: 3, isBound: false, itemTmpl: { id: 5019, name: '3级秘银', type: 3, reqLevel: 1 } },
+            { id: 9706, itemId: 5275, count: 5, isBound: false, itemTmpl: { id: 5275, name: '万灵石3级', type: 3, reqLevel: 30 } },
+            { id: 9707, itemId: 5050, count: 6, isBound: false, itemTmpl: { id: 5050, name: '地煞强化精华', type: 3, reqLevel: 1 } },
+            { id: 9716, itemId: 99002, count: 1, isBound: false, itemTmpl: { id: 99002, name: '50级护符打造图', type: 3, reqLevel: 50 } },
+            { id: 9708, itemId: 99001, count: 18, isBound: false, itemTmpl: { id: 99001, name: '牛角', type: 3, reqLevel: 35 } },
+            { id: 9709, itemId: 50121001, count: 3, isBound: false, itemTmpl: { id: 50121001, name: '黄冥石(1级)', type: 3 } },
+            { id: 9710, itemId: 4042, count: 5, isBound: false, itemTmpl: { id: 4042, name: '纯净黄玉(2级)', type: 3, gemLevel: 2 } },
+            { id: 9711, itemId: 50321202, count: 1, isBound: false, itemTmpl: { id: 50321202, name: '蓝冥晶石(3级·2级)', type: 3, gemLevel: 3, gemType: '胜利宝石' } },
+            { id: 9712, itemId: 4100, count: 2, isBound: false, itemTmpl: { id: 4100, name: '红晶石(5级)', type: 3, gemLevel: 5 } },
+            { id: 9713, itemId: 77001, count: 4, isBound: false, itemTmpl: { id: 77001, name: '心法碎片：九阳天书', type: 3 } },
+            { id: 9714, itemId: 77002, count: 1, isBound: false, itemTmpl: { id: 77002, name: '秘籍：九阳天书', type: 3 } },
+            { id: 9715, itemId: 77003, count: 2, isBound: false, itemTmpl: { id: 77003, name: '招式碎片：含笑半步癫', type: 3 } },
+          ],
+          equipments: [],
+        },
+      },
+    });
+
+    const dataDir = path.join(tempRoot, 'data-tier-meta');
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: {
+        reconnectBaseMs: 35,
+        reconnectMaxMs: 100,
+        heartbeatIntervalMs: 0,
+        watchdogIntervalMs: 0,
+      },
+    });
+    const server = new ControlServer({
+      accountManager: manager,
+      webDistDir: path.join(tempRoot, 'missing-dist'),
+      snapshotIntervalMs: 5000,
+      panelTickIntervalMs: 5000,
+    });
+    const { url } = await server.listen({ host: '127.0.0.1', port: 0 });
+
+    try {
+      const createAcc = async (body) => {
+        const res = await fetch(`${url}/api/accounts`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        return (await res.json()).account;
+      };
+      const mainAcc = await createAcc({
+        label: '分级主号',
+        roleTag: 'main',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'main_tier',
+        password: 'pw',
+      });
+      const altAcc = await createAcc({
+        label: '分级小号',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'alt_tier',
+        password: 'pw',
+      });
+
+      manager.requireSession(mainAcc.id).connect();
+      manager.requireSession(altAcc.id).connect();
+      await waitFor(
+        () =>
+          manager.requireSession(mainAcc.id).connectionState === 'online' &&
+          manager.requireSession(altAcc.id).connectionState === 'online',
+        5000,
+        '分级元数据测试账号上线',
+      );
+
+      const res = await fetch(`${url}/api/accounts/transfer-items/preview`);
+      assert.equal(res.status, 200);
+      const preview = await res.json();
+      const altView = preview.sourceAccounts.find((a) => a.accountId === altAcc.id);
+      assert.ok(altView);
+
+      // 验证秘籍/心法/招式碎片被准确归入 fragment 分类
+      const fragCat = preview.categories.find((c) => c.key === 'fragment');
+      assert.equal(fragCat.slotCount, 3);
+      assert.equal(fragCat.unitCount, 7);
+
+      // 验证打造材料内部排序：棉布(4级 -> 1级 -> 碎片) -> 秘银(3级 -> 碎片) -> 万灵石3级 -> 地煞强化精华 -> 杂项材料(打造图/牛角，即使带装备等级也排在后面且不混入 1~9 阶 hasTier)
+      const matItems = altView.items.filter((it) => it.category === 'material');
+      assert.deepEqual(
+        matItems.map((it) => it.name),
+        [
+          '4级棉布',
+          '1级棉布',
+          '棉布碎片',
+          '3级秘银',
+          '秘银碎片',
+          '万灵石3级',
+          '地煞强化精华',
+          '50级护符打造图',
+          '牛角',
+        ],
+      );
+      assert.equal(matItems[7].subKind, 'other_mat');
+      assert.equal(matItems[7].tierBadge, '50级');
+      assert.equal(matItems[7].shortName, '护符打造图');
+      assert.equal(matItems[7].hasTier, false, '>=10级的装备打造图不应标记为 1~9 阶 hasTier');
+      assert.equal(matItems[0].subKind, 'cotton');
+      assert.equal(matItems[0].tierLevel, 4);
+      assert.equal(matItems[0].tierBadge, '4级');
+      assert.equal(matItems[0].shortName, '棉布');
+      assert.equal(matItems[0].highValue, true);
+
+      assert.equal(matItems[2].subKind, 'cotton');
+      assert.equal(matItems[2].tierLevel, 0);
+      assert.equal(matItems[2].isPiece, true);
+      assert.equal(matItems[2].tierBadge, '碎片');
+      assert.equal(matItems[2].shortName, '棉布');
+      assert.equal(matItems[2].highValue, false);
+
+      // 验证宝石内部排序：5级 -> 3级冥晶石(3·2级) -> 2级纯净 -> 1级冥石（即使无 gemLevel 字段也能按 ID/名称识别为 1级 gem）
+      const gemItems = altView.items.filter((it) => it.category === 'gem');
+      assert.deepEqual(
+        gemItems.map((it) => it.name),
+        ['红晶石(5级)', '蓝冥晶石(3级·2级)', '纯净黄玉(2级)', '黄冥石(1级)'],
+      );
+      assert.equal(gemItems[1].subKind, 'mingjing');
+      assert.equal(gemItems[1].tierLevel, 3);
+      assert.equal(gemItems[1].subTierLevel, 2);
+      assert.equal(gemItems[1].tierBadge, '3·2级');
+      assert.equal(gemItems[1].shortName, '蓝冥晶石');
+      assert.equal(gemItems[1].highValue, true);
+
+      assert.equal(gemItems[3].category, 'gem');
+      assert.equal(gemItems[3].gemLevel, 1);
+      assert.equal(gemItems[3].tierBadge, '1级');
+      assert.equal(gemItems[3].shortName, '黄冥石');
+      assert.equal(gemItems[3].highValue, false);
+
+      // 验证秘籍残页排序：秘籍优先于心法/招式碎片
+      const fragItems = altView.items.filter((it) => it.category === 'fragment');
+      assert.equal(fragItems[0].name, '秘籍：九阳天书');
+      assert.equal(fragItems[0].tierBadge, '秘籍');
+      assert.equal(fragItems[0].shortName, '九阳天书');
+      assert.equal(fragItems[1].tierBadge, '心法');
+    } finally {
+      await server.close();
+      manager.shutdown();
+      await gameMock.close();
+    }
+  });
 });

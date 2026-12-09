@@ -25,6 +25,455 @@ const CATEGORY_ORDER_MAP = Object.fromEntries(
   ITEM_TRANSFER_CATEGORIES.map((item, idx) => [item.key, idx]),
 );
 
+/** 细分子类中文名称映射 */
+export const ITEM_SUB_KIND_LABEL_MAP = {
+  cotton: '棉布',
+  mithril: '秘银',
+  iron: '精铁',
+  wanling: '万灵石',
+  enhance_charm: '符咒·精华',
+  other_mat: '杂项材料',
+  mingjing: '冥晶石',
+  pure_gem: '纯净宝石',
+  mingshi: '冥石',
+  normal_gem: '普通宝石',
+  manual: '秘籍·要诀',
+  skill_frag: '绝学碎片',
+  sect_page: '门派残页',
+  pet_book: '珍兽技能书',
+  pet_item: '珍兽养成',
+  equip: '未绑装备',
+  consumable: '消耗道具',
+  other: '其他物品',
+};
+
+const SUB_KIND_ORDER_MAP = {
+  cotton: 10,
+  mithril: 11,
+  iron: 12,
+  wanling: 13,
+  enhance_charm: 14,
+  other_mat: 19,
+  mingjing: 20,
+  pure_gem: 21,
+  mingshi: 22,
+  normal_gem: 23,
+  manual: 30,
+  skill_frag: 31,
+  sect_page: 32,
+  pet_book: 40,
+  pet_item: 41,
+  equip: 50,
+  consumable: 60,
+  other: 70,
+};
+
+const ENHANCE_CHARM_KEYWORDS = [
+  '强化',
+  '神节',
+  '神符',
+  '神兵符',
+  '燕弦',
+  '兵魄',
+  '镶嵌符',
+  '合成符',
+  '摘除符',
+  '雕琢符',
+  '琢刻',
+  '熔炼符',
+  '刻铭符',
+  '打孔',
+  '鉴定',
+];
+
+/**
+ * 解析物品的细分子类、等级（如 1~8 级棉布/秘银、万灵石、1~9 级宝石及双属性冥晶石）、
+ * 小格角标、精简短名称与高价值推荐标记。
+ *
+ * @param {object} raw 原始物品属性
+ * @returns {{
+ *   subKind: string,
+ *   subKindLabel: string,
+ *   tierLevel: number,
+ *   subTierLevel: number,
+ *   isPiece: boolean,
+ *   hasTier: boolean,
+ *   tierBadge: string,
+ *   shortName: string,
+ *   highValue: boolean,
+ * }} 结构化分级与展示元数据
+ */
+export function resolveTransferItemMeta(raw = {}) {
+  const name = String(raw?.name || '').trim();
+  const category = String(raw?.category || 'other').trim();
+  const rawGemLevel = Math.max(0, Math.floor(Number(raw?.gemLevel) || 0));
+  const reqLevel = Math.max(1, Math.floor(Number(raw?.reqLevel) || 1));
+  const starLevel = Math.max(0, Math.floor(Number(raw?.starLevel) || 0));
+  const enhanceLevel = Math.max(0, Math.floor(Number(raw?.enhanceLevel) || 0));
+  const quality = Math.max(0, Math.floor(Number(raw?.quality) || 0));
+
+  if (category === 'gem') {
+    const dualMatch = name.match(/^(.+?)[(（](\d+)级[·.](\d+)级[)）]$/);
+    if (dualMatch) {
+      const mainLv = rawGemLevel > 0 ? rawGemLevel : Number(dualMatch[2]);
+      const subLv = Number(dualMatch[3]);
+      return {
+        subKind: 'mingjing',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.mingjing,
+        tierLevel: mainLv,
+        subTierLevel: subLv,
+        isPiece: false,
+        hasTier: mainLv > 0,
+        tierBadge: `${Number(dualMatch[2])}·${subLv}级`,
+        shortName: dualMatch[1].trim(),
+        highValue: mainLv >= 3,
+      };
+    }
+
+    const gemMatch = name.match(/^(.+?)[(（](\d+)级[)）]$/);
+    const parsedLv = gemMatch ? Number(gemMatch[2]) : 0;
+    const tierLevel = rawGemLevel > 0 ? rawGemLevel : parsedLv;
+    const baseName = gemMatch ? gemMatch[1].trim() : name;
+    let subKind = 'normal_gem';
+    if (baseName.includes('冥晶石')) {
+      subKind = 'mingjing';
+    } else if (baseName.includes('冥石')) {
+      subKind = 'mingshi';
+    } else if (baseName.startsWith('纯净')) {
+      subKind = 'pure_gem';
+    }
+    return {
+      subKind,
+      subKindLabel: ITEM_SUB_KIND_LABEL_MAP[subKind],
+      tierLevel,
+      subTierLevel: 0,
+      isPiece: false,
+      hasTier: tierLevel > 0,
+      tierBadge: tierLevel > 0 ? `${tierLevel}级` : '',
+      shortName: baseName || name,
+      highValue: tierLevel >= 3,
+    };
+  }
+
+  if (category === 'material') {
+    if (name === '棉布碎片') {
+      return {
+        subKind: 'cotton',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.cotton,
+        tierLevel: 0,
+        subTierLevel: 0,
+        isPiece: true,
+        hasTier: true,
+        tierBadge: '碎片',
+        shortName: '棉布',
+        highValue: false,
+      };
+    }
+    const cottonMatch = name.match(/^(\d+)级棉布$/);
+    if (cottonMatch) {
+      const lv = Number(cottonMatch[1]);
+      return {
+        subKind: 'cotton',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.cotton,
+        tierLevel: lv,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: true,
+        tierBadge: `${lv}级`,
+        shortName: '棉布',
+        highValue: lv >= 1,
+      };
+    }
+
+    if (name === '秘银碎片') {
+      return {
+        subKind: 'mithril',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.mithril,
+        tierLevel: 0,
+        subTierLevel: 0,
+        isPiece: true,
+        hasTier: true,
+        tierBadge: '碎片',
+        shortName: '秘银',
+        highValue: false,
+      };
+    }
+    const mithrilMatch = name.match(/^(\d+)级秘银$/);
+    if (mithrilMatch) {
+      const lv = Number(mithrilMatch[1]);
+      return {
+        subKind: 'mithril',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.mithril,
+        tierLevel: lv,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: true,
+        tierBadge: `${lv}级`,
+        shortName: '秘银',
+        highValue: lv >= 1,
+      };
+    }
+
+    if (name === '精铁碎片') {
+      return {
+        subKind: 'iron',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.iron,
+        tierLevel: 0,
+        subTierLevel: 0,
+        isPiece: true,
+        hasTier: true,
+        tierBadge: '碎片',
+        shortName: '精铁',
+        highValue: false,
+      };
+    }
+    const ironMatch = name.match(/^(\d+)级精铁$/);
+    if (ironMatch) {
+      const lv = Number(ironMatch[1]);
+      return {
+        subKind: 'iron',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.iron,
+        tierLevel: lv,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: true,
+        tierBadge: `${lv}级`,
+        shortName: '精铁',
+        highValue: lv >= 1,
+      };
+    }
+
+    const wanlingMatch = name.match(/^万灵石(\d+)级$/) || name.match(/^(\d+)级万灵石$/);
+    if (wanlingMatch) {
+      const lv = Number(wanlingMatch[1]);
+      return {
+        subKind: 'wanling',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.wanling,
+        tierLevel: lv,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: true,
+        tierBadge: `${lv}级`,
+        shortName: '万灵石',
+        highValue: lv >= 3,
+      };
+    }
+
+    if (ENHANCE_CHARM_KEYWORDS.some((kw) => name.includes(kw))) {
+      const essenceMatch = name.match(/^(地煞|天罡|至尊)(强化精华)$/);
+      if (essenceMatch) {
+        return {
+          subKind: 'enhance_charm',
+          subKindLabel: ITEM_SUB_KIND_LABEL_MAP.enhance_charm,
+          tierLevel: 0,
+          subTierLevel: 0,
+          isPiece: false,
+          hasTier: false,
+          tierBadge: essenceMatch[1],
+          shortName: essenceMatch[2],
+          highValue: true,
+        };
+      }
+      const rankPrefixMatch = name.match(/^(低级|中级|高级)(.+)$/);
+      if (rankPrefixMatch && rankPrefixMatch[2].trim()) {
+        return {
+          subKind: 'enhance_charm',
+          subKindLabel: ITEM_SUB_KIND_LABEL_MAP.enhance_charm,
+          tierLevel: 0,
+          subTierLevel: 0,
+          isPiece: false,
+          hasTier: false,
+          tierBadge: rankPrefixMatch[1],
+          shortName: rankPrefixMatch[2].trim(),
+          highValue: true,
+        };
+      }
+      return {
+        subKind: 'enhance_charm',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.enhance_charm,
+        tierLevel: 0,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: false,
+        tierBadge: '',
+        shortName: name,
+        highValue: true,
+      };
+    }
+
+    const genericTierPre = name.match(/^(\d+)级(.+)$/);
+    const genericTierPost = !genericTierPre
+      ? name.match(/^(.+?)[(（]?(\d+)级[)）]?$/)
+      : null;
+    if (genericTierPre && genericTierPre[2].trim()) {
+      const lv = Number(genericTierPre[1]);
+      return {
+        subKind: 'other_mat',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.other_mat,
+        tierLevel: lv,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: lv >= 1 && lv <= 9,
+        tierBadge: `${lv}级`,
+        shortName: genericTierPre[2].trim(),
+        highValue: false,
+      };
+    }
+    if (genericTierPost && genericTierPost[1].trim()) {
+      const lv = Number(genericTierPost[2]);
+      return {
+        subKind: 'other_mat',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.other_mat,
+        tierLevel: lv,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: lv >= 1 && lv <= 9,
+        tierBadge: `${lv}级`,
+        shortName: genericTierPost[1].trim(),
+        highValue: false,
+      };
+    }
+
+    return {
+      subKind: 'other_mat',
+      subKindLabel: ITEM_SUB_KIND_LABEL_MAP.other_mat,
+      tierLevel: 0,
+      subTierLevel: 0,
+      isPiece: false,
+      hasTier: false,
+      tierBadge: '',
+      shortName: name,
+      highValue: false,
+    };
+  }
+
+  if (category === 'fragment') {
+    if (name.startsWith('秘籍：') || name.startsWith('要诀：')) {
+      const badge = name.slice(0, 2);
+      const clean = name.slice(3).trim() || name;
+      return {
+        subKind: 'manual',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.manual,
+        tierLevel: 0,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: false,
+        tierBadge: badge,
+        shortName: clean,
+        highValue: true,
+      };
+    }
+    if (name.startsWith('心法碎片：') || name.startsWith('招式碎片：')) {
+      const badge = name.slice(0, 2);
+      const clean = name.slice(5).trim() || name;
+      return {
+        subKind: 'skill_frag',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.skill_frag,
+        tierLevel: 0,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: false,
+        tierBadge: badge,
+        shortName: clean,
+        highValue: true,
+      };
+    }
+    const sectMatch = name.match(/^(.+)技能秘籍残页$/);
+    if (sectMatch) {
+      return {
+        subKind: 'sect_page',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.sect_page,
+        tierLevel: 0,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: false,
+        tierBadge: '残页',
+        shortName: `${sectMatch[1]}残页`,
+        highValue: true,
+      };
+    }
+    return {
+      subKind: 'sect_page',
+      subKindLabel: ITEM_SUB_KIND_LABEL_MAP.sect_page,
+      tierLevel: 0,
+      subTierLevel: 0,
+      isPiece: false,
+      hasTier: false,
+      tierBadge: '残页',
+      shortName: name,
+      highValue: true,
+    };
+  }
+
+  if (category === 'pet') {
+    if (name.startsWith('珍兽技能书·')) {
+      return {
+        subKind: 'pet_book',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.pet_book,
+        tierLevel: 0,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: false,
+        tierBadge: '技能书',
+        shortName: name.slice(6).trim() || name,
+        highValue: true,
+      };
+    }
+    const rankMatch = name.match(/^(低级|中级|高级)(.+)$/);
+    if (rankMatch && rankMatch[2].trim()) {
+      return {
+        subKind: 'pet_item',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.pet_item,
+        tierLevel: 0,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: false,
+        tierBadge: rankMatch[1],
+        shortName: rankMatch[2].trim(),
+        highValue: true,
+      };
+    }
+    return {
+      subKind: 'pet_item',
+      subKindLabel: ITEM_SUB_KIND_LABEL_MAP.pet_item,
+      tierLevel: 0,
+      subTierLevel: 0,
+      isPiece: false,
+      hasTier: false,
+      tierBadge: '',
+      shortName: name,
+      highValue: true,
+    };
+  }
+
+  if (category === 'equip') {
+    return {
+      subKind: 'equip',
+      subKindLabel: ITEM_SUB_KIND_LABEL_MAP.equip,
+      tierLevel: reqLevel,
+      subTierLevel: starLevel,
+      isPiece: false,
+      hasTier: false,
+      tierBadge: `${reqLevel}级`,
+      shortName: name,
+      highValue: starLevel >= 5 || enhanceLevel > 0 || quality >= 4,
+    };
+  }
+
+  const fallbackKind = category === 'consumable' ? 'consumable' : 'other';
+  return {
+    subKind: fallbackKind,
+    subKindLabel: ITEM_SUB_KIND_LABEL_MAP[fallbackKind],
+    tierLevel: 0,
+    subTierLevel: 0,
+    isPiece: false,
+    hasTier: false,
+    tierBadge: '',
+    shortName: name,
+    highValue: false,
+  };
+}
+
 /**
  * 创建带 HTTP 状态码的业务错误对象。
  *
@@ -329,15 +778,32 @@ function buildSourceAccountPreview(session) {
       ? rawCategory
       : 'other';
     const categoryLabel = CATEGORY_LABEL_MAP[category];
-    const gemLevel = Math.max(0, Math.floor(Number(mergedTmpl.gemLevel) || 0));
+    const rawGemLevel = Math.max(0, Math.floor(Number(mergedTmpl.gemLevel) || 0));
     const gemType = String(mergedTmpl.gemType || '').trim();
     const reqLevel = Math.max(1, Math.floor(Number(mergedTmpl.reqLevel) || 1));
-    const subtitle =
-      gemLevel > 0
-        ? gemType
-          ? `${gemLevel}级宝石 · ${gemType}`
-          : `${gemLevel}级宝石`
-        : `${categoryLabel}${reqLevel > 1 ? ` · ${reqLevel}级` : ''}`;
+    const tierMeta = resolveTransferItemMeta({
+      kind: 'BAG',
+      name,
+      category,
+      gemLevel: rawGemLevel,
+      reqLevel,
+    });
+    const gemLevel = category === 'gem' ? Math.max(rawGemLevel, tierMeta.tierLevel) : rawGemLevel;
+    let subtitle;
+    if (category === 'gem' && gemLevel > 0) {
+      const dualPart = tierMeta.subTierLevel > 0 ? ` · ${tierMeta.tierBadge}` : '';
+      subtitle = gemType
+        ? `${gemLevel}级宝石${dualPart} · ${gemType}`
+        : `${gemLevel}级宝石${dualPart}`;
+    } else if (category === 'material' && tierMeta.subKind !== 'other_mat') {
+      subtitle = tierMeta.tierBadge
+        ? `${categoryLabel} · ${tierMeta.subKindLabel} · ${tierMeta.tierBadge}`
+        : `${categoryLabel} · ${tierMeta.subKindLabel}`;
+    } else if (category === 'fragment') {
+      subtitle = `${categoryLabel} · ${tierMeta.subKindLabel}`;
+    } else {
+      subtitle = `${categoryLabel}${reqLevel > 1 ? ` · ${reqLevel}级` : ''}`;
+    }
 
     items.push({
       uid: `${accountId}:BAG:${String(bag.id)}`,
@@ -346,8 +812,17 @@ function buildSourceAccountPreview(session) {
       id: String(bag.id),
       itemId,
       name,
+      shortName: tierMeta.shortName,
       category,
       categoryLabel,
+      subKind: tierMeta.subKind,
+      subKindLabel: tierMeta.subKindLabel,
+      tierLevel: tierMeta.tierLevel,
+      subTierLevel: tierMeta.subTierLevel,
+      isPiece: tierMeta.isPiece,
+      hasTier: tierMeta.hasTier,
+      tierBadge: tierMeta.tierBadge,
+      highValue: tierMeta.highValue,
       count,
       reqLevel,
       gemLevel,
@@ -383,6 +858,15 @@ function buildSourceAccountPreview(session) {
     const quality = Math.max(0, Math.floor(Number(eq.quality || equipTmpl?.qualityBase) || 0));
     const enhanceLevel = Math.max(0, Math.floor(Number(eq.enhanceLevel) || 0));
     const starLevel = Math.max(0, Math.floor(Number(eq.starLevel) || 0));
+    const equipMeta = resolveTransferItemMeta({
+      kind: 'EQUIP',
+      name,
+      category: 'equip',
+      reqLevel,
+      quality,
+      enhanceLevel,
+      starLevel,
+    });
 
     const subtitleParts = [`${reqLevel}级`];
     if (starLevel > 0) subtitleParts.push(`${starLevel}星`);
@@ -411,8 +895,17 @@ function buildSourceAccountPreview(session) {
       id: String(eq.id),
       itemId,
       name,
+      shortName: equipMeta.shortName,
       category: 'equip',
       categoryLabel: CATEGORY_LABEL_MAP.equip,
+      subKind: equipMeta.subKind,
+      subKindLabel: equipMeta.subKindLabel,
+      tierLevel: equipMeta.tierLevel,
+      subTierLevel: equipMeta.subTierLevel,
+      isPiece: equipMeta.isPiece,
+      hasTier: equipMeta.hasTier,
+      tierBadge: equipMeta.tierBadge,
+      highValue: equipMeta.highValue && tradable,
       count: 1,
       reqLevel,
       gemLevel: 0,
@@ -430,10 +923,27 @@ function buildSourceAccountPreview(session) {
     if (a.tradable !== b.tradable) return a.tradable ? -1 : 1;
     const catDiff = (CATEGORY_ORDER_MAP[a.category] ?? 99) - (CATEGORY_ORDER_MAP[b.category] ?? 99);
     if (catDiff !== 0) return catDiff;
+
+    if (a.category === 'material') {
+      const subDiff = (SUB_KIND_ORDER_MAP[a.subKind] ?? 99) - (SUB_KIND_ORDER_MAP[b.subKind] ?? 99);
+      if (subDiff !== 0) return subDiff;
+      if (a.tierLevel !== b.tierLevel) return b.tierLevel - a.tierLevel;
+    } else if (a.category === 'gem') {
+      if (a.tierLevel !== b.tierLevel) return b.tierLevel - a.tierLevel;
+      const subDiff = (SUB_KIND_ORDER_MAP[a.subKind] ?? 99) - (SUB_KIND_ORDER_MAP[b.subKind] ?? 99);
+      if (subDiff !== 0) return subDiff;
+      if (a.subTierLevel !== b.subTierLevel) return b.subTierLevel - a.subTierLevel;
+    } else if (a.category === 'fragment' || a.category === 'pet') {
+      const subDiff = (SUB_KIND_ORDER_MAP[a.subKind] ?? 99) - (SUB_KIND_ORDER_MAP[b.subKind] ?? 99);
+      if (subDiff !== 0) return subDiff;
+      if (a.tierLevel !== b.tierLevel) return b.tierLevel - a.tierLevel;
+    }
+
     if (a.gemLevel !== b.gemLevel) return b.gemLevel - a.gemLevel;
-    if (a.reqLevel !== b.reqLevel) return b.reqLevel - a.reqLevel;
-    if (a.quality !== b.quality) return b.quality - a.quality;
     if (a.starLevel !== b.starLevel) return b.starLevel - a.starLevel;
+    if (a.quality !== b.quality) return b.quality - a.quality;
+    if (a.reqLevel !== b.reqLevel) return b.reqLevel - a.reqLevel;
+    if (a.enhanceLevel !== b.enhanceLevel) return b.enhanceLevel - a.enhanceLevel;
     if (a.itemId !== b.itemId) return a.itemId - b.itemId;
     return a.id.localeCompare(b.id);
   });

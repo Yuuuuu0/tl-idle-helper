@@ -79,11 +79,18 @@ export function inferItemCategory(raw) {
     gemLevel > 0 ||
     gemType.length > 0 ||
     (id >= 4000 && id <= 4199) ||
-    (id >= 50300000 && id <= 50999999)
+    (id >= 50100000 && id <= 50999999) ||
+    /冥晶?石[(（]\d+级/.test(name)
   ) {
     return 'gem';
   }
-  if (name.endsWith('技能秘籍残页')) {
+  if (
+    name.endsWith('技能秘籍残页') ||
+    name.startsWith('心法碎片：') ||
+    name.startsWith('招式碎片：') ||
+    name.startsWith('秘籍：') ||
+    name.startsWith('要诀：')
+  ) {
     return 'fragment';
   }
   if (
@@ -101,6 +108,7 @@ export function inferItemCategory(raw) {
     type === 4 ||
     name.includes('棉布') ||
     name.includes('秘银') ||
+    name.includes('精铁') ||
     name.includes('强化') ||
     name.includes('神节') ||
     name.includes('神符') ||
