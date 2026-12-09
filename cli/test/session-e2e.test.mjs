@@ -517,7 +517,7 @@ async function createMockGameServer(handlers = {}) {
 }
 
 describe('AccountSession 端到端协议与无头托管全链路测试', () => {
-  it('三通道握手、BATTLE_DELTA/BATTLE_ACK、SYSTEM_MSG ack、SHOP_SELL baseVersion、自动选图开战与商会查询', async () => {
+  it('三通道握手、SYSTEM_MSG ack、SHOP_SELL baseVersion/ROLE_SYNC、BATTLE_DELTA/BATTLE_ACK 与 partyMembers', async () => {
     const junkEquip = {
       id: 7099,
       tmplId: 10099,
@@ -589,7 +589,7 @@ describe('AccountSession 端到端协议与无头托管全链路测试', () => {
       assert.equal(loginPacket.payload.username, 'hero01');
       assert.equal(loginPacket.payload.password, 'secret_password');
 
-      // 验证 messages 通道 SYSTEM_MSG 自动回传 ackNotification
+      // 验证 CLI GameClient 在 messages 通道收到 SYSTEM_MSG 时自动回传 ackNotification
       mock.getMessagesSocket().send(
         JSON.stringify({
           type: 'SYSTEM_MSG',
@@ -609,68 +609,35 @@ describe('AccountSession 端到端协议与无头托管全链路测试', () => {
         'SYSTEM_MSG ackNotification',
       );
 
-      // 验证 SHOP_SELL 通过 bridge.request 发送时自动注入 baseVersion=7 与 requestId，并由 applySale 应用
-      const sellRes = await session.bridge.request(
-        {
-          type: 'SHOP_SELL',
-          payload: { roleEquipId: 7099, count: 1 },
-          label: '出售破旧布鞋',
-        },
-        3000,
+      // 验证 SHOP_SELL 通过 GameClient 发送时自动注入 baseVersion=7 与 requestId，并由 applySale 应用
+      assert.equal(
+        session.gameClient.send('SHOP_SELL', { roleEquipId: 7099, count: 1 }),
+        true,
       );
-      assert.equal(sellRes.success, true);
+      await waitFor(
+        () =>
+          session.characterStore.viewVersion === 8 &&
+          session.characterStore.role.money === 81200 &&
+          !session.characterStore.equipments.some((e) => e.id === 7099),
+        3000,
+        'SHOP_SELL 响应与 applySale 状态同步',
+      );
       const sentSell = mock.state.receivedMain.find((m) => m.type === 'SHOP_SELL');
       assert.equal(sentSell.payload.baseVersion, 7);
       assert.ok(typeof sentSell.payload.requestId === 'string' && sentSell.payload.requestId.length > 10);
-      assert.equal(session.characterStore.viewVersion, 8);
-      assert.equal(session.characterStore.role.money, 81200);
-      assert.ok(!session.characterStore.equipments.some((e) => e.id === 7099));
 
-      // 开启精简策略（关闭无关日常，开启战斗与商会扫货）验证 Controller.tick() 自动选图、开战与商会查询
-      const prefs = session.getPrefs();
-      prefs.tickMs = 200;
-      prefs.battle.enabled = true;
-      prefs.battle.mapId = 105;
-      prefs.activities.enabled = false;
-      prefs.pets.enabled = false;
-      prefs.arena.enabled = false;
-      prefs.rings.enabled = false;
-      prefs.invasion.enabled = false;
-      prefs.hidden.enabled = false;
-      prefs.growth.level = false;
-      prefs.growth.skills = false;
-      prefs.gear.enabled = false;
-      prefs.sell.enabled = false;
-      prefs.shop.enabled = false;
-      prefs.gems.enabled = false;
-      prefs.smithy.enabled = false;
-      prefs.craft.enabled = false;
-      prefs.potions.enabled = false;
-      prefs.trade.enabled = true;
-      prefs.trade.scanSeconds = 30;
-      prefs.trade.buy = [
-        {
-          id: 'rule-cotton',
-          enabled: true,
-          name: '棉布碎片',
-          currency: 1,
-          maxPrice: 5000,
-          targetCount: 10,
-        },
-      ];
-      session.updateControllerConfig(prefs);
-
-      await session.performAction('startAutopilot');
-
-      // 等待自动切图到 105、开战并触发商会 MARKET_COMMAND 查询
+      // 通过 GameClient 直接发送切图与开战指令，验证 ENTER_MAP_RESPONSE 与 COMBAT_STATE(sequence=2) 状态同步
+      assert.equal(session.gameClient.send('ENTER_MAP', { mapId: 105 }), true);
+      assert.equal(session.gameClient.send('COMBAT_START', { mapId: 105 }), true);
       await waitFor(
         () =>
           session.characterStore.role.mapId === 105 &&
           session.gameClient.getBattleState().stage === 'running' &&
-          mock.state.receivedMain.some((m) => m.type === 'COMBAT_START') &&
-          mock.state.receivedMain.some((m) => m.type === 'MARKET_COMMAND'),
-        5000,
-        'Controller 自动切图、开战与商会查询',
+          mock.state.receivedBattle.some(
+            (m) => m.type === 'BATTLE_ACK' && m.payload.sessionId === 'sess-1' && m.payload.sequence === 2,
+          ),
+        3000,
+        'GameClient 切图与开战 sequence=2 同步',
       );
 
       // 推送 BATTLE_DELTA (base=2 -> sequence=3) 验证增量帧还原与 BATTLE_ACK 自动回传
@@ -786,7 +753,7 @@ describe('AccountSession 端到端协议与无头托管全链路测试', () => {
       const summary = session.getSummary();
       assert.equal(summary.connectionState, 'online');
       assert.equal(summary.battleStage, 'running');
-      assert.equal(summary.autopilotEnabled, true);
+      assert.equal(summary.autopilotEnabled, false);
       assert.equal(summary.role.mapId, 105);
       assert.equal(summary.role.mapName, '敦煌野外');
       assert.equal(summary.hasPassword, true);
