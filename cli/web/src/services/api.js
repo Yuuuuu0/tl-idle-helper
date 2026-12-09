@@ -284,6 +284,41 @@ export function transferMatrixYuanbao(payload) {
 }
 
 /**
+ * 获取同区服来源账号背包未绑定物品归集预览与目标接收账号容量信息。
+ * @param {string|null|undefined} [mainAccountId] 可选目标接收账号 ID
+ * @returns {Promise<object>} 物品归集预览对象
+ */
+export function fetchTransferItemsPreview(mainAccountId) {
+  const id = typeof mainAccountId === 'string' ? mainAccountId.trim() : '';
+  const url = id
+    ? `/api/accounts/transfer-items/preview?mainAccountId=${encodeURIComponent(id)}`
+    : '/api/accounts/transfer-items/preview';
+  return request(url);
+}
+
+/**
+ * 执行小号背包未绑定物品一键归集给目标账号（1 铜币九州商会定向交易）。
+ * @param {{
+ *   mainAccountId: string,
+ *   items: Array<{
+ *     accountId: string,
+ *     kind: string,
+ *     id: string,
+ *     itemId: number,
+ *     count: number,
+ *     name: string
+ *   }>
+ * }} payload 物品归集请求参数
+ * @returns {Promise<object>} 归集汇总、逐号逐项执行明细及最新账号列表
+ */
+export function transferMatrixItems(payload) {
+  return request('/api/accounts/transfer-items', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
  * 获取全矩阵共享的游戏物品清单与分类计数。
  * @returns {Promise<{ items: Array<object>, categories: Array<object>, totalCount: number, lastSyncedAt: number|null }>}
  */

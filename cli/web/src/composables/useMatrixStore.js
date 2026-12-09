@@ -20,6 +20,7 @@ import {
   sendAccountAction,
   startAccountTakeover,
   syncItemCatalog,
+  transferMatrixItems,
   transferMatrixYuanbao,
   updateAccount,
 } from '../services/api.js';
@@ -415,6 +416,22 @@ export function useMatrixStore(options = {}) {
   }
 
   /**
+   * 执行小号未绑定物品一键归集给目标账号，并在完成后同步刷新全矩阵账号摘要。
+   * @param {{ mainAccountId: string, items: Array<object> }} payload 物品归集参数
+   * @returns {Promise<object>} 归集汇总与逐号明细
+   */
+  async function handleTransferItems(payload) {
+    const res = await transferMatrixItems(payload);
+    advanceAccountsSeq(res?.seq);
+    if (Array.isArray(res?.accounts)) {
+      applyAccountsSnapshot(res.accounts, res.seq);
+    } else {
+      await refreshAccounts({ silent: true });
+    }
+    return res;
+  }
+
+  /**
    * 对指定账号执行连接、断开、让位、恢复接管或启停托管动作。
    * @param {string} id 账号 ID
    * @param {string} action 动作名
@@ -757,6 +774,7 @@ export function useMatrixStore(options = {}) {
     handleAccountAction,
     handleTakeoverAccount,
     handleTransferYuanbao,
+    handleTransferItems,
     handleExecuteGemSynth,
     handleBatchAction,
     handleCloneConfig,

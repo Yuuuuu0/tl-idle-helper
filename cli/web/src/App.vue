@@ -8,6 +8,7 @@ import { Button, Tag, message, notification, theme } from 'ant-design-vue';
 import zhCN from 'ant-design-vue/es/locale/zh_CN';
 import { AlertTriangle, ArrowUpRight, Sparkles, X } from 'lucide-vue-next';
 import { useMatrixStore } from './composables/useMatrixStore.js';
+import { fetchTransferItemsPreview } from './services/api.js';
 import {
   UPDATE_NOTIFICATION_KEY,
   useScriptUpdater,
@@ -22,6 +23,7 @@ import ScriptUpdateModal from './components/ScriptUpdateModal.vue';
 import GemSynthModal from './components/GemSynthModal.vue';
 import TradeCatalogModal from './components/TradeCatalogModal.vue';
 import YuanbaoTransferModal from './components/YuanbaoTransferModal.vue';
+import ItemTransferModal from './components/ItemTransferModal.vue';
 
 /** Ant Design Vue 暗黑鎏金主题配置（显式指定亮金实心底深色文字与深底选中亮金文字，确保高对比度） */
 const antdTheme = {
@@ -92,6 +94,7 @@ const {
   handleAccountAction,
   handleTakeoverAccount,
   handleTransferYuanbao,
+  handleTransferItems,
   handleExecuteGemSynth,
   handleBatchAction,
   handleCloneConfig,
@@ -107,6 +110,7 @@ const sidebarFilter = ref('all');
 const backupModalOpen = ref(false);
 const scriptModalOpen = ref(false);
 const transferModalOpen = ref(false);
+const itemTransferModalOpen = ref(false);
 const gemSynthModalOpen = ref(false);
 const tradeCatalogModalOpen = ref(false);
 const tradeCatalogInitialTab = ref('catalog');
@@ -266,6 +270,10 @@ function openTransferYuanbaoModal() {
   transferModalOpen.value = true;
 }
 
+function openTransferItemsModal() {
+  itemTransferModalOpen.value = true;
+}
+
 function openGemSynthModal() {
   gemSynthModalOpen.value = true;
 }
@@ -338,6 +346,7 @@ async function handleCloneSubmit(payload) {
           @refresh="refreshAccounts()"
           @open-create="openCreateModal"
           @open-transfer-yuanbao="openTransferYuanbaoModal"
+          @open-transfer-items="openTransferItemsModal"
         />
 
         <TlPanelStage
@@ -391,6 +400,13 @@ async function handleCloneSubmit(payload) {
         v-model:open="transferModalOpen"
         :accounts="accounts"
         :executor="handleTransferYuanbao"
+      />
+
+      <ItemTransferModal
+        v-model:open="itemTransferModalOpen"
+        :accounts="accounts"
+        :preview-fetcher="fetchTransferItemsPreview"
+        :executor="handleTransferItems"
       />
 
       <GemSynthModal
