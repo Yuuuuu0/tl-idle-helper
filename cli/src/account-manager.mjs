@@ -9,6 +9,7 @@ import {
   summarizeGemSynthHistory,
 } from './gem-synth.mjs';
 import { ItemCatalog } from './item-catalog.mjs';
+import { buildItemTransferPreview, executeItemTransfer } from './item-transfer.mjs';
 import { atomicWriteFileSync } from './storage.mjs';
 import { executeYuanbaoTransfer } from './yuanbao-transfer.mjs';
 
@@ -142,6 +143,7 @@ export class AccountManager extends EventEmitter {
     this.sessions = new Map();
     this._autoConnectTimers = new Set();
     this._yuanbaoTransferLocks = new Set();
+    this._itemTransferLocks = new Set();
     this._gemSynthLocks = new Set();
     this._shuttingDown = false;
 
@@ -614,6 +616,9 @@ export class AccountManager extends EventEmitter {
     if (this._yuanbaoTransferLocks.has(lockKey)) {
       throw createHttpError(409, '当前区服正在执行元宝归集，请等待完成后重试');
     }
+    if (this._itemTransferLocks.has(lockKey)) {
+      throw createHttpError(409, '当前区服正在执行物品归集，请等待完成后重试');
+    }
 
     this._yuanbaoTransferLocks.add(lockKey);
     try {
@@ -630,6 +635,61 @@ export class AccountManager extends EventEmitter {
       return result;
     } finally {
       this._yuanbaoTransferLocks.delete(lockKey);
+    }
+  }
+
+  /**
+   * 扫描同区服账号内存中的未绑定物品与未穿戴装备，返回物品归集只读预览。
+   *
+   * @param {object} [params] 预览参数
+   * @param {string} [params.mainAccountId] 指定接收物品的目标账号 ID（省略时自动按优先级挑选）
+   * @returns {object} 物品归集预览结果
+   */
+  previewItemTransfer({ mainAccountId } = {}) {
+    return buildItemTransferPreview({
+      accountManager: this,
+      normalizeServerUrl,
+      mainAccountId,
+    });
+  }
+
+  /**
+   * 通过 1 铜币商会定向交易，将同区服来源账号选中的未绑定物品与装备一键归集至目标账号（同区服互斥锁保护）。
+   *
+   * @param {object} [params] 归集参数
+   * @param {string} params.mainAccountId 接收物品的目标账号 ID
+   * @param {Array<object>} params.items 待归集物品请求列表
+   * @returns {Promise<object>} 完整归集汇总结果
+   */
+  async transferItems({ mainAccountId, items } = {}) {
+    if (!mainAccountId || typeof mainAccountId !== 'string' || !mainAccountId.trim()) {
+      throw createHttpError(400, '请指定接收物品的目标账号 mainAccountId');
+    }
+    const cleanMainId = mainAccountId.trim();
+    const mainSession = this.requireSession(cleanMainId);
+    const lockKey = normalizeServerUrl(mainSession.config.serverUrl);
+    if (this._yuanbaoTransferLocks.has(lockKey) || this._itemTransferLocks.has(lockKey)) {
+      throw createHttpError(409, '当前区服正在执行商会归集任务，请等待完成后重试');
+    }
+
+    this._itemTransferLocks.add(lockKey);
+    try {
+      const result = await executeItemTransfer({
+        accountManager: this,
+        normalizeServerUrl,
+        mainAccountId: cleanMainId,
+        items,
+        commandTimeoutMs:
+          this.clientOptions?.itemTransferCommandTimeoutMs ??
+          this.clientOptions?.yuanbaoCommandTimeoutMs,
+        battleStopTimeoutMs:
+          this.clientOptions?.itemTransferBattleStopTimeoutMs ??
+          this.clientOptions?.yuanbaoBattleStopTimeoutMs,
+      });
+      this.emit('accountsChanged', cleanMainId);
+      return result;
+    } finally {
+      this._itemTransferLocks.delete(lockKey);
     }
   }
 

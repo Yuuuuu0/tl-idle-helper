@@ -186,6 +186,7 @@ export class AccountSession extends EventEmitter {
     this.yieldResumeAt = null;
     this.takeoverActive = false;
     this.yuanbaoTransferBusy = false;
+    this.itemTransferBusy = false;
     this.gemSynthBusy = false;
     this._takeoverTicket = '';
     this._takeoverEpoch = 0;
@@ -338,7 +339,15 @@ export class AccountSession extends EventEmitter {
     });
 
     this.gameClient.on('packet', (packet) => {
-      if (this._disposed || this.yuanbaoTransferBusy || this.gemSynthBusy || this.takeoverActive) return;
+      if (
+        this._disposed ||
+        this.yuanbaoTransferBusy ||
+        this.itemTransferBusy ||
+        this.gemSynthBusy ||
+        this.takeoverActive
+      ) {
+        return;
+      }
       if (
         packet &&
         packet.success === false &&
@@ -453,7 +462,15 @@ export class AccountSession extends EventEmitter {
    * @returns {boolean} 是否允许自动恢复托管
    */
   _shouldAutoResumeAutopilot() {
-    if (this._disposed || this.yuanbaoTransferBusy || this.gemSynthBusy || !this.config.autopilotEnabled) return false;
+    if (
+      this._disposed ||
+      this.yuanbaoTransferBusy ||
+      this.itemTransferBusy ||
+      this.gemSynthBusy ||
+      !this.config.autopilotEnabled
+    ) {
+      return false;
+    }
     if (this.controller?.enabled) return false;
     const lastPause = this.controller?.lastPause;
     if (!lastPause) return true;
@@ -482,7 +499,15 @@ export class AccountSession extends EventEmitter {
    * @param {string} [logText] 恢复日志文案
    */
   async _tryAutoResume(logText) {
-    if (this._disposed || this.yuanbaoTransferBusy || this.gemSynthBusy || this.connectionState !== 'online') return;
+    if (
+      this._disposed ||
+      this.yuanbaoTransferBusy ||
+      this.itemTransferBusy ||
+      this.gemSynthBusy ||
+      this.connectionState !== 'online'
+    ) {
+      return;
+    }
     if (!this._shouldAutoResumeAutopilot()) return;
     if (this.controller?.busy) return;
     if (logText) {
@@ -527,7 +552,7 @@ export class AccountSession extends EventEmitter {
    * 2. 若处于 reconnecting 态却丢失重连定时器与活动 socket，主动拉起一次重连。
    */
   _runHealthCheck() {
-    if (this._disposed || this.yuanbaoTransferBusy || this.gemSynthBusy) return;
+    if (this._disposed || this.yuanbaoTransferBusy || this.itemTransferBusy || this.gemSynthBusy) return;
 
     if (
       this.connectionState === 'reconnecting' &&
@@ -677,6 +702,15 @@ export class AccountSession extends EventEmitter {
    */
   setYuanbaoTransferBusy(flag) {
     this.yuanbaoTransferBusy = Boolean(flag);
+  }
+
+  /**
+   * 标记当前账号是否正在执行物品归集（归集期间屏蔽保活看门狗误判、存档更新自动重连与自动恢复抢指令）。
+   *
+   * @param {boolean} flag 是否忙碌
+   */
+  setItemTransferBusy(flag) {
+    this.itemTransferBusy = Boolean(flag);
   }
 
   /**

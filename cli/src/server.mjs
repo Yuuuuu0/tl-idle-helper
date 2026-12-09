@@ -1683,6 +1683,32 @@ export class ControlServer {
       return;
     }
 
+    // GET /api/accounts/transfer-items/preview?mainAccountId=<optional>（必须在 /api/accounts/:id 之前匹配）
+    if (method === 'GET' && pathname === '/api/accounts/transfer-items/preview') {
+      const rawMainId = searchParams.get('mainAccountId') || '';
+      const result = this.accountManager.previewItemTransfer({
+        mainAccountId: rawMainId.trim() || undefined,
+      });
+      sendJson(res, 200, result);
+      return;
+    }
+
+    // POST /api/accounts/transfer-items（必须在 /api/accounts/:id 之前匹配）
+    if (method === 'POST' && pathname === '/api/accounts/transfer-items') {
+      const body = await readJsonBody(req);
+      const result = await this.accountManager.transferItems(body || {});
+      const seq = this._bumpSeq();
+      this.broadcastAccountsSnapshot({ force: true });
+      this.pushPanelTick(result.mainAccountId, { force: true });
+      for (const accRes of result.accountResults || []) {
+        if (accRes?.accountId) {
+          this.pushPanelTick(accRes.accountId, { force: true });
+        }
+      }
+      sendJson(res, 200, { ...result, seq });
+      return;
+    }
+
     // GET /api/matrix/export?includeCredentials=1
     if (method === 'GET' && pathname === '/api/matrix/export') {
       const raw = searchParams.get('includeCredentials');

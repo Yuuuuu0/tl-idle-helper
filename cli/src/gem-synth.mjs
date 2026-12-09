@@ -1053,7 +1053,7 @@ export function buildGemSynthPreview(session, configOverrides = null) {
     accountId: session.config.id,
     label: session.config.label,
     onlineReady: isSessionOnlineWithRole(session),
-    busy: Boolean(session.gemSynthBusy || session.yuanbaoTransferBusy),
+    busy: Boolean(session.gemSynthBusy || session.yuanbaoTransferBusy || session.itemTransferBusy),
     inRestrictedMap,
     inGemTown: townInfo.currentInGemTown,
     role: role
@@ -1130,6 +1130,9 @@ export async function executeSmartGemSynth({
   }
   if (session.yuanbaoTransferBusy) {
     throw createHttpError(409, '目标账号正在执行元宝归集，请稍后再试');
+  }
+  if (session.itemTransferBusy) {
+    throw createHttpError(409, '目标账号正在执行物品归集，请稍后再试');
   }
 
   const store = session.characterStore;
