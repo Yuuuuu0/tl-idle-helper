@@ -2027,6 +2027,9 @@ describe('小号未绑定物品通过商会 1 铜币定向交易一键归集全�
             { id: 9704, itemId: 5016, count: 9, isBound: false, itemTmpl: { id: 5016, name: '秘银碎片', type: 3, reqLevel: 1 } },
             { id: 9705, itemId: 5019, count: 3, isBound: false, itemTmpl: { id: 5019, name: '3级秘银', type: 3, reqLevel: 1 } },
             { id: 9706, itemId: 5275, count: 5, isBound: false, itemTmpl: { id: 5275, name: '万灵石3级', type: 3, reqLevel: 30 } },
+            { id: 9717, itemId: 5055, count: 3, isBound: false, itemTmpl: { id: 5055, name: '低级宝石摘除符', type: 3, reqLevel: 1 } },
+            { id: 9718, itemId: 30008048, count: 1, isBound: false, itemTmpl: { id: 30008048, name: '金刚锉', type: 2, reqLevel: 1 } },
+            { id: 9719, itemId: 5049, count: 8, isBound: false, itemTmpl: { id: 5049, name: '低级强化精华', type: 3, reqLevel: 1 } },
             { id: 9707, itemId: 5050, count: 6, isBound: false, itemTmpl: { id: 5050, name: '地煞强化精华', type: 3, reqLevel: 1 } },
             { id: 9716, itemId: 99002, count: 1, isBound: false, itemTmpl: { id: 99002, name: '50级护符打造图', type: 3, reqLevel: 50 } },
             { id: 9708, itemId: 99001, count: 18, isBound: false, itemTmpl: { id: 99001, name: '牛角', type: 3, reqLevel: 35 } },
@@ -2108,7 +2111,7 @@ describe('小号未绑定物品通过商会 1 铜币定向交易一键归集全�
       assert.equal(fragCat.slotCount, 3);
       assert.equal(fragCat.unitCount, 7);
 
-      // 验证打造材料内部排序：棉布(4级 -> 1级 -> 碎片) -> 秘银(3级 -> 碎片) -> 万灵石3级 -> 地煞强化精华 -> 杂项材料(打造图/牛角，即使带装备等级也排在后面且不混入 1~9 阶 hasTier)
+      // 验证打造材料内部排序：棉布(4级 -> 1级 -> 碎片) -> 秘银(3级 -> 碎片) -> 宝石道具(摘除符/金刚锉) -> 万灵石3级 -> 强化进阶(低级/地煞强化精华) -> 杂项材料
       const matItems = altView.items.filter((it) => it.category === 'material');
       assert.deepEqual(
         matItems.map((it) => it.name),
@@ -2118,22 +2121,22 @@ describe('小号未绑定物品通过商会 1 铜币定向交易一键归集全�
           '棉布碎片',
           '3级秘银',
           '秘银碎片',
+          '低级宝石摘除符',
+          '金刚锉',
           '万灵石3级',
+          '低级强化精华',
           '地煞强化精华',
           '50级护符打造图',
           '牛角',
         ],
       );
-      assert.equal(matItems[7].subKind, 'other_mat');
-      assert.equal(matItems[7].tierBadge, '50级');
-      assert.equal(matItems[7].shortName, '护符打造图');
-      assert.equal(matItems[7].hasTier, false, '>=10级的装备打造图不应标记为 1~9 阶 hasTier');
       assert.equal(matItems[0].subKind, 'cotton');
       assert.equal(matItems[0].tierLevel, 4);
       assert.equal(matItems[0].tierBadge, '4级');
       assert.equal(matItems[0].shortName, '棉布');
-      assert.equal(matItems[0].highValue, true);
+      assert.equal(matItems[0].highValue, true, '2级及以上棉布属于高价值精选');
 
+      assert.equal(matItems[1].highValue, false, '1级棉布不属于高价值精选');
       assert.equal(matItems[2].subKind, 'cotton');
       assert.equal(matItems[2].tierLevel, 0);
       assert.equal(matItems[2].isPiece, true);
@@ -2141,31 +2144,49 @@ describe('小号未绑定物品通过商会 1 铜币定向交易一键归集全�
       assert.equal(matItems[2].shortName, '棉布');
       assert.equal(matItems[2].highValue, false);
 
-      // 验证宝石内部排序：5级 -> 3级冥晶石(3·2级) -> 2级纯净 -> 1级冥石（即使无 gemLevel 字段也能按 ID/名称识别为 1级 gem）
+      assert.equal(matItems[3].highValue, true, '2级及以上秘银属于高价值精选');
+      assert.equal(matItems[5].subKind, 'gem_charm');
+      assert.equal(matItems[5].highValue, true, '宝石摘除符属于高价值精选');
+      assert.equal(matItems[6].subKind, 'gem_charm');
+      assert.equal(matItems[6].highValue, true, '打孔道具金刚锉属于宝石操作高价值精选');
+      assert.equal(matItems[7].subKind, 'wanling');
+      assert.equal(matItems[7].highValue, false, '所有品级万灵石均排除出高价值精选');
+      assert.equal(matItems[8].subKind, 'enhance_charm');
+      assert.equal(matItems[8].highValue, false, '低级强化精华排除出高价值精选');
+      assert.equal(matItems[9].highValue, false, '强化精华排除出高价值精选');
+      assert.equal(matItems[10].subKind, 'other_mat');
+      assert.equal(matItems[10].tierBadge, '50级');
+      assert.equal(matItems[10].shortName, '护符打造图');
+      assert.equal(matItems[10].hasTier, false, '>=10级的装备打造图不应标记为 1~9 阶 hasTier');
+
+      // 验证宝石内部排序：5级 -> 3级冥晶石(3·2级) -> 2级纯净 -> 1级冥石（2级及以上均为 highValue: true）
       const gemItems = altView.items.filter((it) => it.category === 'gem');
       assert.deepEqual(
         gemItems.map((it) => it.name),
         ['红晶石(5级)', '蓝冥晶石(3级·2级)', '纯净黄玉(2级)', '黄冥石(1级)'],
       );
+      assert.equal(gemItems[0].highValue, true);
       assert.equal(gemItems[1].subKind, 'mingjing');
       assert.equal(gemItems[1].tierLevel, 3);
       assert.equal(gemItems[1].subTierLevel, 2);
       assert.equal(gemItems[1].tierBadge, '3·2级');
       assert.equal(gemItems[1].shortName, '蓝冥晶石');
       assert.equal(gemItems[1].highValue, true);
+      assert.equal(gemItems[2].highValue, true, '2级及以上宝石属于高价值精选');
 
       assert.equal(gemItems[3].category, 'gem');
       assert.equal(gemItems[3].gemLevel, 1);
       assert.equal(gemItems[3].tierBadge, '1级');
       assert.equal(gemItems[3].shortName, '黄冥石');
-      assert.equal(gemItems[3].highValue, false);
+      assert.equal(gemItems[3].highValue, false, '1级宝石排除出高价值精选');
 
-      // 验证秘籍残页排序：秘籍优先于心法/招式碎片
+      // 验证秘籍残页排序：秘籍优先于心法/招式碎片，且全部排除出高价值精选
       const fragItems = altView.items.filter((it) => it.category === 'fragment');
       assert.equal(fragItems[0].name, '秘籍：九阳天书');
       assert.equal(fragItems[0].tierBadge, '秘籍');
       assert.equal(fragItems[0].shortName, '九阳天书');
       assert.equal(fragItems[1].tierBadge, '心法');
+      assert.ok(fragItems.every((it) => it.highValue === false), '心法/秘籍/招式碎片全部排除出高价值精选');
     } finally {
       await server.close();
       manager.shutdown();

@@ -124,6 +124,8 @@ export function inferItemCategory(raw) {
     name.includes('熔炼符') ||
     name.includes('刻铭符') ||
     name.includes('打孔') ||
+    name.includes('金刚锉') ||
+    name.includes('金刚砂') ||
     name.includes('鉴定')
   ) {
     return 'material';

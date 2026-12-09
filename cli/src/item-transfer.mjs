@@ -30,8 +30,9 @@ export const ITEM_SUB_KIND_LABEL_MAP = {
   cotton: '棉布',
   mithril: '秘银',
   iron: '精铁',
+  gem_charm: '宝石道具',
   wanling: '万灵石',
-  enhance_charm: '符咒·精华',
+  enhance_charm: '强化·进阶',
   other_mat: '杂项材料',
   mingjing: '冥晶石',
   pure_gem: '纯净宝石',
@@ -51,8 +52,9 @@ const SUB_KIND_ORDER_MAP = {
   cotton: 10,
   mithril: 11,
   iron: 12,
-  wanling: 13,
-  enhance_charm: 14,
+  gem_charm: 13,
+  wanling: 14,
+  enhance_charm: 15,
   other_mat: 19,
   mingjing: 20,
   pure_gem: 21,
@@ -68,6 +70,19 @@ const SUB_KIND_ORDER_MAP = {
   other: 70,
 };
 
+/** 宝石操作道具关键字（镶嵌、摘除、合成、雕琢、琢刻、熔炼、打孔） */
+const GEM_OP_KEYWORDS = [
+  '镶嵌符',
+  '合成符',
+  '摘除符',
+  '雕琢符',
+  '琢刻',
+  '熔炼符',
+  '打孔',
+  '金刚锉',
+  '金刚砂',
+];
+
 const ENHANCE_CHARM_KEYWORDS = [
   '强化',
   '神节',
@@ -75,14 +90,7 @@ const ENHANCE_CHARM_KEYWORDS = [
   '神兵符',
   '燕弦',
   '兵魄',
-  '镶嵌符',
-  '合成符',
-  '摘除符',
-  '雕琢符',
-  '琢刻',
-  '熔炼符',
   '刻铭符',
-  '打孔',
   '鉴定',
 ];
 
@@ -126,7 +134,7 @@ export function resolveTransferItemMeta(raw = {}) {
         hasTier: mainLv > 0,
         tierBadge: `${Number(dualMatch[2])}·${subLv}级`,
         shortName: dualMatch[1].trim(),
-        highValue: mainLv >= 3,
+        highValue: mainLv >= 2,
       };
     }
 
@@ -151,7 +159,7 @@ export function resolveTransferItemMeta(raw = {}) {
       hasTier: tierLevel > 0,
       tierBadge: tierLevel > 0 ? `${tierLevel}级` : '',
       shortName: baseName || name,
-      highValue: tierLevel >= 3,
+      highValue: tierLevel >= 2,
     };
   }
 
@@ -181,7 +189,7 @@ export function resolveTransferItemMeta(raw = {}) {
         hasTier: true,
         tierBadge: `${lv}级`,
         shortName: '棉布',
-        highValue: lv >= 1,
+        highValue: lv >= 2,
       };
     }
 
@@ -210,7 +218,7 @@ export function resolveTransferItemMeta(raw = {}) {
         hasTier: true,
         tierBadge: `${lv}级`,
         shortName: '秘银',
-        highValue: lv >= 1,
+        highValue: lv >= 2,
       };
     }
 
@@ -239,7 +247,7 @@ export function resolveTransferItemMeta(raw = {}) {
         hasTier: true,
         tierBadge: `${lv}级`,
         shortName: '精铁',
-        highValue: lv >= 1,
+        highValue: false,
       };
     }
 
@@ -255,7 +263,35 @@ export function resolveTransferItemMeta(raw = {}) {
         hasTier: true,
         tierBadge: `${lv}级`,
         shortName: '万灵石',
-        highValue: lv >= 3,
+        highValue: false,
+      };
+    }
+
+    if (GEM_OP_KEYWORDS.some((kw) => name.includes(kw))) {
+      const rankPrefixMatch = name.match(/^(低级|中级|高级)(.+)$/);
+      if (rankPrefixMatch && rankPrefixMatch[2].trim()) {
+        return {
+          subKind: 'gem_charm',
+          subKindLabel: ITEM_SUB_KIND_LABEL_MAP.gem_charm,
+          tierLevel: 0,
+          subTierLevel: 0,
+          isPiece: false,
+          hasTier: false,
+          tierBadge: rankPrefixMatch[1],
+          shortName: rankPrefixMatch[2].trim(),
+          highValue: true,
+        };
+      }
+      return {
+        subKind: 'gem_charm',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.gem_charm,
+        tierLevel: 0,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: false,
+        tierBadge: '',
+        shortName: name,
+        highValue: true,
       };
     }
 
@@ -271,7 +307,7 @@ export function resolveTransferItemMeta(raw = {}) {
           hasTier: false,
           tierBadge: essenceMatch[1],
           shortName: essenceMatch[2],
-          highValue: true,
+          highValue: false,
         };
       }
       const rankPrefixMatch = name.match(/^(低级|中级|高级)(.+)$/);
@@ -285,7 +321,7 @@ export function resolveTransferItemMeta(raw = {}) {
           hasTier: false,
           tierBadge: rankPrefixMatch[1],
           shortName: rankPrefixMatch[2].trim(),
-          highValue: true,
+          highValue: false,
         };
       }
       return {
@@ -297,7 +333,7 @@ export function resolveTransferItemMeta(raw = {}) {
         hasTier: false,
         tierBadge: '',
         shortName: name,
-        highValue: true,
+        highValue: false,
       };
     }
 
@@ -360,7 +396,7 @@ export function resolveTransferItemMeta(raw = {}) {
         hasTier: false,
         tierBadge: badge,
         shortName: clean,
-        highValue: true,
+        highValue: false,
       };
     }
     if (name.startsWith('心法碎片：') || name.startsWith('招式碎片：')) {
@@ -375,7 +411,7 @@ export function resolveTransferItemMeta(raw = {}) {
         hasTier: false,
         tierBadge: badge,
         shortName: clean,
-        highValue: true,
+        highValue: false,
       };
     }
     const sectMatch = name.match(/^(.+)技能秘籍残页$/);
@@ -389,7 +425,7 @@ export function resolveTransferItemMeta(raw = {}) {
         hasTier: false,
         tierBadge: '残页',
         shortName: `${sectMatch[1]}残页`,
-        highValue: true,
+        highValue: false,
       };
     }
     return {
@@ -401,7 +437,7 @@ export function resolveTransferItemMeta(raw = {}) {
       hasTier: false,
       tierBadge: '残页',
       shortName: name,
-      highValue: true,
+      highValue: false,
     };
   }
 
@@ -416,7 +452,7 @@ export function resolveTransferItemMeta(raw = {}) {
         hasTier: false,
         tierBadge: '技能书',
         shortName: name.slice(6).trim() || name,
-        highValue: true,
+        highValue: false,
       };
     }
     const rankMatch = name.match(/^(低级|中级|高级)(.+)$/);
@@ -430,7 +466,7 @@ export function resolveTransferItemMeta(raw = {}) {
         hasTier: false,
         tierBadge: rankMatch[1],
         shortName: rankMatch[2].trim(),
-        highValue: true,
+        highValue: false,
       };
     }
     return {
@@ -442,7 +478,7 @@ export function resolveTransferItemMeta(raw = {}) {
       hasTier: false,
       tierBadge: '',
       shortName: name,
-      highValue: true,
+      highValue: false,
     };
   }
 
@@ -456,7 +492,7 @@ export function resolveTransferItemMeta(raw = {}) {
       hasTier: false,
       tierBadge: `${reqLevel}级`,
       shortName: name,
-      highValue: starLevel >= 5 || enhanceLevel > 0 || quality >= 4,
+      highValue: false,
     };
   }
 
