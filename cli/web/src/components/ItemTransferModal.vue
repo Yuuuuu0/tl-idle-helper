@@ -2,8 +2,10 @@
 /**
  * 小号未绑定物品一键归集给目标账号工作台弹窗（高密度 RPG 背包选品预览 + 执行结果战报二合一）。
  * 支持紧凑检视目标接收账号三栏背包容量、可折叠多小号来源勾选、
+ * 跨账号「聚合清单」与「按账号分组」双视图无缝切换、
  * 一级分类 × 细分子类 × 多等级（碎片/1~5级+/≥2~4级）二维联动筛选、
- * 批量加选/减选/高价值精选，以及 1 铜币九州商会定向归集与逐号明细展示。
+ * 默认高价值精选（2级+宝石、宝石操作道具、2级+棉布秘银）与批量加减选，
+ * 以及 1 铜币九州商会定向归集与逐号明细展示。
  */
 import { computed, ref, watch } from 'vue';
 import { message } from 'ant-design-vue';
@@ -22,8 +24,10 @@ import {
   Inbox,
   Info,
   Layers,
+  LayoutGrid,
   Loader2,
   Lock,
+  Minus,
   Package,
   RefreshCw,
   RotateCcw,
@@ -43,6 +47,7 @@ import {
   formatServerHost,
 } from '../utils/format.js';
 import {
+  buildAggregatedTransferItems,
   buildCategoryCounts,
   buildSubKindCounts,
   buildTierFilterCounts,
@@ -61,6 +66,11 @@ import {
   summarizeTransferItemsResult,
   toggleSourceAccountSelection,
 } from '../utils/item-transfer.js';
+
+const VIEW_MODE_OPTIONS = [
+  { value: 'aggregated', title: '聚合清单' },
+  { value: 'by_account', title: '按账号分组' },
+];
 
 const SHORT_CATEGORY_BADGE_MAP = {
   material: '材料',
@@ -102,6 +112,7 @@ const transferResult = ref(null);
 
 const selectedSourceIds = ref([]);
 const selectedItemUids = ref([]);
+const viewMode = ref('aggregated');
 const activeCategory = ref('all');
 const activeSubKind = ref('all');
 const activeTierFilter = ref('all');
@@ -264,6 +275,62 @@ const visibleGroups = computed(() => {
   });
 });
 
+/** 跨已选来源账号合并后的聚合清单条目（与当前筛选条件实时联动） */
+const aggregatedItems = computed(() => {
+  return buildAggregatedTransferItems({
+    sourceAccounts: sourceAccounts.value,
+    selectedSourceIds: selectedSourceIds.value,
+    selectedItemUids: selectedItemUids.value,
+    category: activeCategory.value,
+    keyword: searchKeyword.value,
+    subKind: activeSubKind.value,
+    tierFilter: activeTierFilter.value,
+  });
+});
+
+/** 聚合清单面板头部统计指标与总控勾选状态 */
+const aggregatedSummary = computed(() => {
+  const items = aggregatedItems.value;
+  let totalSlots = 0;
+  let totalUnits = 0;
+  let checkedKinds = 0;
+  let partialKinds = 0;
+  let checkedSlots = 0;
+  let checkedUnits = 0;
+  const tradableUids = [];
+  const uidSeen = new Set();
+
+  for (const agg of items) {
+    totalSlots += agg.slotCount;
+    totalUnits += agg.totalCount;
+    checkedSlots += agg.checkedSlotCount;
+    checkedUnits += agg.checkedUnitCount;
+    if (agg.checked) checkedKinds += 1;
+    else if (agg.indeterminate) partialKinds += 1;
+    if (agg.tradable) {
+      for (const uid of agg.tradableUids) {
+        if (!uidSeen.has(uid)) {
+          uidSeen.add(uid);
+          tradableUids.push(uid);
+        }
+      }
+    }
+  }
+
+  return {
+    kindCount: items.length,
+    totalSlots,
+    totalUnits,
+    checkedKinds,
+    partialKinds,
+    checkedSlots,
+    checkedUnits,
+    tradableUids,
+    allChecked: tradableUids.length > 0 && checkedSlots === tradableUids.length,
+    indeterminate: checkedSlots > 0 && checkedSlots < tradableUids.length,
+  };
+});
+
 /** 实际渲染的账号分组：处于筛选态时自动隐藏无匹配物品的空账号分组 */
 const displayedGroups = computed(() => {
   if (!hasActiveFilter.value) return visibleGroups.value;
@@ -392,7 +459,7 @@ function resetItemFilters() {
 /**
  * 拉取同区服未绑定物品归集预览。
  * @param {{ targetMainId?: string|null, mode?: 'reset'|'preserve' }} [options]
- *   - `reset`: 首次打开弹窗、切换接收账号或继续归集时重置为默认勾选（排除消耗品）
+ *   - `reset`: 首次打开弹窗、切换接收账号或继续归集时重置为默认「高价值精选」勾选
  *   - `preserve`: 手动点击刷新背包时保留用户此前已勾选但仍然有效的账号与物品 uid
  */
 async function loadPreview({ targetMainId = mainAccountId.value, mode = 'reset' } = {}) {
@@ -428,7 +495,7 @@ async function loadPreview({ targetMainId = mainAccountId.value, mode = 'reset' 
     } else {
       const initialSources = pickInitialSourceAccountIds(nextSources);
       selectedSourceIds.value = initialSources;
-      selectedItemUids.value = pickRecommendedItemUids(nextSources, initialSources);
+      selectedItemUids.value = pickHighValueItemUids(nextSources, initialSources);
     }
   } catch (err) {
     if (seq !== previewRequestSeq) return;
@@ -451,6 +518,7 @@ watch(
     }
     errorMessage.value = '';
     transferResult.value = null;
+    viewMode.value = 'aggregated';
     activeCategory.value = 'all';
     activeSubKind.value = 'all';
     activeTierFilter.value = 'all';
@@ -517,7 +585,7 @@ function handleRefreshPreview() {
 }
 
 /**
- * 勾选或取消单个来源账号（勾选时自动带入该号推荐物品，取消时清理该号物品）。
+ * 勾选或取消单个来源账号（勾选时自动带入该号高价值精选物品，取消时清理该号物品）。
  * @param {object} acc 来源账号条目
  */
 function toggleSourceAccount(acc) {
@@ -527,14 +595,14 @@ function toggleSourceAccount(acc) {
     selectedSourceIds: selectedSourceIds.value,
     selectedItemUids: selectedItemUids.value,
     accountId: acc.accountId,
-    autoSelectRecommended: true,
+    autoSelectMode: 'highValue',
   });
   selectedSourceIds.value = next.sourceIds;
   selectedItemUids.value = next.itemUids;
 }
 
 /**
- * 快捷全选全部同区服可用小号（保留已选账号手动物品勾选）。
+ * 快捷全选全部同区服可用小号（保留已选账号手动物品勾选，新增账号按高价值精选带入）。
  */
 function selectAllEligibleAlts() {
   if (submitting.value) return;
@@ -543,13 +611,14 @@ function selectAllEligibleAlts() {
     prevSourceIds: selectedSourceIds.value,
     prevItemUids: selectedItemUids.value,
     nextSourceIds: sourceStats.value.eligibleAltIds,
+    autoSelectMode: 'highValue',
   });
   selectedSourceIds.value = next.sourceIds;
   selectedItemUids.value = next.itemUids;
 }
 
 /**
- * 快捷全选全部同区服可用来源账号（含多主号场景下的其余可用账号）。
+ * 快捷全选全部同区服可用来源账号（含多主号场景下的其余可用账号，新增账号按高价值精选带入）。
  */
 function selectAllEligibleSources() {
   if (submitting.value) return;
@@ -558,6 +627,7 @@ function selectAllEligibleSources() {
     prevSourceIds: selectedSourceIds.value,
     prevItemUids: selectedItemUids.value,
     nextSourceIds: sourceStats.value.eligibleIds,
+    autoSelectMode: 'highValue',
   });
   selectedSourceIds.value = next.sourceIds;
   selectedItemUids.value = next.itemUids;
@@ -582,6 +652,44 @@ function toggleItem(item) {
     selectedItemUids.value = selectedItemUids.value.filter((uid) => uid !== item.uid);
   } else {
     selectedItemUids.value = [...selectedItemUids.value, item.uid];
+  }
+}
+
+/**
+ * 切换聚合清单中单个同名物品的跨账号批量勾选状态。
+ * 已全选时批量移除其全部底层格子；未选或半选时一键补全全部可交易格子。
+ * @param {object} aggItem 聚合清单物品条目
+ */
+function toggleAggregatedItem(aggItem) {
+  if (
+    !aggItem?.tradable ||
+    submitting.value ||
+    !Array.isArray(aggItem.tradableUids) ||
+    aggItem.tradableUids.length === 0
+  ) {
+    return;
+  }
+  const targetSet = new Set(aggItem.tradableUids);
+  if (aggItem.checked) {
+    selectedItemUids.value = selectedItemUids.value.filter((uid) => !targetSet.has(uid));
+  } else {
+    const merged = new Set([...selectedItemUids.value, ...aggItem.tradableUids]);
+    selectedItemUids.value = [...merged];
+  }
+}
+
+/**
+ * 切换聚合清单当前筛选可见全部可交易物品的全选/取消全选。
+ */
+function toggleAllAggregatedVisible() {
+  const summary = aggregatedSummary.value;
+  if (submitting.value || summary.tradableUids.length === 0) return;
+  const targetSet = new Set(summary.tradableUids);
+  if (summary.allChecked) {
+    selectedItemUids.value = selectedItemUids.value.filter((uid) => !targetSet.has(uid));
+  } else {
+    const merged = new Set([...selectedItemUids.value, ...summary.tradableUids]);
+    selectedItemUids.value = [...merged];
   }
 }
 
@@ -630,7 +738,7 @@ function deselectCurrentFilter() {
 }
 
 /**
- * 高价值精选：一键勾选 >=3级宝石、成品棉布/秘银/精铁、>=3级万灵石、符咒精华、秘籍残页、珍兽用品及高星强化未绑装备。
+ * 高价值精选：一键勾选 2级及以上宝石、宝石操作道具（摘除/镶嵌/合成等）以及 2级及以上棉布与秘银。
  */
 function applyHighValueSelection() {
   if (submitting.value) return;
@@ -638,7 +746,7 @@ function applyHighValueSelection() {
 }
 
 /**
- * 推荐勾选（排除消耗品）：选中已选账号下全部 `defaultChecked === true` 的未绑定物品。
+ * 全选非消耗品：选中已选账号下全部 `defaultChecked === true` 的未绑定物品（排除挂机药水等消耗道具）。
  */
 function applyRecommendedSelection() {
   if (submitting.value) return;
@@ -694,7 +802,7 @@ function resolveSlotTierTone(item) {
   if (item.normalizedCategory === 'fragment' || item.subKind === 'pet_book') {
     return 'scroll';
   }
-  if (item.subKind === 'enhance_charm') {
+  if (item.subKind === 'gem_charm' || item.subKind === 'enhance_charm') {
     return 'charm';
   }
   if (item.normalizedCategory === 'pet') {
@@ -1185,21 +1293,67 @@ function handleClose() {
         </template>
       </section>
 
-      <!-- 区块 03 · 背包未绑定物品清单（核心 RPG 背包方格矩阵 + 二维筛选） -->
+      <!-- 区块 03 · 背包未绑定物品清单（默认跨账号聚合清单 + 按账号分组双视图） -->
       <section class="panel-section panel-section--vault">
         <div class="section-head">
           <span class="step-index">03</span>
           <strong class="section-title">
             背包未绑定物品清单
             <span class="title-count tabular-nums">
-              （筛选可见 {{ visibleFilterStats.visibleSlotCount }} 格 · 已选 {{ submission.selectedSlotCount }} 格）
+              <template v-if="viewMode === 'aggregated'">
+                （{{ aggregatedSummary.kindCount }} 种 · {{ visibleFilterStats.visibleSlotCount }} 格 · 已选 {{ submission.selectedSlotCount }} 格）
+              </template>
+              <template v-else>
+                （筛选可见 {{ visibleFilterStats.visibleSlotCount }} 格 · 已选 {{ submission.selectedSlotCount }} 格）
+              </template>
             </span>
           </strong>
 
           <div class="head-actions">
+            <a-segmented
+              v-model:value="viewMode"
+              :options="VIEW_MODE_OPTIONS"
+              size="small"
+              :disabled="submitting"
+              class="view-mode-segmented"
+            >
+              <template #label="{ value, title }">
+                <span class="view-mode-option">
+                  <LayoutGrid v-if="value === 'aggregated'" :size="11" />
+                  <Users v-else :size="11" />
+                  <span>{{ title }}</span>
+                </span>
+              </template>
+            </a-segmented>
+            <span class="head-actions-sep" />
+            <a-tooltip title="默认精选：2级及以上宝石、宝石操作道具（摘除/镶嵌/合成等）、2级及以上棉布与秘银">
+              <a-button
+                size="small"
+                type="primary"
+                ghost
+                class="vault-action-btn"
+                :disabled="selectedSourceIds.length === 0 || submitting"
+                @click="applyHighValueSelection"
+              >
+                <Gem :size="11" />
+                <span>高价值精选</span>
+              </a-button>
+            </a-tooltip>
+            <a-tooltip title="一键勾选全部非消耗类未绑定物品，避免误转小号挂机药水">
+              <a-button
+                size="small"
+                class="vault-action-btn"
+                :disabled="selectedSourceIds.length === 0 || submitting"
+                @click="applyRecommendedSelection"
+              >
+                <Sparkles :size="11" />
+                <span>全选非消耗品</span>
+              </a-button>
+            </a-tooltip>
             <a-tooltip title="将当前筛选条件下全部可见可交易物品并入已选">
               <a-button
                 size="small"
+                class="vault-action-btn"
                 :disabled="visibleFilterStats.visibleTradableCount === 0 || submitting"
                 @click="selectCurrentFilter"
               >
@@ -1209,36 +1363,16 @@ function handleClose() {
             <a-tooltip title="将当前筛选条件下已勾选的物品批量取消勾选（例如快速剔除碎片或低级宝石）">
               <a-button
                 size="small"
+                class="vault-action-btn"
                 :disabled="visibleFilterStats.visibleCheckedCount === 0 || submitting"
                 @click="deselectCurrentFilter"
               >
                 取消当前筛选
               </a-button>
             </a-tooltip>
-            <a-tooltip title="一键精选 >=3级宝石、成品棉布/秘银/精铁、>=3级万灵石、符咒精华、秘籍残页、珍兽用品与高星强化装备">
-              <a-button
-                size="small"
-                type="primary"
-                ghost
-                :disabled="selectedSourceIds.length === 0 || submitting"
-                @click="applyHighValueSelection"
-              >
-                <Gem :size="11" />
-                <span>高价值精选</span>
-              </a-button>
-            </a-tooltip>
-            <a-tooltip title="勾选全部非消耗类未绑定物品，避免误转小号挂机药水">
-              <a-button
-                size="small"
-                :disabled="selectedSourceIds.length === 0 || submitting"
-                @click="applyRecommendedSelection"
-              >
-                <Sparkles :size="11" />
-                <span>推荐勾选 (排除消耗品)</span>
-              </a-button>
-            </a-tooltip>
             <a-button
               size="small"
+              class="vault-action-btn"
               :disabled="selectedItemUids.length === 0 || submitting"
               @click="clearSelectedItems"
             >
@@ -1382,7 +1516,7 @@ function handleClose() {
           </div>
         </div>
 
-        <!-- 按所选账号分组渲染高密度 RPG 背包方格 -->
+        <!-- 视图渲染区：默认跨账号「聚合清单」 / 可一键切换「按账号分组」 -->
         <div v-if="loadingPreview && !preview" class="loading-box loading-box--tall">
           <Loader2 :size="18" class="icon-spin loading-icon" />
           <span>正在加载背包未绑定物品明细…</span>
@@ -1393,178 +1527,345 @@ function handleClose() {
           <span>请在上方「选择来源账号」中勾选至少一个同区服可用账号，即可按背包检视并挑选物品。</span>
         </div>
 
-        <div v-else-if="displayedGroups.length === 0" class="empty-state-box empty-state-box--filter">
-          <Package :size="18" class="empty-icon" />
-          <span>当前筛选条件下暂无匹配的未绑定物品。</span>
-          <a-button size="small" type="primary" ghost @click="resetItemFilters">
-            <RotateCcw :size="12" />
-            <span>重置筛选</span>
-          </a-button>
-        </div>
+        <!-- 聚合清单视图（默认） -->
+        <template v-else-if="viewMode === 'aggregated'">
+          <div v-if="aggregatedItems.length === 0 && hasActiveFilter" class="empty-state-box empty-state-box--filter">
+            <Package :size="18" class="empty-icon" />
+            <span>当前筛选条件下暂无匹配的未绑定物品。</span>
+            <a-button size="small" type="primary" ghost @click="resetItemFilters">
+              <RotateCcw :size="12" />
+              <span>重置筛选</span>
+            </a-button>
+          </div>
 
-        <div
-          v-else
-          class="bag-groups-scroll"
-          :class="{ 'bag-groups-scroll--expanded': sourceSectionCollapsed }"
-        >
+          <div v-else-if="aggregatedItems.length === 0" class="empty-state-box">
+            <Package :size="18" class="empty-icon" />
+            <span>当前已选来源账号背包暂无未绑定可归集物品。</span>
+          </div>
+
           <div
-            v-for="group in displayedGroups"
-            :key="group.accountId"
-            class="bag-group-panel"
+            v-else
+            class="bag-groups-scroll"
+            :class="{ 'bag-groups-scroll--expanded': sourceSectionCollapsed }"
           >
-            <div class="bag-group-head">
-              <div class="bag-group-head-left">
-                <a-checkbox
-                  :checked="group.allVisibleChecked"
-                  :indeterminate="group.indeterminateVisible"
-                  :disabled="group.visibleTradableUids.length === 0 || submitting"
-                  @change="toggleGroupVisibleItems(group)"
-                />
-                <strong class="group-acc-label">{{ group.label }}</strong>
-                <span v-if="group.roleName" class="group-role-name">
-                  {{ group.roleName }}
-                  <template v-if="group.roleLevel > 0">Lv.{{ group.roleLevel }}</template>
-                </span>
-                <span class="group-progress-pill tabular-nums">
-                  已选 {{ group.totalCheckedCount }} / {{ group.totalTradableCount }} 格
-                </span>
-                <span
-                  v-if="hasActiveFilter"
-                  class="group-match-pill tabular-nums"
-                >
-                  命中 {{ group.visibleItems.length }} 格
-                </span>
-                <span
-                  v-if="group.boundFilteredCount > 0"
-                  class="group-subtle-meta tabular-nums"
-                >
-                  过滤绑定 {{ group.boundFilteredCount }}
-                </span>
-                <a-tag v-if="group.lockedSlotCount > 0" color="warning" class="compact-tag tabular-nums">
-                  {{ group.lockedSlotCount }} 格受限
-                </a-tag>
-              </div>
-
-              <a-button
-                type="text"
-                size="small"
-                class="group-collapse-btn"
-                @click="toggleGroupCollapse(group.accountId)"
-              >
-                <ChevronRight v-if="isGroupCollapsed(group.accountId)" :size="13" />
-                <ChevronDown v-else :size="13" />
-                <span>{{ isGroupCollapsed(group.accountId) ? '展开' : '收起' }}</span>
-              </a-button>
-            </div>
-
-            <div v-if="!isGroupCollapsed(group.accountId)" class="bag-group-body">
-              <div v-if="group.visibleItems.length > 0" class="items-rpg-grid">
-                <a-tooltip
-                  v-for="item in group.visibleItems"
-                  :key="item.uid"
-                  :mouse-enter-delay="0.22"
-                  placement="top"
-                >
-                  <template #title>
-                    <div class="slot-tooltip">
-                      <div class="slot-tooltip-head">
-                        <strong class="slot-tooltip-name">{{ item.name }}</strong>
-                        <span v-if="item.highValue" class="slot-tooltip-hv">高价值</span>
-                      </div>
-                      <div class="slot-tooltip-meta">
-                        <span>{{ item.categoryLabel }}</span>
-                        <template v-if="item.subKindLabel && item.subKindLabel !== item.categoryLabel">
-                          <span>·</span>
-                          <span>{{ item.subKindLabel }}</span>
-                        </template>
-                        <template v-if="item.tierBadge">
-                          <span>·</span>
-                          <span>{{ item.tierBadge }}</span>
-                        </template>
-                      </div>
-                      <div v-if="shouldShowSubtitle(item)" class="slot-tooltip-sub">
-                        {{ item.subtitle }}
-                      </div>
-                      <div class="slot-tooltip-foot tabular-nums">
-                        <span>数量 ×{{ item.count }}</span>
-                        <span>ID {{ item.itemId }}</span>
-                      </div>
-                      <div v-if="!item.tradable" class="slot-tooltip-locked">
-                        不可选：{{ item.disabledReason || '不可交易' }}
-                      </div>
-                    </div>
-                  </template>
-
-                  <div
-                    class="rpg-slot"
-                    :class="[
-                      `rpg-slot--${resolveSlotTierTone(item)}`,
-                      {
-                        'rpg-slot--checked': item.checked,
-                        'rpg-slot--disabled': !item.tradable,
-                      },
-                    ]"
-                    @click="toggleItem(item)"
+            <div class="bag-group-panel bag-group-panel--aggregated">
+              <div class="bag-group-head bag-group-head--aggregated">
+                <div class="bag-group-head-left">
+                  <a-checkbox
+                    :checked="aggregatedSummary.allChecked"
+                    :indeterminate="aggregatedSummary.indeterminate"
+                    :disabled="aggregatedSummary.tradableUids.length === 0 || submitting"
+                    @change="toggleAllAggregatedVisible"
+                  />
+                  <LayoutGrid :size="13" class="agg-head-icon" />
+                  <strong class="group-acc-label">跨账号聚合</strong>
+                  <span class="group-role-name tabular-nums">
+                    共 {{ aggregatedSummary.kindCount }} 种物品（占 {{ aggregatedSummary.totalSlots }} 格 · 合计 {{ formatExactYuanbao(aggregatedSummary.totalUnits) }} 件）
+                  </span>
+                  <span class="group-progress-pill tabular-nums">
+                    已选 {{ aggregatedSummary.checkedSlots }} / {{ aggregatedSummary.tradableUids.length }} 格
+                  </span>
+                  <span
+                    v-if="aggregatedSummary.partialKinds > 0"
+                    class="group-partial-pill tabular-nums"
                   >
-                    <div class="rpg-slot-top">
-                      <span
-                        class="rpg-tier-badge"
-                        :class="`rpg-tier-badge--${resolveSlotTierTone(item)}`"
-                      >
-                        {{ getSlotCornerBadge(item) }}
-                      </span>
-                      <span
-                        class="rpg-slot-check"
-                        :class="{
-                          'rpg-slot-check--checked': item.checked,
-                          'rpg-slot-check--locked': !item.tradable,
-                        }"
-                      >
-                        <Lock v-if="!item.tradable" :size="9" />
-                        <Check v-else-if="item.checked" :size="9" :stroke-width="3" />
-                      </span>
-                    </div>
+                    {{ aggregatedSummary.partialKinds }} 种半选
+                  </span>
+                </div>
 
-                    <div class="rpg-slot-name">
-                      {{ item.shortName || item.name }}
-                    </div>
-
-                    <div class="rpg-slot-foot tabular-nums">
-                      <span
-                        v-if="item.highValue && item.tradable"
-                        class="rpg-hv-gem"
-                        title="高价值推荐"
-                      />
-                      <span
-                        v-if="item.kind === 'EQUIP' && formatEquipBadge(item)"
-                        class="rpg-equip-badge"
-                      >
-                        {{ formatEquipBadge(item) }}
-                      </span>
-                      <span v-else class="rpg-qty-badge">×{{ item.count }}</span>
-                    </div>
-                  </div>
-                </a-tooltip>
+                <span class="agg-source-hint tabular-nums">
+                  覆盖 {{ selectedSourceIds.length }} 个来源账号
+                </span>
               </div>
 
-              <div v-else class="group-filter-empty">
-                该账号背包暂无未绑定可归集物品。
+              <div class="bag-group-body">
+                <div class="items-rpg-grid">
+                  <a-tooltip
+                    v-for="aggItem in aggregatedItems"
+                    :key="aggItem.aggKey"
+                    :mouse-enter-delay="0.2"
+                    placement="top"
+                  >
+                    <template #title>
+                      <div class="slot-tooltip">
+                        <div class="slot-tooltip-head">
+                          <strong class="slot-tooltip-name">{{ aggItem.name }}</strong>
+                          <span v-if="aggItem.highValue" class="slot-tooltip-hv">高价值</span>
+                        </div>
+                        <div class="slot-tooltip-meta">
+                          <span>{{ aggItem.categoryLabel }}</span>
+                          <template v-if="aggItem.subKindLabel && aggItem.subKindLabel !== aggItem.categoryLabel">
+                            <span>·</span>
+                            <span>{{ aggItem.subKindLabel }}</span>
+                          </template>
+                          <template v-if="aggItem.tierBadge">
+                            <span>·</span>
+                            <span>{{ aggItem.tierBadge }}</span>
+                          </template>
+                        </div>
+                        <div v-if="shouldShowSubtitle(aggItem)" class="slot-tooltip-sub">
+                          {{ aggItem.subtitle }}
+                        </div>
+                        <div class="slot-tooltip-foot tabular-nums">
+                          <span>总数量 ×{{ aggItem.totalCount }}</span>
+                          <span>共 {{ aggItem.slotCount }} 格 · 来自 {{ aggItem.accountCount }} 个账号</span>
+                        </div>
+                        <div v-if="aggItem.indeterminate" class="slot-tooltip-partial tabular-nums">
+                          已选 {{ aggItem.checkedSlotCount }}/{{ aggItem.slotCount }} 格（点击一键全选）
+                        </div>
+                        <div v-if="aggItem.accountBreakdown.length > 0" class="slot-tooltip-breakdown tabular-nums">
+                          <div
+                            v-for="entry in aggItem.accountBreakdown.slice(0, 5)"
+                            :key="entry.accountId"
+                            class="slot-tooltip-breakdown-row"
+                          >
+                            <span class="slot-tooltip-breakdown-acc">
+                              {{ entry.label }}<template v-if="entry.roleName">（{{ entry.roleName }}）</template>
+                            </span>
+                            <span class="slot-tooltip-breakdown-qty">×{{ entry.count }}</span>
+                          </div>
+                          <div v-if="aggItem.accountBreakdown.length > 5" class="slot-tooltip-breakdown-more">
+                            等 {{ aggItem.accountBreakdown.length }} 个账号
+                          </div>
+                        </div>
+                        <div v-if="!aggItem.tradable" class="slot-tooltip-locked">
+                          不可选：{{ aggItem.disabledReason || '不可交易' }}
+                        </div>
+                      </div>
+                    </template>
+
+                    <div
+                      class="rpg-slot"
+                      :class="[
+                        `rpg-slot--${resolveSlotTierTone(aggItem)}`,
+                        {
+                          'rpg-slot--checked': aggItem.checked,
+                          'rpg-slot--partial': aggItem.indeterminate,
+                          'rpg-slot--disabled': !aggItem.tradable,
+                        },
+                      ]"
+                      @click="toggleAggregatedItem(aggItem)"
+                    >
+                      <div class="rpg-slot-top">
+                        <span
+                          class="rpg-tier-badge"
+                          :class="`rpg-tier-badge--${resolveSlotTierTone(aggItem)}`"
+                        >
+                          {{ getSlotCornerBadge(aggItem) }}
+                        </span>
+                        <span
+                          class="rpg-slot-check"
+                          :class="{
+                            'rpg-slot-check--checked': aggItem.checked,
+                            'rpg-slot-check--partial': aggItem.indeterminate,
+                            'rpg-slot-check--locked': !aggItem.tradable,
+                          }"
+                        >
+                          <Lock v-if="!aggItem.tradable" :size="9" />
+                          <Check v-else-if="aggItem.checked" :size="9" :stroke-width="3" />
+                          <Minus v-else-if="aggItem.indeterminate" :size="9" :stroke-width="3" />
+                        </span>
+                      </div>
+
+                      <div class="rpg-slot-name">
+                        {{ aggItem.shortName || aggItem.name }}
+                      </div>
+
+                      <div class="rpg-slot-foot tabular-nums">
+                        <span
+                          v-if="aggItem.highValue && aggItem.tradable"
+                          class="rpg-hv-gem"
+                          title="高价值精选"
+                        />
+                        <template v-if="aggItem.kind === 'EQUIP' && formatEquipBadge(aggItem)">
+                          <span class="rpg-equip-badge">{{ formatEquipBadge(aggItem) }}</span>
+                          <span v-if="aggItem.totalCount > 1" class="rpg-qty-badge">×{{ aggItem.totalCount }}</span>
+                        </template>
+                        <span v-else class="rpg-qty-badge">×{{ aggItem.totalCount }}</span>
+                      </div>
+                    </div>
+                  </a-tooltip>
+                </div>
               </div>
             </div>
           </div>
+        </template>
 
-          <div v-if="hiddenEmptyGroupCount > 0" class="hidden-groups-banner">
-            <span>已自动折叠 {{ hiddenEmptyGroupCount }} 个当前筛选无匹配物品的账号</span>
-            <button
-              type="button"
-              class="hidden-groups-reset"
-              :disabled="submitting"
-              @click="resetItemFilters"
-            >
-              显示全部账号
-            </button>
+        <!-- 按账号分组视图 -->
+        <template v-else>
+          <div v-if="displayedGroups.length === 0" class="empty-state-box empty-state-box--filter">
+            <Package :size="18" class="empty-icon" />
+            <span>当前筛选条件下暂无匹配的未绑定物品。</span>
+            <a-button size="small" type="primary" ghost @click="resetItemFilters">
+              <RotateCcw :size="12" />
+              <span>重置筛选</span>
+            </a-button>
           </div>
-        </div>
+
+          <div
+            v-else
+            class="bag-groups-scroll"
+            :class="{ 'bag-groups-scroll--expanded': sourceSectionCollapsed }"
+          >
+            <div
+              v-for="group in displayedGroups"
+              :key="group.accountId"
+              class="bag-group-panel"
+            >
+              <div class="bag-group-head">
+                <div class="bag-group-head-left">
+                  <a-checkbox
+                    :checked="group.allVisibleChecked"
+                    :indeterminate="group.indeterminateVisible"
+                    :disabled="group.visibleTradableUids.length === 0 || submitting"
+                    @change="toggleGroupVisibleItems(group)"
+                  />
+                  <strong class="group-acc-label">{{ group.label }}</strong>
+                  <span v-if="group.roleName" class="group-role-name">
+                    {{ group.roleName }}
+                    <template v-if="group.roleLevel > 0">Lv.{{ group.roleLevel }}</template>
+                  </span>
+                  <span class="group-progress-pill tabular-nums">
+                    已选 {{ group.totalCheckedCount }} / {{ group.totalTradableCount }} 格
+                  </span>
+                  <span
+                    v-if="hasActiveFilter"
+                    class="group-match-pill tabular-nums"
+                  >
+                    命中 {{ group.visibleItems.length }} 格
+                  </span>
+                  <span
+                    v-if="group.boundFilteredCount > 0"
+                    class="group-subtle-meta tabular-nums"
+                  >
+                    过滤绑定 {{ group.boundFilteredCount }}
+                  </span>
+                  <a-tag v-if="group.lockedSlotCount > 0" color="warning" class="compact-tag tabular-nums">
+                    {{ group.lockedSlotCount }} 格受限
+                  </a-tag>
+                </div>
+
+                <a-button
+                  type="text"
+                  size="small"
+                  class="group-collapse-btn"
+                  @click="toggleGroupCollapse(group.accountId)"
+                >
+                  <ChevronRight v-if="isGroupCollapsed(group.accountId)" :size="13" />
+                  <ChevronDown v-else :size="13" />
+                  <span>{{ isGroupCollapsed(group.accountId) ? '展开' : '收起' }}</span>
+                </a-button>
+              </div>
+
+              <div v-if="!isGroupCollapsed(group.accountId)" class="bag-group-body">
+                <div v-if="group.visibleItems.length > 0" class="items-rpg-grid">
+                  <a-tooltip
+                    v-for="item in group.visibleItems"
+                    :key="item.uid"
+                    :mouse-enter-delay="0.22"
+                    placement="top"
+                  >
+                    <template #title>
+                      <div class="slot-tooltip">
+                        <div class="slot-tooltip-head">
+                          <strong class="slot-tooltip-name">{{ item.name }}</strong>
+                          <span v-if="item.highValue" class="slot-tooltip-hv">高价值</span>
+                        </div>
+                        <div class="slot-tooltip-meta">
+                          <span>{{ item.categoryLabel }}</span>
+                          <template v-if="item.subKindLabel && item.subKindLabel !== item.categoryLabel">
+                            <span>·</span>
+                            <span>{{ item.subKindLabel }}</span>
+                          </template>
+                          <template v-if="item.tierBadge">
+                            <span>·</span>
+                            <span>{{ item.tierBadge }}</span>
+                          </template>
+                        </div>
+                        <div v-if="shouldShowSubtitle(item)" class="slot-tooltip-sub">
+                          {{ item.subtitle }}
+                        </div>
+                        <div class="slot-tooltip-foot tabular-nums">
+                          <span>数量 ×{{ item.count }}</span>
+                          <span>ID {{ item.itemId }}</span>
+                        </div>
+                        <div v-if="!item.tradable" class="slot-tooltip-locked">
+                          不可选：{{ item.disabledReason || '不可交易' }}
+                        </div>
+                      </div>
+                    </template>
+
+                    <div
+                      class="rpg-slot"
+                      :class="[
+                        `rpg-slot--${resolveSlotTierTone(item)}`,
+                        {
+                          'rpg-slot--checked': item.checked,
+                          'rpg-slot--disabled': !item.tradable,
+                        },
+                      ]"
+                      @click="toggleItem(item)"
+                    >
+                      <div class="rpg-slot-top">
+                        <span
+                          class="rpg-tier-badge"
+                          :class="`rpg-tier-badge--${resolveSlotTierTone(item)}`"
+                        >
+                          {{ getSlotCornerBadge(item) }}
+                        </span>
+                        <span
+                          class="rpg-slot-check"
+                          :class="{
+                            'rpg-slot-check--checked': item.checked,
+                            'rpg-slot-check--locked': !item.tradable,
+                          }"
+                        >
+                          <Lock v-if="!item.tradable" :size="9" />
+                          <Check v-else-if="item.checked" :size="9" :stroke-width="3" />
+                        </span>
+                      </div>
+
+                      <div class="rpg-slot-name">
+                        {{ item.shortName || item.name }}
+                      </div>
+
+                      <div class="rpg-slot-foot tabular-nums">
+                        <span
+                          v-if="item.highValue && item.tradable"
+                          class="rpg-hv-gem"
+                          title="高价值精选"
+                        />
+                        <span
+                          v-if="item.kind === 'EQUIP' && formatEquipBadge(item)"
+                          class="rpg-equip-badge"
+                        >
+                          {{ formatEquipBadge(item) }}
+                        </span>
+                        <span v-else class="rpg-qty-badge">×{{ item.count }}</span>
+                      </div>
+                    </div>
+                  </a-tooltip>
+                </div>
+
+                <div v-else class="group-filter-empty">
+                  该账号背包暂无未绑定可归集物品。
+                </div>
+              </div>
+            </div>
+
+            <div v-if="hiddenEmptyGroupCount > 0" class="hidden-groups-banner">
+              <span>已自动折叠 {{ hiddenEmptyGroupCount }} 个当前筛选无匹配物品的账号</span>
+              <button
+                type="button"
+                class="hidden-groups-reset"
+                :disabled="submitting"
+                @click="resetItemFilters"
+              >
+                显示全部账号
+              </button>
+            </div>
+          </div>
+        </template>
       </section>
 
       <!-- 执行中状态与异常告警 -->
@@ -1734,6 +2035,31 @@ function handleClose() {
   align-items: center;
   gap: 5px;
   flex-wrap: wrap;
+}
+
+.head-actions-sep {
+  width: 1px;
+  height: 14px;
+  background: rgba(255, 255, 255, 0.14);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.view-mode-segmented {
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+
+.view-mode-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  line-height: 1;
+}
+
+.vault-action-btn {
+  font-size: 11.5px;
+  padding-inline: 7px !important;
 }
 
 /* 区块 01：单行紧凑接收账号栏 */
@@ -2279,6 +2605,10 @@ function handleClose() {
   overflow: hidden;
 }
 
+.bag-group-panel--aggregated {
+  border-color: rgba(226, 189, 107, 0.24);
+}
+
 .bag-group-head {
   display: flex;
   align-items: center;
@@ -2287,6 +2617,35 @@ function handleClose() {
   padding: 5px 10px;
   background: linear-gradient(90deg, rgba(255, 255, 255, 0.042), rgba(255, 255, 255, 0.018));
   border-bottom: 1px solid var(--border-subtle);
+}
+
+.bag-group-head--aggregated {
+  background:
+    radial-gradient(360px 80px at 0% 50%, rgba(226, 189, 107, 0.12), transparent 72%),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.048), rgba(255, 255, 255, 0.018));
+}
+
+.agg-head-icon {
+  color: var(--gold-bright);
+  flex-shrink: 0;
+}
+
+.agg-source-hint {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.group-partial-pill {
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 17px;
+  color: #ffd591;
+  background: rgba(255, 180, 84, 0.14);
+  border: 1px solid rgba(255, 180, 84, 0.4);
 }
 
 .bag-group-head-left {
@@ -2459,6 +2818,16 @@ function handleClose() {
     0 0 0 1px rgba(226, 189, 107, 0.22);
 }
 
+.rpg-slot--partial {
+  background:
+    radial-gradient(90px 64px at 50% 10%, rgba(255, 180, 84, 0.16), transparent 76%),
+    linear-gradient(180deg, #211e19 0%, #141418 100%) !important;
+  border-color: rgba(255, 180, 84, 0.74) !important;
+  box-shadow:
+    inset 0 0 10px rgba(255, 180, 84, 0.15),
+    inset 0 1px 0 rgba(255, 224, 172, 0.16);
+}
+
 .rpg-slot--disabled {
   opacity: 0.46;
   cursor: not-allowed;
@@ -2566,6 +2935,13 @@ function handleClose() {
   border-color: #f7df9d;
   color: #181102;
   box-shadow: 0 0 8px rgba(242, 211, 138, 0.45);
+}
+
+.rpg-slot-check--partial {
+  background: rgba(255, 180, 84, 0.24);
+  border-color: rgba(255, 180, 84, 0.86);
+  color: #ffd591;
+  box-shadow: 0 0 6px rgba(255, 180, 84, 0.35);
 }
 
 .rpg-slot-check--locked {
@@ -2682,6 +3058,50 @@ function handleClose() {
   border-top: 1px solid rgba(255, 255, 255, 0.1);
   font-size: 11px;
   color: #a8a49b;
+}
+
+.slot-tooltip-partial {
+  font-size: 11px;
+  font-weight: 600;
+  color: #ffd591;
+}
+
+.slot-tooltip-breakdown {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 4px;
+  margin-top: 2px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.12);
+  font-size: 11px;
+}
+
+.slot-tooltip-breakdown-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.slot-tooltip-breakdown-acc {
+  color: #d6d2c9;
+  max-width: 170px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.slot-tooltip-breakdown-qty {
+  color: var(--gold-bright);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.slot-tooltip-breakdown-more {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  text-align: right;
+  padding-top: 1px;
 }
 
 .slot-tooltip-locked {
@@ -3173,6 +3593,14 @@ function handleClose() {
 
   .item-search-input {
     width: 100%;
+  }
+
+  .head-actions-sep {
+    display: none;
+  }
+
+  .agg-source-hint {
+    display: none;
   }
 
   .kpi-grid {

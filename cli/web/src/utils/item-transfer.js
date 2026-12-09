@@ -23,6 +23,10 @@ const KNOWN_CATEGORY_KEYS = new Set(
   ITEM_TRANSFER_CATEGORIES.filter((c) => c.key !== 'all').map((c) => c.key),
 );
 
+const CATEGORY_ORDER_MAP = Object.fromEntries(
+  ITEM_TRANSFER_CATEGORIES.filter((c) => c.key !== 'all').map((item, idx) => [item.key, idx]),
+);
+
 /** 各分类的默认展示名映射 */
 export const ITEM_CATEGORY_LABEL_MAP = {
   material: '打造材料',
@@ -39,8 +43,9 @@ export const ITEM_SUB_KIND_LABEL_MAP = {
   cotton: '棉布',
   mithril: '秘银',
   iron: '精铁',
+  gem_charm: '宝石道具',
   wanling: '万灵石',
-  enhance_charm: '符咒·精华',
+  enhance_charm: '强化·进阶',
   other_mat: '杂项材料',
   mingjing: '冥晶石',
   pure_gem: '纯净宝石',
@@ -54,6 +59,29 @@ export const ITEM_SUB_KIND_LABEL_MAP = {
   equip: '未绑装备',
   consumable: '消耗道具',
   other: '其他物品',
+};
+
+/** 细分子类排序权重（与后端 SUB_KIND_ORDER_MAP 严格一致） */
+const SUB_KIND_ORDER_MAP = {
+  cotton: 10,
+  mithril: 11,
+  iron: 12,
+  gem_charm: 13,
+  wanling: 14,
+  enhance_charm: 15,
+  other_mat: 19,
+  mingjing: 20,
+  pure_gem: 21,
+  mingshi: 22,
+  normal_gem: 23,
+  manual: 30,
+  skill_frag: 31,
+  sect_page: 32,
+  pet_book: 40,
+  pet_item: 41,
+  equip: 50,
+  consumable: 60,
+  other: 70,
 };
 
 /** 等级筛选胶囊选项定义 */
@@ -70,6 +98,19 @@ export const ITEM_TIER_FILTER_OPTIONS = [
   { key: 'lv5plus', label: '5级+', group: 'exact' },
 ];
 
+/** 宝石操作道具关键字（与后端 GEM_OP_KEYWORDS 严格一致） */
+const GEM_OP_KEYWORDS = [
+  '镶嵌符',
+  '合成符',
+  '摘除符',
+  '雕琢符',
+  '琢刻',
+  '熔炼符',
+  '打孔',
+  '金刚锉',
+  '金刚砂',
+];
+
 const ENHANCE_CHARM_KEYWORDS = [
   '强化',
   '神节',
@@ -77,14 +118,7 @@ const ENHANCE_CHARM_KEYWORDS = [
   '神兵符',
   '燕弦',
   '兵魄',
-  '镶嵌符',
-  '合成符',
-  '摘除符',
-  '雕琢符',
-  '琢刻',
-  '熔炼符',
   '刻铭符',
-  '打孔',
   '鉴定',
 ];
 
@@ -104,7 +138,7 @@ const INHERENT_TIERED_SUB_KINDS = new Set([
 const SUB_KIND_CONFIG_BY_CATEGORY = {
   material: {
     allLabel: '全部材料',
-    keys: ['cotton', 'mithril', 'iron', 'wanling', 'enhance_charm', 'other_mat'],
+    keys: ['cotton', 'mithril', 'iron', 'gem_charm', 'wanling', 'enhance_charm', 'other_mat'],
     optionalWhenEmpty: new Set(['iron']),
   },
   gem: {
@@ -128,6 +162,7 @@ const ALL_CATEGORY_HIGH_FREQ_SUB_KINDS = [
   'cotton',
   'mithril',
   'iron',
+  'gem_charm',
   'wanling',
   'enhance_charm',
   'normal_gem',
@@ -171,8 +206,7 @@ function inferFallbackItemTierMeta(raw = {}) {
   const rawGemLevel = Math.max(0, Math.floor(Number(raw?.gemLevel) || 0));
   const reqLevel = Math.max(1, Math.floor(Number(raw?.reqLevel) || 1));
   const starLevel = Math.max(0, Math.floor(Number(raw?.starLevel) || 0));
-  const enhanceLevel = Math.max(0, Math.floor(Number(raw?.enhanceLevel) || 0));
-  const quality = Math.max(0, Math.floor(Number(raw?.quality) || 0));
+  const isTradable = raw?.tradable !== false;
 
   if (category === 'gem') {
     const dualMatch = name.match(/^(.+?)[(（](\d+)级[·.](\d+)级[)）]$/);
@@ -188,7 +222,7 @@ function inferFallbackItemTierMeta(raw = {}) {
         hasTier: mainLv > 0,
         tierBadge: `${Number(dualMatch[2])}·${subLv}级`,
         shortName: dualMatch[1].trim(),
-        highValue: mainLv >= 3,
+        highValue: isTradable && mainLv >= 2,
       };
     }
 
@@ -213,7 +247,7 @@ function inferFallbackItemTierMeta(raw = {}) {
       hasTier: tierLevel > 0,
       tierBadge: tierLevel > 0 ? `${tierLevel}级` : '',
       shortName: baseName || name,
-      highValue: tierLevel >= 3,
+      highValue: isTradable && tierLevel >= 2,
     };
   }
 
@@ -243,7 +277,7 @@ function inferFallbackItemTierMeta(raw = {}) {
         hasTier: true,
         tierBadge: `${lv}级`,
         shortName: '棉布',
-        highValue: lv >= 1,
+        highValue: isTradable && lv >= 2,
       };
     }
 
@@ -272,7 +306,7 @@ function inferFallbackItemTierMeta(raw = {}) {
         hasTier: true,
         tierBadge: `${lv}级`,
         shortName: '秘银',
-        highValue: lv >= 1,
+        highValue: isTradable && lv >= 2,
       };
     }
 
@@ -301,7 +335,7 @@ function inferFallbackItemTierMeta(raw = {}) {
         hasTier: true,
         tierBadge: `${lv}级`,
         shortName: '精铁',
-        highValue: lv >= 1,
+        highValue: false,
       };
     }
 
@@ -317,7 +351,35 @@ function inferFallbackItemTierMeta(raw = {}) {
         hasTier: true,
         tierBadge: `${lv}级`,
         shortName: '万灵石',
-        highValue: lv >= 3,
+        highValue: false,
+      };
+    }
+
+    if (GEM_OP_KEYWORDS.some((kw) => name.includes(kw))) {
+      const rankPrefixMatch = name.match(/^(低级|中级|高级)(.+)$/);
+      if (rankPrefixMatch && rankPrefixMatch[2].trim()) {
+        return {
+          subKind: 'gem_charm',
+          subKindLabel: ITEM_SUB_KIND_LABEL_MAP.gem_charm,
+          tierLevel: 0,
+          subTierLevel: 0,
+          isPiece: false,
+          hasTier: false,
+          tierBadge: rankPrefixMatch[1],
+          shortName: rankPrefixMatch[2].trim(),
+          highValue: isTradable,
+        };
+      }
+      return {
+        subKind: 'gem_charm',
+        subKindLabel: ITEM_SUB_KIND_LABEL_MAP.gem_charm,
+        tierLevel: 0,
+        subTierLevel: 0,
+        isPiece: false,
+        hasTier: false,
+        tierBadge: '',
+        shortName: name,
+        highValue: isTradable,
       };
     }
 
@@ -333,7 +395,7 @@ function inferFallbackItemTierMeta(raw = {}) {
           hasTier: false,
           tierBadge: essenceMatch[1],
           shortName: essenceMatch[2],
-          highValue: true,
+          highValue: false,
         };
       }
       const rankPrefixMatch = name.match(/^(低级|中级|高级)(.+)$/);
@@ -347,7 +409,7 @@ function inferFallbackItemTierMeta(raw = {}) {
           hasTier: false,
           tierBadge: rankPrefixMatch[1],
           shortName: rankPrefixMatch[2].trim(),
-          highValue: true,
+          highValue: false,
         };
       }
       return {
@@ -359,7 +421,7 @@ function inferFallbackItemTierMeta(raw = {}) {
         hasTier: false,
         tierBadge: '',
         shortName: name,
-        highValue: true,
+        highValue: false,
       };
     }
 
@@ -422,7 +484,7 @@ function inferFallbackItemTierMeta(raw = {}) {
         hasTier: false,
         tierBadge: badge,
         shortName: clean,
-        highValue: true,
+        highValue: false,
       };
     }
     if (name.startsWith('心法碎片：') || name.startsWith('招式碎片：')) {
@@ -437,7 +499,7 @@ function inferFallbackItemTierMeta(raw = {}) {
         hasTier: false,
         tierBadge: badge,
         shortName: clean,
-        highValue: true,
+        highValue: false,
       };
     }
     const sectMatch = name.match(/^(.+)技能秘籍残页$/);
@@ -451,7 +513,7 @@ function inferFallbackItemTierMeta(raw = {}) {
         hasTier: false,
         tierBadge: '残页',
         shortName: `${sectMatch[1]}残页`,
-        highValue: true,
+        highValue: false,
       };
     }
     return {
@@ -463,7 +525,7 @@ function inferFallbackItemTierMeta(raw = {}) {
       hasTier: false,
       tierBadge: '残页',
       shortName: name,
-      highValue: true,
+      highValue: false,
     };
   }
 
@@ -478,7 +540,7 @@ function inferFallbackItemTierMeta(raw = {}) {
         hasTier: false,
         tierBadge: '技能书',
         shortName: name.slice(6).trim() || name,
-        highValue: true,
+        highValue: false,
       };
     }
     const rankMatch = name.match(/^(低级|中级|高级)(.+)$/);
@@ -492,7 +554,7 @@ function inferFallbackItemTierMeta(raw = {}) {
         hasTier: false,
         tierBadge: rankMatch[1],
         shortName: rankMatch[2].trim(),
-        highValue: true,
+        highValue: false,
       };
     }
     return {
@@ -504,13 +566,11 @@ function inferFallbackItemTierMeta(raw = {}) {
       hasTier: false,
       tierBadge: '',
       shortName: name,
-      highValue: true,
+      highValue: false,
     };
   }
 
   if (category === 'equip') {
-    const isEquipHighValue =
-      (starLevel >= 5 || enhanceLevel > 0 || quality >= 4) && raw?.tradable !== false;
     return {
       subKind: 'equip',
       subKindLabel: ITEM_SUB_KIND_LABEL_MAP.equip,
@@ -520,7 +580,7 @@ function inferFallbackItemTierMeta(raw = {}) {
       hasTier: false,
       tierBadge: `${reqLevel}级`,
       shortName: name,
-      highValue: isEquipHighValue,
+      highValue: false,
     };
   }
 
@@ -581,7 +641,8 @@ export function resolveItemTierMeta(item = {}) {
   const isPiece = typeof item?.isPiece === 'boolean' ? item.isPiece : fallback.isPiece;
   const hasTier = typeof item?.hasTier === 'boolean' ? item.hasTier : fallback.hasTier;
   const tierBadge = typeof item?.tierBadge === 'string' ? item.tierBadge : fallback.tierBadge;
-  const highValue = typeof item?.highValue === 'boolean' ? item.highValue : fallback.highValue;
+  const rawHighValue = typeof item?.highValue === 'boolean' ? item.highValue : fallback.highValue;
+  const highValue = item?.tradable === false ? false : rawHighValue;
 
   return {
     shortName,
@@ -694,7 +755,7 @@ export function pickRecommendedItemUids(sourceAccounts = [], selectedSourceIds =
 
 /**
  * 一键筛选所有已选小号中可交易且属于高价值的物品 uid 列表
- * （>=3级宝石、>=1级成品棉布/秘银/精铁、>=3级万灵石、符咒精华、秘籍残页、珍兽用品及高星强化未绑装备）。
+ * （2级及以上宝石、宝石操作道具、2级及以上棉布与秘银）。
  * @param {Array<object>} sourceAccounts 同区服来源账号列表
  * @param {Array<string>|Set<string>} selectedSourceIds 当前已勾选的来源账号 ID 集合
  * @returns {string[]} 高价值精选物品 uid 列表
@@ -778,13 +839,14 @@ export function reconcileSelectionOnRefresh(
 
 /**
  * 批量切换来源账号集合：保留存量账号的手动物品勾选，剔除取消账号的物品，
- * 并为新加入的来源账号自动勾选推荐物品（`defaultChecked === true`）。
+ * 并按 `autoSelectMode` 为新加入的来源账号自动带入勾选物品。
  * @param {object} params 切换参数
  * @param {Array<object>} params.sourceAccounts 同区服来源账号列表
  * @param {Array<string>} params.prevSourceIds 原已选来源账号 ID 列表
  * @param {Array<string>} params.prevItemUids 原已选物品 uid 列表
  * @param {Array<string>} params.nextSourceIds 目标来源账号 ID 列表
- * @param {boolean} [params.autoSelectRecommended=true] 是否为新增账号自动勾选推荐物品
+ * @param {boolean} [params.autoSelectRecommended=true] 兼容旧参数：当未指定 autoSelectMode 时控制是否按推荐策略带入
+ * @param {'highValue'|'recommended'|'none'} [params.autoSelectMode='recommended'] 新增账号自动勾选模式
  * @returns {{ sourceIds: string[], itemUids: string[] }} 更新后的账号与物品勾选集合
  */
 export function setSourceAccountsSelection({
@@ -793,6 +855,7 @@ export function setSourceAccountsSelection({
   prevItemUids = [],
   nextSourceIds = [],
   autoSelectRecommended = true,
+  autoSelectMode,
 }) {
   const list = Array.isArray(sourceAccounts) ? sourceAccounts : [];
   const eligibleMap = new Map();
@@ -832,13 +895,25 @@ export function setSourceAccountsSelection({
     }
   }
 
-  // 对新勾选进来的来源账号自动附加其推荐勾选物品
-  if (autoSelectRecommended) {
+  const effectiveMode =
+    autoSelectMode !== undefined
+      ? autoSelectMode
+      : autoSelectRecommended === false
+        ? 'none'
+        : 'recommended';
+
+  // 对新勾选进来的来源账号按指定模式自动附加勾选物品
+  if (effectiveMode !== 'none') {
     for (const id of finalSourceIds) {
       if (prevSourceSet.has(id)) continue;
       const acc = eligibleMap.get(id);
       for (const item of Array.isArray(acc?.items) ? acc.items : []) {
-        if (!item?.uid || !item.tradable || item.defaultChecked !== true) continue;
+        if (!item?.uid || !item.tradable) continue;
+        const shouldSelect =
+          effectiveMode === 'highValue'
+            ? resolveItemTierMeta(item).highValue === true
+            : item.defaultChecked === true;
+        if (!shouldSelect) continue;
         if (!seenUidSet.has(item.uid)) {
           seenUidSet.add(item.uid);
           nextItemUids.push(item.uid);
@@ -860,7 +935,8 @@ export function setSourceAccountsSelection({
  * @param {Array<string>} params.selectedSourceIds 当前已选来源账号 ID 列表
  * @param {Array<string>} params.selectedItemUids 当前已选物品 uid 列表
  * @param {string} params.accountId 目标切换的来源账号 ID
- * @param {boolean} [params.autoSelectRecommended=true] 勾选账号时是否自动勾选推荐物品
+ * @param {boolean} [params.autoSelectRecommended=true] 兼容旧参数：未指定 autoSelectMode 时控制是否自动勾选推荐物品
+ * @param {'highValue'|'recommended'|'none'} [params.autoSelectMode='recommended'] 勾选账号时的自动选品模式
  * @returns {{ sourceIds: string[], itemUids: string[] }} 更新后的账号与物品勾选集合
  */
 export function toggleSourceAccountSelection({
@@ -869,6 +945,7 @@ export function toggleSourceAccountSelection({
   selectedItemUids = [],
   accountId,
   autoSelectRecommended = true,
+  autoSelectMode,
 }) {
   const prev = Array.isArray(selectedSourceIds) ? selectedSourceIds : [];
   const nextSourceIds = prev.includes(accountId)
@@ -880,6 +957,7 @@ export function toggleSourceAccountSelection({
     prevItemUids: selectedItemUids,
     nextSourceIds,
     autoSelectRecommended,
+    autoSelectMode,
   });
 }
 
@@ -1192,6 +1270,216 @@ export function filterSelectedAccountGroups({
   }
 
   return groups;
+}
+
+/**
+ * 将已选来源账号下命中筛选条件的同名物品跨账号聚合为清单条目，汇总总数量、总格数、来源分布及全选/半选状态，
+ * 并按与后端背包一致的分类、子类、等级与稀有度规则排序。
+ * @param {object} params 聚合参数
+ * @param {Array<object>} [params.sourceAccounts=[]] 同区服来源账号列表
+ * @param {Array<string>} [params.selectedSourceIds=[]] 当前已选来源账号 ID 列表
+ * @param {Array<string>} [params.selectedItemUids=[]] 当前已选物品 uid 列表
+ * @param {string} [params.category='all'] 一级分类筛选键
+ * @param {string} [params.keyword=''] 搜索关键字
+ * @param {string} [params.subKind='all'] 细分子类筛选键
+ * @param {string} [params.tierFilter='all'] 等级筛选键
+ * @returns {Array<object>} 跨账号聚合后的物品清单数组
+ */
+export function buildAggregatedTransferItems({
+  sourceAccounts = [],
+  selectedSourceIds = [],
+  selectedItemUids = [],
+  category = 'all',
+  keyword = '',
+  subKind = 'all',
+  tierFilter = 'all',
+} = {}) {
+  const sourceSet = new Set(Array.isArray(selectedSourceIds) ? selectedSourceIds : []);
+  const uidSet = new Set(Array.isArray(selectedItemUids) ? selectedItemUids : []);
+  const bucketMap = new Map();
+
+  for (const acc of Array.isArray(sourceAccounts) ? sourceAccounts : []) {
+    if (!acc?.accountId || !sourceSet.has(acc.accountId)) continue;
+    const accLabel = acc.label || acc.username || acc.accountId;
+    const accRoleName = acc.roleName || '';
+    const rawItems = Array.isArray(acc.items) ? acc.items : [];
+
+    for (const item of rawItems) {
+      if (!matchesItemFilter(item, category, keyword, { subKind, tierFilter })) continue;
+      const normalizedCategory = normalizeItemCategory(item.category);
+      const tierMeta = resolveItemTierMeta(item);
+      const kind = item.kind === 'EQUIP' ? 'EQUIP' : 'BAG';
+      const itemId = Number(item.itemId) || 0;
+      const name = String(item.name || '').trim();
+      const count = Math.max(1, Math.floor(Number(item.count) || 1));
+      const reqLevel = Math.max(1, Math.floor(Number(item.reqLevel) || 1));
+      const gemLevel = Math.max(0, Math.floor(Number(item.gemLevel) || 0));
+      const quality = Math.max(0, Math.floor(Number(item.quality) || 0));
+      const enhanceLevel = Math.max(0, Math.floor(Number(item.enhanceLevel) || 0));
+      const starLevel = Math.max(0, Math.floor(Number(item.starLevel) || 0));
+      const tradable = Boolean(item.tradable);
+      const disabledReason = String(item.disabledReason || '');
+
+      const aggKey =
+        kind === 'EQUIP'
+          ? `EQUIP:${itemId > 0 ? `id:${itemId}` : `name:${name}`}:s${starLevel}:e${enhanceLevel}:q${quality}:t${tradable ? '1' : '0'}:${disabledReason}`
+          : `BAG:${itemId > 0 ? `id:${itemId}` : `name:${normalizedCategory}:${name}`}:${tradable ? '1' : '0'}`;
+
+      let bucket = bucketMap.get(aggKey);
+      if (!bucket) {
+        bucket = {
+          aggKey,
+          name,
+          shortName: tierMeta.shortName,
+          category: normalizedCategory,
+          normalizedCategory,
+          categoryLabel: item.categoryLabel || ITEM_CATEGORY_LABEL_MAP[normalizedCategory],
+          subKind: tierMeta.subKind,
+          subKindLabel: tierMeta.subKindLabel,
+          tierLevel: tierMeta.tierLevel,
+          subTierLevel: tierMeta.subTierLevel,
+          isPiece: tierMeta.isPiece,
+          hasTier: tierMeta.hasTier,
+          tierBadge: tierMeta.tierBadge,
+          highValue: tierMeta.highValue,
+          kind,
+          itemId,
+          reqLevel,
+          gemLevel,
+          quality,
+          enhanceLevel,
+          starLevel,
+          subtitle: String(item.subtitle || ''),
+          tradable,
+          disabledReason,
+          totalCount: 0,
+          slotCount: 0,
+          tradableUids: [],
+          _uidSet: new Set(),
+          checkedSlotCount: 0,
+          checkedUnitCount: 0,
+          _accountMap: new Map(),
+        };
+        bucketMap.set(aggKey, bucket);
+      }
+
+      bucket.totalCount += count;
+      bucket.slotCount += 1;
+
+      if (tradable && item.uid && !bucket._uidSet.has(item.uid)) {
+        bucket._uidSet.add(item.uid);
+        bucket.tradableUids.push(item.uid);
+        if (uidSet.has(item.uid)) {
+          bucket.checkedSlotCount += 1;
+          bucket.checkedUnitCount += count;
+        }
+      }
+
+      let accEntry = bucket._accountMap.get(acc.accountId);
+      if (!accEntry) {
+        accEntry = {
+          accountId: acc.accountId,
+          label: accLabel,
+          roleName: accRoleName,
+          slotCount: 0,
+          count: 0,
+        };
+        bucket._accountMap.set(acc.accountId, accEntry);
+      }
+      accEntry.slotCount += 1;
+      accEntry.count += count;
+    }
+  }
+
+  const aggregated = [];
+  for (const bucket of bucketMap.values()) {
+    const accountBreakdown = [...bucket._accountMap.values()].sort((a, b) => {
+      if (a.count !== b.count) return b.count - a.count;
+      return b.slotCount - a.slotCount;
+    });
+    const checked = Boolean(
+      bucket.tradable &&
+        bucket.tradableUids.length > 0 &&
+        bucket.checkedSlotCount === bucket.tradableUids.length,
+    );
+    const indeterminate = Boolean(
+      bucket.tradable &&
+        bucket.checkedSlotCount > 0 &&
+        bucket.checkedSlotCount < bucket.tradableUids.length,
+    );
+
+    aggregated.push({
+      aggKey: bucket.aggKey,
+      name: bucket.name,
+      shortName: bucket.shortName,
+      category: bucket.category,
+      normalizedCategory: bucket.normalizedCategory,
+      categoryLabel: bucket.categoryLabel,
+      subKind: bucket.subKind,
+      subKindLabel: bucket.subKindLabel,
+      tierLevel: bucket.tierLevel,
+      subTierLevel: bucket.subTierLevel,
+      isPiece: bucket.isPiece,
+      hasTier: bucket.hasTier,
+      tierBadge: bucket.tierBadge,
+      highValue: bucket.highValue,
+      kind: bucket.kind,
+      itemId: bucket.itemId,
+      reqLevel: bucket.reqLevel,
+      gemLevel: bucket.gemLevel,
+      quality: bucket.quality,
+      enhanceLevel: bucket.enhanceLevel,
+      starLevel: bucket.starLevel,
+      subtitle: bucket.subtitle,
+      tradable: bucket.tradable,
+      disabledReason: bucket.disabledReason,
+      totalCount: bucket.totalCount,
+      slotCount: bucket.slotCount,
+      accountCount: accountBreakdown.length,
+      tradableUids: bucket.tradableUids,
+      checkedSlotCount: bucket.checkedSlotCount,
+      checkedUnitCount: bucket.checkedUnitCount,
+      checked,
+      indeterminate,
+      accountBreakdown,
+    });
+  }
+
+  aggregated.sort((a, b) => {
+    if (a.tradable !== b.tradable) return a.tradable ? -1 : 1;
+    const catDiff =
+      (CATEGORY_ORDER_MAP[a.normalizedCategory] ?? 99) -
+      (CATEGORY_ORDER_MAP[b.normalizedCategory] ?? 99);
+    if (catDiff !== 0) return catDiff;
+
+    if (a.normalizedCategory === 'material') {
+      const subDiff =
+        (SUB_KIND_ORDER_MAP[a.subKind] ?? 99) - (SUB_KIND_ORDER_MAP[b.subKind] ?? 99);
+      if (subDiff !== 0) return subDiff;
+      if (a.tierLevel !== b.tierLevel) return b.tierLevel - a.tierLevel;
+    } else if (a.normalizedCategory === 'gem') {
+      if (a.tierLevel !== b.tierLevel) return b.tierLevel - a.tierLevel;
+      const subDiff =
+        (SUB_KIND_ORDER_MAP[a.subKind] ?? 99) - (SUB_KIND_ORDER_MAP[b.subKind] ?? 99);
+      if (subDiff !== 0) return subDiff;
+      if (a.subTierLevel !== b.subTierLevel) return b.subTierLevel - a.subTierLevel;
+    } else if (a.normalizedCategory === 'fragment' || a.normalizedCategory === 'pet') {
+      const subDiff =
+        (SUB_KIND_ORDER_MAP[a.subKind] ?? 99) - (SUB_KIND_ORDER_MAP[b.subKind] ?? 99);
+      if (subDiff !== 0) return subDiff;
+      if (a.tierLevel !== b.tierLevel) return b.tierLevel - a.tierLevel;
+    }
+
+    if (a.starLevel !== b.starLevel) return b.starLevel - a.starLevel;
+    if (a.quality !== b.quality) return b.quality - a.quality;
+    if (a.reqLevel !== b.reqLevel) return b.reqLevel - a.reqLevel;
+    if (a.enhanceLevel !== b.enhanceLevel) return b.enhanceLevel - a.enhanceLevel;
+    if (a.totalCount !== b.totalCount) return b.totalCount - a.totalCount;
+    if (a.itemId !== b.itemId) return a.itemId - b.itemId;
+    return a.name.localeCompare(b.name, 'zh-CN');
+  });
+
+  return aggregated;
 }
 
 /**

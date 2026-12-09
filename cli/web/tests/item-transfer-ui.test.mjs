@@ -10,6 +10,7 @@ import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc';
 import { effectScope, nextTick, reactive, ref } from 'vue';
 import { fetchTransferItemsPreview, transferMatrixItems } from '../src/services/api.js';
 import {
+  buildAggregatedTransferItems,
   buildCategoryCounts,
   buildSubKindCounts,
   buildTierFilterCounts,
@@ -425,6 +426,38 @@ test('item-transfer.js 纯函数完整覆盖默认选品、分类检索、账号
     'acc_alt_1:BAG:9002',
   ]);
 
+  // 批量切换来源账号支持 autoSelectMode: 'highValue' 与 'none'
+  const bulkHighValue = setSourceAccountsSelection({
+    sourceAccounts: sources,
+    prevSourceIds: ['acc_alt_2'],
+    prevItemUids: ['acc_alt_2:BAG:9101'],
+    nextSourceIds: ['acc_alt_1', 'acc_alt_2'],
+    autoSelectMode: 'highValue',
+  });
+  assert.deepEqual(bulkHighValue.sourceIds, ['acc_alt_1', 'acc_alt_2']);
+  assert.deepEqual(bulkHighValue.itemUids, [
+    'acc_alt_2:BAG:9101', // 保留存量账号手动勾选
+    'acc_alt_1:BAG:9002', // 新增 acc_alt_1 仅自动带入高价值红晶石(5级)，不带棉布碎片
+  ]);
+
+  const toggleHighValueOn = toggleSourceAccountSelection({
+    sourceAccounts: sources,
+    selectedSourceIds: ['acc_alt_2'],
+    selectedItemUids: [],
+    accountId: 'acc_alt_1',
+    autoSelectMode: 'highValue',
+  });
+  assert.deepEqual(toggleHighValueOn.itemUids, ['acc_alt_1:BAG:9002']);
+
+  const toggleNoneOn = toggleSourceAccountSelection({
+    sourceAccounts: sources,
+    selectedSourceIds: ['acc_alt_2'],
+    selectedItemUids: [],
+    accountId: 'acc_alt_1',
+    autoSelectMode: 'none',
+  });
+  assert.deepEqual(toggleNoneOn.itemUids, []);
+
   // 手动刷新背包：保留依然存在的账号与可交易 uid，自动清理已消失或变不可交易的项
   const refreshedSources = [
     {
@@ -591,8 +624,10 @@ test('ItemTransferModal 打开初始化推荐选品、防 ACCOUNTS_SNAPSHOT 重�
     'Inbox',
     'Info',
     'Layers',
+    'LayoutGrid',
     'Loader2',
     'Lock',
+    'Minus',
     'Package',
     'RefreshCw',
     'RotateCcw',
@@ -730,14 +765,19 @@ test('ItemTransferModal 打开初始化推荐选品、防 ACCOUNTS_SNAPSHOT 重�
   });
 
   try {
-    // 1. 打开弹窗 -> 仅请求一次预览，自动选中默认主号、defaultSelected 小号及非消耗品推荐物品
+    // 1. 打开弹窗 -> 仅请求一次预览，默认进入聚合清单视图并按「高价值精选」初始化勾选（仅选中 5级红晶石 9002，排除棉布碎片与大还丹）
     open.value = true;
     await nextTick();
     await new Promise((r) => setTimeout(r, 0));
 
     assert.deepEqual(previewCalls, ['acc_main']);
     assert.equal(bindings.mainAccountId.value, 'acc_main');
+    assert.equal(bindings.viewMode.value, 'aggregated');
     assert.deepEqual(bindings.selectedSourceIds.value, ['acc_alt_1']);
+    assert.deepEqual(bindings.selectedItemUids.value, ['acc_alt_1:BAG:9002']);
+
+    // 点击「全选非消耗品」可一键扩展勾选至全部 defaultChecked 物品（含棉布碎片 9001）
+    bindings.applyRecommendedSelection();
     assert.deepEqual(bindings.selectedItemUids.value, ['acc_alt_1:BAG:9001', 'acc_alt_1:BAG:9002']);
 
     // 2. 用户手动加选大还丹(9003)，期间收到多次 WS ACCOUNTS_SNAPSHOT 替换 accounts 引用 -> 严禁重置勾选或重复请求
@@ -800,22 +840,22 @@ test('ItemTransferModal 打开初始化推荐选品、防 ACCOUNTS_SNAPSHOT 重�
     assert.equal(bindings.resultMeta.value.pendingClaimSlots, 1);
     assert.equal(bindings.resultMeta.value.hasClaimNotice, true);
 
-    // 5. 点击「继续归集其余物品」 -> 清空结果视图并重新拉取最新预览
+    // 5. 点击「继续归集其余物品」 -> 清空结果视图并按高价值精选重新初始化（版本 2 已无 9002，故为空）
     bindings.handleContinueTransfer();
     await nextTick();
     await new Promise((r) => setTimeout(r, 0));
     assert.equal(bindings.transferResult.value, null);
     assert.equal(previewCalls.length, 3);
-    assert.deepEqual(bindings.selectedItemUids.value, ['acc_alt_1:BAG:9001']);
+    assert.deepEqual(bindings.selectedItemUids.value, []);
 
-    // 6. 主动切换目标接收账号 -> 触发新账号预览并按新默认策略重置勾选
+    // 6. 主动切换目标接收账号 -> 触发新账号预览并按高价值精选策略重置勾选
     previewVersion = 1;
     bindings.mainAccountId.value = 'acc_alt_2';
     await nextTick();
     await new Promise((r) => setTimeout(r, 0));
     assert.equal(previewCalls.length, 4);
     assert.equal(previewCalls[3], 'acc_alt_2');
-    assert.deepEqual(bindings.selectedItemUids.value, ['acc_alt_1:BAG:9001', 'acc_alt_1:BAG:9002']);
+    assert.deepEqual(bindings.selectedItemUids.value, ['acc_alt_1:BAG:9002']);
     assert.equal(bindings.canExecute.value, true);
 
     // 7. 切换目标接收账号时若预览请求失败 -> 立即清空旧账号预览与勾选，严禁带着旧选品可点击提交
@@ -836,26 +876,26 @@ test('ItemTransferModal 打开初始化推荐选品、防 ACCOUNTS_SNAPSHOT 重�
     const resolveSlow = pendingSlowResolve;
     assert.equal(typeof resolveSlow, 'function');
 
-    previewVersion = 2;
+    previewVersion = 1;
     bindings.mainAccountId.value = 'acc_main';
     await nextTick();
     await new Promise((r) => setTimeout(r, 0));
     assert.equal(bindings.preview.value.mainAccountId, 'acc_main');
-    assert.deepEqual(bindings.selectedItemUids.value, ['acc_alt_1:BAG:9001']);
+    assert.deepEqual(bindings.selectedItemUids.value, ['acc_alt_1:BAG:9002']);
 
     resolveSlow();
     await nextTick();
     await new Promise((r) => setTimeout(r, 0));
     assert.equal(bindings.preview.value.mainAccountId, 'acc_main', '滞后返回的旧预览响应不得覆盖当前目标账号');
-    assert.deepEqual(bindings.selectedItemUids.value, ['acc_alt_1:BAG:9001']);
+    assert.deepEqual(bindings.selectedItemUids.value, ['acc_alt_1:BAG:9002']);
   } finally {
     scope.stop();
   }
 });
 
 /**
- * 构造包含棉布/秘银/万灵石/宝石/冥晶石/秘籍/装备/消耗品的多小号分级预览数据。
- * @returns {object} 分级筛选测试用预览响应
+ * 构造包含棉布/秘银/宝石操作道具/万灵石/宝石/冥晶石/秘籍/装备/消耗品及跨账号同名物品的多小号预览数据。
+ * @returns {object} 分级筛选与聚合清单测试用预览响应
  */
 function createTieredMockPreview() {
   const base = createMockPreview();
@@ -876,8 +916,8 @@ function createTieredMockPreview() {
         roleName: '虚竹',
         roleLevel: 65,
         roleSect: 1,
-        tradableSlotCount: 11,
-        tradableUnitCount: 82,
+        tradableSlotCount: 13,
+        tradableUnitCount: 89,
         lockedSlotCount: 1,
         boundFilteredCount: 4,
         items: [
@@ -961,6 +1001,34 @@ function createTieredMockPreview() {
             category: 'material',
             categoryLabel: '打造材料',
             count: 6,
+            reqLevel: 1,
+            tradable: true,
+            defaultChecked: true,
+          },
+          {
+            uid: 'acc_alt_1:BAG:107',
+            accountId: 'acc_alt_1',
+            kind: 'BAG',
+            id: '107',
+            itemId: 5061,
+            name: '低级宝石摘除符',
+            category: 'material',
+            categoryLabel: '打造材料',
+            count: 4,
+            reqLevel: 1,
+            tradable: true,
+            defaultChecked: true,
+          },
+          {
+            uid: 'acc_alt_1:BAG:108',
+            accountId: 'acc_alt_1',
+            kind: 'BAG',
+            id: '108',
+            itemId: 5069,
+            name: '金刚锉',
+            category: 'material',
+            categoryLabel: '打造材料',
+            count: 3,
             reqLevel: 1,
             tradable: true,
             defaultChecked: true,
@@ -1068,11 +1136,39 @@ function createTieredMockPreview() {
         roleName: '段誉',
         roleLevel: 70,
         roleSect: 7,
-        tradableSlotCount: 3,
-        tradableUnitCount: 22,
+        tradableSlotCount: 5,
+        tradableUnitCount: 31,
         lockedSlotCount: 0,
         boundFilteredCount: 0,
         items: [
+          {
+            uid: 'acc_alt_2:BAG:500',
+            accountId: 'acc_alt_2',
+            kind: 'BAG',
+            id: '500',
+            itemId: 5011,
+            name: '4级棉布',
+            category: 'material',
+            categoryLabel: '打造材料',
+            count: 5,
+            reqLevel: 1,
+            tradable: true,
+            defaultChecked: true,
+          },
+          {
+            uid: 'acc_alt_2:BAG:504',
+            accountId: 'acc_alt_2',
+            kind: 'BAG',
+            id: '504',
+            itemId: 4100,
+            name: '红晶石(5级)',
+            category: 'gem',
+            categoryLabel: '宝石',
+            count: 4,
+            gemLevel: 5,
+            tradable: true,
+            defaultChecked: true,
+          },
           {
             uid: 'acc_alt_2:BAG:501',
             accountId: 'acc_alt_2',
@@ -1122,8 +1218,8 @@ function createTieredMockPreview() {
   };
 }
 
-test('resolveItemTierMeta 精准解析棉布/秘银/万灵石/宝石/冥晶石/秘籍残页并优先复用后端字段', () => {
-  // 棉布系列（碎片 / 1级 / 4级）
+test('resolveItemTierMeta 精准解析细分子类与新版高价值精选规则（2级+宝石/宝石道具/2级+棉布秘银）', () => {
+  // 棉布系列（碎片 / 1级 -> false；2级 / 4级 -> true）
   assert.deepEqual(resolveItemTierMeta({ name: '棉布碎片', category: 'material' }), {
     shortName: '棉布',
     subKind: 'cotton',
@@ -1144,6 +1240,17 @@ test('resolveItemTierMeta 精准解析棉布/秘银/万灵石/宝石/冥晶石/�
     isPiece: false,
     hasTier: true,
     tierBadge: '1级',
+    highValue: false,
+  });
+  assert.deepEqual(resolveItemTierMeta({ name: '2级棉布', category: 'material' }), {
+    shortName: '棉布',
+    subKind: 'cotton',
+    subKindLabel: '棉布',
+    tierLevel: 2,
+    subTierLevel: 0,
+    isPiece: false,
+    hasTier: true,
+    tierBadge: '2级',
     highValue: true,
   });
   assert.deepEqual(resolveItemTierMeta({ name: '4级棉布', category: 'material' }), {
@@ -1158,27 +1265,66 @@ test('resolveItemTierMeta 精准解析棉布/秘银/万灵石/宝石/冥晶石/�
     highValue: true,
   });
 
-  // 秘银与万灵石
+  // 秘银与精铁（秘银 2级+ 为 true，碎片/1级秘银与全部精铁为 false）
+  assert.equal(resolveItemTierMeta({ name: '秘银碎片', category: 'material' }).highValue, false);
+  assert.equal(resolveItemTierMeta({ name: '1级秘银', category: 'material' }).highValue, false);
   const mithril3 = resolveItemTierMeta({ name: '3级秘银', category: 'material' });
   assert.equal(mithril3.subKind, 'mithril');
   assert.equal(mithril3.shortName, '秘银');
   assert.equal(mithril3.tierLevel, 3);
   assert.equal(mithril3.tierBadge, '3级');
   assert.equal(mithril3.highValue, true);
+  assert.equal(resolveItemTierMeta({ name: '3级精铁', category: 'material' }).highValue, false);
 
-  const wanling2 = resolveItemTierMeta({ name: '万灵石2级', category: 'material' });
-  assert.equal(wanling2.subKind, 'wanling');
-  assert.equal(wanling2.tierLevel, 2);
-  assert.equal(wanling2.highValue, false);
+  // 宝石操作道具（gem_charm 全部为 highValue: true，低/中/高级前缀自动提纯）
+  const gemRemove = resolveItemTierMeta({ name: '低级宝石摘除符', category: 'material' });
+  assert.equal(gemRemove.subKind, 'gem_charm');
+  assert.equal(gemRemove.subKindLabel, '宝石道具');
+  assert.equal(gemRemove.tierBadge, '低级');
+  assert.equal(gemRemove.shortName, '宝石摘除符');
+  assert.equal(gemRemove.highValue, true);
 
-  const wanling3 = resolveItemTierMeta({ name: '万灵石3级', category: 'material' });
-  assert.equal(wanling3.subKind, 'wanling');
-  assert.equal(wanling3.shortName, '万灵石');
-  assert.equal(wanling3.tierLevel, 3);
-  assert.equal(wanling3.tierBadge, '3级');
-  assert.equal(wanling3.highValue, true);
+  const gemEmbed = resolveItemTierMeta({ name: '低级宝石镶嵌符', category: 'material' });
+  assert.equal(gemEmbed.subKind, 'gem_charm');
+  assert.equal(gemEmbed.tierBadge, '低级');
+  assert.equal(gemEmbed.shortName, '宝石镶嵌符');
+  assert.equal(gemEmbed.highValue, true);
 
-  // 宝石系列（1级冥石 / 2级纯净 / 3·2级冥晶石 / 5级红晶石 / 9级宝石）
+  const gemSynth = resolveItemTierMeta({ name: '高级宝石合成符', category: 'material' });
+  assert.equal(gemSynth.subKind, 'gem_charm');
+  assert.equal(gemSynth.highValue, true);
+
+  const fileTool = resolveItemTierMeta({ name: '金刚锉', category: 'material' });
+  assert.equal(fileTool.subKind, 'gem_charm');
+  assert.equal(fileTool.shortName, '金刚锉');
+  assert.equal(fileTool.tierBadge, '');
+  assert.equal(fileTool.highValue, true);
+
+  const sandTool = resolveItemTierMeta({ name: '金刚砂', category: 'material' });
+  assert.equal(sandTool.subKind, 'gem_charm');
+  assert.equal(sandTool.highValue, true);
+
+  // 万灵石 1~5 级全部为 highValue: false
+  for (let lv = 1; lv <= 5; lv += 1) {
+    const wl = resolveItemTierMeta({ name: `万灵石${lv}级`, category: 'material' });
+    assert.equal(wl.subKind, 'wanling');
+    assert.equal(wl.tierLevel, lv);
+    assert.equal(wl.highValue, false, `万灵石${lv}级不应属于高价值`);
+  }
+
+  // 强化·进阶（enhance_charm）全部为 highValue: false
+  const lowEssence = resolveItemTierMeta({ name: '低级强化精华', category: 'material' });
+  assert.equal(lowEssence.subKind, 'enhance_charm');
+  assert.equal(lowEssence.subKindLabel, '强化·进阶');
+  assert.equal(lowEssence.highValue, false);
+
+  const dishaEssence = resolveItemTierMeta({ name: '地煞强化精华', category: 'material' });
+  assert.equal(dishaEssence.subKind, 'enhance_charm');
+  assert.equal(dishaEssence.tierBadge, '地煞');
+  assert.equal(dishaEssence.shortName, '强化精华');
+  assert.equal(dishaEssence.highValue, false);
+
+  // 宝石系列（1级为 false；2级及以上普通/纯净/冥石/冥晶石全为 true；不可交易强制为 false）
   const mingshi1 = resolveItemTierMeta({ name: '黄冥石(1级)', category: 'gem' });
   assert.equal(mingshi1.subKind, 'mingshi');
   assert.equal(mingshi1.shortName, '黄冥石');
@@ -1190,7 +1336,7 @@ test('resolveItemTierMeta 精准解析棉布/秘银/万灵石/宝石/冥晶石/�
   assert.equal(pure2.subKind, 'pure_gem');
   assert.equal(pure2.shortName, '纯净黄玉');
   assert.equal(pure2.tierLevel, 2);
-  assert.equal(pure2.highValue, false);
+  assert.equal(pure2.highValue, true);
 
   const dualMingjing = resolveItemTierMeta({
     name: '蓝冥晶石(3级·2级)',
@@ -1211,18 +1357,45 @@ test('resolveItemTierMeta 精准解析棉布/秘银/万灵石/宝石/冥晶石/�
   assert.equal(gem9.tierBadge, '9级');
   assert.equal(gem9.highValue, true);
 
-  // 秘籍与心法碎片
+  const untradableGem = resolveItemTierMeta({
+    name: '红宝石(5级)',
+    category: 'gem',
+    gemLevel: 5,
+    tradable: false,
+  });
+  assert.equal(untradableGem.highValue, false);
+
+  // 秘籍/心法碎片/门派残页/珍兽/未绑装备/消耗品全部为 highValue: false
   const skillFrag = resolveItemTierMeta({ name: '心法碎片：九阳天书', category: 'fragment' });
   assert.equal(skillFrag.subKind, 'skill_frag');
   assert.equal(skillFrag.tierBadge, '心法');
   assert.equal(skillFrag.shortName, '九阳天书');
-  assert.equal(skillFrag.highValue, true);
+  assert.equal(skillFrag.highValue, false);
 
   const manual = resolveItemTierMeta({ name: '秘籍：九阳天书', category: 'fragment' });
   assert.equal(manual.subKind, 'manual');
   assert.equal(manual.tierBadge, '秘籍');
   assert.equal(manual.shortName, '九阳天书');
-  assert.equal(manual.highValue, true);
+  assert.equal(manual.highValue, false);
+
+  const sectPage = resolveItemTierMeta({ name: '峨眉技能秘籍残页', category: 'fragment' });
+  assert.equal(sectPage.subKind, 'sect_page');
+  assert.equal(sectPage.highValue, false);
+
+  assert.equal(resolveItemTierMeta({ name: '珍兽技能书·猛击', category: 'pet' }).highValue, false);
+  assert.equal(
+    resolveItemTierMeta({
+      name: '燕侯玉佩',
+      category: 'equip',
+      reqLevel: 60,
+      starLevel: 6,
+      enhanceLevel: 2,
+      quality: 4,
+      tradable: true,
+    }).highValue,
+    false,
+  );
+  assert.equal(resolveItemTierMeta({ name: '大还丹', category: 'consumable' }).highValue, false);
 
   // 通用材料等级兜底边界：>=10 级打造图保留 tierBadge 与 shortName，但 hasTier 必须为 false，不误命中等级筛选
   const blueprintPre = resolveItemTierMeta({ name: '40级打造图', category: 'material' });
@@ -1267,36 +1440,40 @@ test('resolveItemTierMeta 精准解析棉布/秘银/万灵石/宝石/冥晶石/�
   assert.equal(backendProvided.highValue, false);
 });
 
-test('二维筛选计数与分组过滤：subKind × tierFilter 精准联动且不误伤装备等级', () => {
+test('二维筛选计数与分组过滤：subKind × tierFilter 精准联动、gem_charm 拆分及新版高价值精选', () => {
   const preview = createTieredMockPreview();
   const sources = preview.sourceAccounts;
   const selectedIds = ['acc_alt_1', 'acc_alt_2'];
 
-  // 打造材料下细分子类计数（无精铁时不显示精铁胶囊）
+  // 打造材料下细分子类计数（gem_charm 与 enhance_charm 清晰分离，无精铁时不显示精铁胶囊）
   const matSubKinds = buildSubKindCounts(sources, selectedIds, 'material');
   const matByKey = Object.fromEntries(matSubKinds.map((entry) => [entry.key, entry]));
-  assert.equal(matByKey.all.slotCount, 6);
-  assert.equal(matByKey.cotton.slotCount, 3);
+  assert.equal(matByKey.all.slotCount, 9);
+  assert.equal(matByKey.cotton.slotCount, 4);
   assert.equal(matByKey.mithril.slotCount, 1);
+  assert.equal(matByKey.gem_charm.slotCount, 2);
+  assert.equal(matByKey.gem_charm.label, '宝石道具');
   assert.equal(matByKey.wanling.slotCount, 1);
   assert.equal(matByKey.enhance_charm.slotCount, 1);
+  assert.equal(matByKey.enhance_charm.label, '强化·进阶');
   assert.equal(matByKey.iron, undefined);
 
-  // 棉布子类下的等级筛选统计（含碎片与 >=2级）
+  // 棉布子类下的等级筛选统计（含碎片与 >=2级，跨两个小号）
   const cottonTiers = buildTierFilterCounts(sources, selectedIds, 'material', 'cotton');
   const cottonTierMap = Object.fromEntries(cottonTiers.map((entry) => [entry.key, entry]));
-  assert.equal(cottonTierMap.all.slotCount, 3);
+  assert.equal(cottonTierMap.all.slotCount, 4);
   assert.equal(cottonTierMap.piece.slotCount, 1);
   assert.equal(cottonTierMap.lv1.slotCount, 1);
-  assert.equal(cottonTierMap.lv4.slotCount, 1);
-  assert.equal(cottonTierMap.gte2.slotCount, 1);
-  assert.equal(cottonTierMap.gte4.slotCount, 1);
+  assert.equal(cottonTierMap.lv4.slotCount, 2);
+  assert.equal(cottonTierMap.gte2.slotCount, 2);
+  assert.equal(cottonTierMap.gte4.slotCount, 2);
 
-  // 无等级子类（符咒·精华）与装备分类不展示等级胶囊条
+  // 无等级子类（宝石道具 / 强化·进阶）与装备分类不展示等级胶囊条
+  assert.deepEqual(buildTierFilterCounts(sources, selectedIds, 'material', 'gem_charm'), []);
   assert.deepEqual(buildTierFilterCounts(sources, selectedIds, 'material', 'enhance_charm'), []);
   assert.deepEqual(buildTierFilterCounts(sources, selectedIds, 'equip', 'all'), []);
 
-  // cotton + gte2 仅命中 4级棉布
+  // cotton + gte2 命中双小号的 4级棉布
   const cottonGte2Groups = filterSelectedAccountGroups({
     sourceAccounts: sources,
     selectedSourceIds: selectedIds,
@@ -1306,8 +1483,8 @@ test('二维筛选计数与分组过滤：subKind × tierFilter 精准联动且�
     tierFilter: 'gte2',
   });
   assert.deepEqual(
-    cottonGte2Groups[0].visibleItems.map((it) => it.name),
-    ['4级棉布'],
+    cottonGte2Groups.flatMap((g) => g.visibleItems.map((it) => it.uid)),
+    ['acc_alt_1:BAG:101', 'acc_alt_2:BAG:500'],
   );
   assert.equal(cottonGte2Groups[0].visibleItems[0].tierBadge, '4级');
   assert.equal(cottonGte2Groups[0].visibleItems[0].shortName, '棉布');
@@ -1326,7 +1503,7 @@ test('二维筛选计数与分组过滤：subKind × tierFilter 精准联动且�
     ['棉布碎片'],
   );
 
-  // gem + gte3 精准命中 5级红晶石与 3·2级蓝冥晶石
+  // gem + gte3 精准命中 5级红晶石（2号）与 3·2级蓝冥晶石
   const gemGte3Groups = filterSelectedAccountGroups({
     sourceAccounts: sources,
     selectedSourceIds: selectedIds,
@@ -1351,28 +1528,203 @@ test('二维筛选计数与分组过滤：subKind × tierFilter 精准联动且�
   });
   assert.deepEqual(
     allLv5Groups.flatMap((g) => g.visibleItems.map((it) => it.name)),
-    ['红晶石(5级)'],
+    ['红晶石(5级)', '红晶石(5级)'],
   );
 
-  // 高价值精选仅包含高价值且可交易项，自动排除碎片、<=2级宝石、消耗品与锁定装备
+  // 新版高价值精选仅包含：2级+棉布/秘银、宝石操作道具、2级+宝石；严格排除 1级棉布、碎片、万灵石、强化精华、1级宝石、秘籍残页、未绑装备与消耗品
   const highValueUids = pickHighValueItemUids(sources, selectedIds);
   assert.deepEqual(highValueUids, [
     'acc_alt_1:BAG:101', // 4级棉布
-    'acc_alt_1:BAG:102', // 1级棉布
     'acc_alt_1:BAG:104', // 3级秘银
-    'acc_alt_1:BAG:105', // 万灵石3级
-    'acc_alt_1:BAG:106', // 地煞强化精华
+    'acc_alt_1:BAG:107', // 低级宝石摘除符
+    'acc_alt_1:BAG:108', // 金刚锉
     'acc_alt_1:BAG:201', // 红晶石(5级)
     'acc_alt_1:BAG:202', // 蓝冥晶石(3级·2级)
-    'acc_alt_1:BAG:301', // 心法碎片：九阳天书
-    'acc_alt_2:BAG:502', // 秘籍：九阳天书
-    'acc_alt_2:EQUIP:503', // 燕侯玉佩(6星+2)
+    'acc_alt_1:BAG:203', // 纯净黄玉(2级)
+    'acc_alt_2:BAG:500', // 4级棉布（小号2）
+    'acc_alt_2:BAG:504', // 红晶石(5级)（小号2）
   ]);
 
   // 关键字支持搜索 shortName / subKindLabel / tierBadge
-  assert.equal(matchesItemFilter(sources[0].items[7], 'all', '3·2级'), true);
-  assert.equal(matchesItemFilter(sources[0].items[7], 'all', '冥晶石'), true);
-  assert.equal(matchesItemFilter(sources[0].items[10], 'all', '绝学碎片'), true);
+  assert.equal(matchesItemFilter(sources[0].items[9], 'all', '3·2级'), true);
+  assert.equal(matchesItemFilter(sources[0].items[9], 'all', '冥晶石'), true);
+  assert.equal(matchesItemFilter(sources[0].items[6], 'all', '宝石道具'), true);
+  assert.equal(matchesItemFilter(sources[0].items[12], 'all', '绝学碎片'), true);
+});
+
+test('buildAggregatedTransferItems 跨账号同名物品合并总数量、半选态与后端一致排序', () => {
+  const preview = createTieredMockPreview();
+  // 在 acc_alt_1 增加第二格 4级棉布（测试同号多格合并）与同配置/不同配置装备
+  const sources = structuredClone(preview.sourceAccounts);
+  sources[0].items.push({
+    uid: 'acc_alt_1:BAG:199',
+    accountId: 'acc_alt_1',
+    kind: 'BAG',
+    id: '199',
+    itemId: 5011,
+    name: '4级棉布',
+    category: 'material',
+    categoryLabel: '打造材料',
+    count: 3,
+    reqLevel: 1,
+    tradable: true,
+    defaultChecked: true,
+  });
+
+  // 4级棉布仅选中 acc_alt_1:BAG:101（3格中选1格 -> 半选）；红晶石(5级)全选 2 格 -> 全选
+  const aggregated = buildAggregatedTransferItems({
+    sourceAccounts: sources,
+    selectedSourceIds: ['acc_alt_1', 'acc_alt_2'],
+    selectedItemUids: ['acc_alt_1:BAG:101', 'acc_alt_1:BAG:201', 'acc_alt_2:BAG:504'],
+  });
+
+  const byKey = new Map(aggregated.map((item) => [item.aggKey, item]));
+
+  // 4级棉布跨 2 个账号 3 格合并：小号1 (2+3=5) + 小号2 (5) = 总数 10
+  const cotton4 = byKey.get('BAG:id:5011:1');
+  assert.ok(cotton4);
+  assert.equal(cotton4.totalCount, 10);
+  assert.equal(cotton4.slotCount, 3);
+  assert.equal(cotton4.accountCount, 2);
+  assert.deepEqual(cotton4.tradableUids, ['acc_alt_1:BAG:101', 'acc_alt_1:BAG:199', 'acc_alt_2:BAG:500']);
+  assert.equal(cotton4.checkedSlotCount, 1);
+  assert.equal(cotton4.checkedUnitCount, 2);
+  assert.equal(cotton4.checked, false);
+  assert.equal(cotton4.indeterminate, true);
+  assert.equal(cotton4.highValue, true);
+  assert.equal(cotton4.accountBreakdown.length, 2);
+  assert.equal(cotton4.accountBreakdown[0].count, 5);
+  assert.equal(cotton4.accountBreakdown[1].count, 5);
+
+  // 红晶石(5级)跨 2 个账号合并：小号2 (4) 排在小号1 (2) 之前（按持有数量降序）
+  const ruby5 = byKey.get('BAG:id:4100:1');
+  assert.ok(ruby5);
+  assert.equal(ruby5.totalCount, 6);
+  assert.equal(ruby5.slotCount, 2);
+  assert.equal(ruby5.accountCount, 2);
+  assert.equal(ruby5.checked, true);
+  assert.equal(ruby5.indeterminate, false);
+  assert.equal(ruby5.checkedSlotCount, 2);
+  assert.equal(ruby5.checkedUnitCount, 6);
+  assert.deepEqual(
+    ruby5.accountBreakdown.map((e) => ({ accountId: e.accountId, count: e.count })),
+    [
+      { accountId: 'acc_alt_2', count: 4 },
+      { accountId: 'acc_alt_1', count: 2 },
+    ],
+  );
+
+  // 排序严格与后端一致：可交易优先，末尾才是锁定装备；材料内按 cotton(等级降序) -> mithril -> gem_charm -> wanling -> enhance_charm；宝石内按等级降序
+  const namesOrder = aggregated.map((it) => it.name);
+  assert.equal(namesOrder[0], '4级棉布');
+  assert.equal(namesOrder[1], '1级棉布');
+  assert.equal(namesOrder[2], '棉布碎片');
+  assert.equal(namesOrder[3], '3级秘银');
+  assert.ok(namesOrder.indexOf('低级宝石摘除符') < namesOrder.indexOf('万灵石3级'));
+  assert.ok(namesOrder.indexOf('万灵石3级') < namesOrder.indexOf('地煞强化精华'));
+  assert.ok(namesOrder.indexOf('地煞强化精华') < namesOrder.indexOf('红晶石(5级)'));
+  assert.ok(namesOrder.indexOf('红晶石(5级)') < namesOrder.indexOf('蓝冥晶石(3级·2级)'));
+  assert.ok(namesOrder.indexOf('蓝冥晶石(3级·2级)') < namesOrder.indexOf('纯净黄玉(2级)'));
+  assert.ok(namesOrder.indexOf('纯净黄玉(2级)') < namesOrder.indexOf('黄冥石(1级)'));
+  assert.ok(namesOrder.indexOf('秘籍：九阳天书') < namesOrder.indexOf('心法碎片：九阳天书'));
+  assert.ok(namesOrder.indexOf('大还丹') < namesOrder.indexOf('燕侯玉佩'));
+  assert.equal(namesOrder[namesOrder.length - 1], '霜影剑'); // 锁定不可交易排在最后
+
+  // 边界验证：无 itemId 的 BAG 物品按分类+名称兜底合并；EQUIP 仅在星级/强化/品质/可交易/原因全一致时合并
+  const edgeAgg = buildAggregatedTransferItems({
+    sourceAccounts: [
+      {
+        accountId: 'a1',
+        label: '号1',
+        roleName: '甲',
+        eligible: true,
+        items: [
+          {
+            uid: 'a1:BAG:1',
+            kind: 'BAG',
+            itemId: 0,
+            name: '神秘图纸',
+            category: 'other',
+            count: 2,
+            tradable: true,
+          },
+          {
+            uid: 'a1:EQUIP:10',
+            kind: 'EQUIP',
+            itemId: 88099,
+            name: '玄铁护腕',
+            category: 'equip',
+            count: 1,
+            reqLevel: 50,
+            starLevel: 5,
+            enhanceLevel: 1,
+            quality: 4,
+            tradable: true,
+          },
+          {
+            uid: 'a1:EQUIP:11',
+            kind: 'EQUIP',
+            itemId: 88099,
+            name: '玄铁护腕',
+            category: 'equip',
+            count: 1,
+            reqLevel: 50,
+            starLevel: 6,
+            enhanceLevel: 1,
+            quality: 4,
+            tradable: true,
+          },
+        ],
+      },
+      {
+        accountId: 'a2',
+        label: '号2',
+        roleName: '乙',
+        eligible: true,
+        items: [
+          {
+            uid: 'a2:BAG:2',
+            kind: 'BAG',
+            itemId: 0,
+            name: '神秘图纸',
+            category: 'other',
+            count: 3,
+            tradable: true,
+          },
+          {
+            uid: 'a2:EQUIP:20',
+            kind: 'EQUIP',
+            itemId: 88099,
+            name: '玄铁护腕',
+            category: 'equip',
+            count: 1,
+            reqLevel: 50,
+            starLevel: 5,
+            enhanceLevel: 1,
+            quality: 4,
+            tradable: true,
+          },
+        ],
+      },
+    ],
+    selectedSourceIds: ['a1', 'a2'],
+    selectedItemUids: ['a1:BAG:1'],
+  });
+
+  const edgeByKey = new Map(edgeAgg.map((it) => [it.aggKey, it]));
+  const noIdBag = edgeByKey.get('BAG:name:other:神秘图纸:1');
+  assert.ok(noIdBag);
+  assert.equal(noIdBag.totalCount, 5);
+  assert.equal(noIdBag.accountCount, 2);
+  assert.equal(noIdBag.indeterminate, true);
+
+  const eqStar5 = edgeByKey.get('EQUIP:id:88099:s5:e1:q4:t1:');
+  const eqStar6 = edgeByKey.get('EQUIP:id:88099:s6:e1:q4:t1:');
+  assert.ok(eqStar5 && eqStar6);
+  assert.equal(eqStar5.totalCount, 2);
+  assert.equal(eqStar5.accountCount, 2);
+  assert.equal(eqStar6.totalCount, 1);
+  assert.equal(eqStar6.accountCount, 1);
 });
 
 test('ItemTransferModal 组件交互：二维筛选联动重置、空分组折叠、批量减选与高价值精选及样式防挤压回归', async () => {
@@ -1409,8 +1761,10 @@ test('ItemTransferModal 组件交互：二维筛选联动重置、空分组折�
     'Inbox',
     'Info',
     'Layers',
+    'LayoutGrid',
     'Loader2',
     'Lock',
+    'Minus',
     'Package',
     'RefreshCw',
     'RotateCcw',
@@ -1495,9 +1849,95 @@ test('ItemTransferModal 组件交互：二维筛选联动重置、空分组折�
     await nextTick();
     await new Promise((r) => setTimeout(r, 0));
 
-    // 默认选中两个小号，无筛选时展示全部 2 个账号分组
+    // 默认进入「聚合清单」视图，且默认按新版「高价值精选」初始化勾选
+    assert.equal(bindings.viewMode.value, 'aggregated');
     assert.equal(bindings.displayedGroups.value.length, 2);
     assert.equal(bindings.hiddenEmptyGroupCount.value, 0);
+    assert.deepEqual(bindings.selectedItemUids.value, [
+      'acc_alt_1:BAG:101', // 4级棉布
+      'acc_alt_1:BAG:104', // 3级秘银
+      'acc_alt_1:BAG:107', // 低级宝石摘除符
+      'acc_alt_1:BAG:108', // 金刚锉
+      'acc_alt_1:BAG:201', // 红晶石(5级)
+      'acc_alt_1:BAG:202', // 蓝冥晶石(3级·2级)
+      'acc_alt_1:BAG:203', // 纯净黄玉(2级)
+      'acc_alt_2:BAG:500', // 4级棉布（小号2）
+      'acc_alt_2:BAG:504', // 红晶石(5级)（小号2）
+    ]);
+    assert.equal(bindings.resolveSlotTierTone({ subKind: 'gem_charm' }), 'charm');
+
+    // 聚合视图验证：4级棉布合并 2 个账号共 7 件、2 格，初始为全选态
+    const findAgg = (name) => bindings.aggregatedItems.value.find((it) => it.name === name);
+    const cotton4Agg = findAgg('4级棉布');
+    assert.ok(cotton4Agg);
+    assert.equal(cotton4Agg.totalCount, 7);
+    assert.equal(cotton4Agg.slotCount, 2);
+    assert.equal(cotton4Agg.accountCount, 2);
+    assert.equal(cotton4Agg.checked, true);
+    assert.equal(cotton4Agg.indeterminate, false);
+
+    // 点击已全选的聚合小格 -> 批量取消两个小号的 4级棉布
+    bindings.toggleAggregatedItem(cotton4Agg);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:101'), false);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_2:BAG:500'), false);
+    assert.equal(findAgg('4级棉布').checked, false);
+
+    // 手动只勾其中一个小号的 4级棉布 -> 聚合小格进入半选态，再次点击聚合小格应一键补全全选
+    bindings.toggleItem(bindings.preview.value.sourceAccounts[0].items[0]);
+    const cotton4Partial = findAgg('4级棉布');
+    assert.equal(cotton4Partial.checked, false);
+    assert.equal(cotton4Partial.indeterminate, true);
+    assert.equal(cotton4Partial.checkedSlotCount, 1);
+
+    bindings.toggleAggregatedItem(cotton4Partial);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:101'), true);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_2:BAG:500'), true);
+    assert.equal(findAgg('4级棉布').checked, true);
+    assert.equal(findAgg('4级棉布').indeterminate, false);
+
+    // 聚合视图头部总控复选框：全选可见全部聚合项 -> 再次点击全部取消 -> 恢复高价值精选
+    assert.equal(bindings.aggregatedSummary.value.indeterminate, true);
+    bindings.toggleAllAggregatedVisible();
+    assert.equal(bindings.aggregatedSummary.value.allChecked, true);
+    assert.equal(bindings.aggregatedSummary.value.indeterminate, false);
+    bindings.toggleAllAggregatedVisible();
+    assert.equal(bindings.selectedItemUids.value.length, 0);
+    assert.equal(bindings.aggregatedSummary.value.allChecked, false);
+    bindings.applyHighValueSelection();
+
+    // 切换至「按账号分组」视图 -> 底层勾选状态实时同步一致
+    bindings.viewMode.value = 'by_account';
+    await nextTick();
+    assert.equal(bindings.displayedGroups.value[0].visibleItems[0].checked, true);
+    assert.equal(bindings.displayedGroups.value[1].visibleItems[0].checked, true);
+
+    // 清空来源账号后使用「全选小号」与「全选可用」均按 highValue 策略自动带入
+    bindings.clearSourceAccounts();
+    assert.deepEqual(bindings.selectedSourceIds.value, []);
+    assert.deepEqual(bindings.selectedItemUids.value, []);
+    bindings.selectAllEligibleAlts();
+    assert.deepEqual(bindings.selectedSourceIds.value, ['acc_alt_1', 'acc_alt_2']);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:107'), true);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:105'), false);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_2:EQUIP:503'), false);
+
+    // 取消小号2后再重新勾回 -> 弹窗内增选账号必须按 highValue 策略带入（带入 500/504，不带入 501/502/503）
+    bindings.toggleSourceAccount(bindings.preview.value.sourceAccounts[1]);
+    assert.deepEqual(bindings.selectedSourceIds.value, ['acc_alt_1']);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_2:BAG:500'), false);
+    bindings.toggleSourceAccount(bindings.preview.value.sourceAccounts[1]);
+    assert.deepEqual(bindings.selectedSourceIds.value, ['acc_alt_1', 'acc_alt_2']);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_2:BAG:500'), true);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_2:BAG:504'), true);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_2:BAG:502'), false);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_2:EQUIP:503'), false);
+
+    // 点击「全选非消耗品」可一键扩展至全部非消耗可交易物品（含棉布碎片、万灵石、秘籍、未绑装备）
+    bindings.applyRecommendedSelection();
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:103'), true);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:105'), true);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_2:EQUIP:503'), true);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_2:BAG:501'), false);
 
     // 1. 筛出「打造材料 -> 棉布 -> 碎片」，此时小号2无棉布碎片，应自动折叠隐藏
     bindings.activeCategory.value = 'material';
@@ -1521,8 +1961,8 @@ test('ItemTransferModal 组件交互：二维筛选联动重置、空分组折�
     assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:103'), false);
     assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:101'), true);
 
-    // 3. 切换细分子类到无等级的 enhance_charm -> 自动重置 activeTierFilter 为 all
-    bindings.activeSubKind.value = 'enhance_charm';
+    // 3. 切换细分子类到无等级的 gem_charm -> 自动重置 activeTierFilter 为 all
+    bindings.activeSubKind.value = 'gem_charm';
     await nextTick();
     assert.equal(bindings.activeTierFilter.value, 'all');
 
@@ -1540,18 +1980,28 @@ test('ItemTransferModal 组件交互：二维筛选联动重置、空分组折�
     bindings.selectCurrentFilter();
     assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:204'), true);
 
-    // 6. 点击「高价值精选」 -> 精准仅保留高价值项，排除碎片、1~2级宝石与消耗品
+    // 6. 点击「高价值精选」 -> 精准仅保留新版高价值项（2级+宝石、宝石道具、2级+棉布秘银）
     bindings.applyHighValueSelection();
     assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:101'), true);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:104'), true);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:107'), true);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:108'), true);
     assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:201'), true);
     assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:202'), true);
-    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_2:EQUIP:503'), true);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:203'), true);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_2:BAG:500'), true);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_2:BAG:504'), true);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:102'), false);
     assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:103'), false);
-    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:203'), false);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:105'), false);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:106'), false);
     assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:204'), false);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:301'), false);
     assert.equal(bindings.selectedItemUids.value.includes('acc_alt_2:BAG:501'), false);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_2:BAG:502'), false);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_2:EQUIP:503'), false);
 
-    // 7. 回归：执行归集后点击「继续归集其余物品」必须重置筛选条件与账号折叠状态，避免列表因旧筛选留空
+    // 7. 回归：执行归集后点击「继续归集其余物品」必须重置筛选条件与账号折叠状态，并恢复高价值精选
     bindings.activeCategory.value = 'material';
     await nextTick();
     bindings.activeSubKind.value = 'cotton';
@@ -1575,8 +2025,10 @@ test('ItemTransferModal 组件交互：二维筛选联动重置、空分组折�
     assert.equal(bindings.searchKeyword.value, '');
     assert.deepEqual(bindings.collapsedAccountIds.value, []);
     assert.equal(bindings.displayedGroups.value.length, 2);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:101'), true);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:105'), false);
 
-    // 8. 回归：首次打开失败（preview === null）后点击「刷新背包」重试成功应自动恢复默认推荐勾选
+    // 8. 回归：首次打开失败（preview === null）后点击「刷新背包」重试成功应自动恢复默认高价值精选
     open.value = false;
     await nextTick();
     shouldFailPreview = true;
@@ -1584,6 +2036,7 @@ test('ItemTransferModal 组件交互：二维筛选联动重置、空分组折�
     await nextTick();
     await new Promise((r) => setTimeout(r, 0));
 
+    assert.equal(bindings.viewMode.value, 'aggregated');
     assert.equal(bindings.preview.value, null);
     assert.deepEqual(bindings.selectedSourceIds.value, []);
     assert.deepEqual(bindings.selectedItemUids.value, []);
@@ -1596,6 +2049,9 @@ test('ItemTransferModal 组件交互：二维筛选联动重置、空分组折�
     assert.ok(bindings.preview.value);
     assert.deepEqual(bindings.selectedSourceIds.value, ['acc_alt_1', 'acc_alt_2']);
     assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:101'), true);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:107'), true);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:203'), true);
+    assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:105'), false);
     assert.equal(bindings.selectedItemUids.value.includes('acc_alt_2:BAG:501'), false);
   } finally {
     scope.stop();
