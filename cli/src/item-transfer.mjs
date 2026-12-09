@@ -1316,6 +1316,146 @@ function sendMarketCommand(session, payload, timeoutMs = DEFAULT_COMMAND_TIMEOUT
 }
 
 /**
+ * 发送 ROLE_SYNC 并等待 ROLE_SYNC_RESPONSE，获取服务端权威的角色全量快照（含背包与装备）。
+ *
+ * @param {import('./account-session.mjs').AccountSession} session 目标账号会话
+ * @param {number} [timeoutMs=10000] 超时毫秒
+ * @returns {Promise<object>} 快照数据（ROLE_SYNC_RESPONSE.data）
+ */
+function requestRoleSnapshot(session, timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS) {
+  if (!isSessionOnlineWithRole(session)) {
+    return Promise.reject(new Error('账号未在线，无法读取背包实况'));
+  }
+  const roleId = Number(session.characterStore.role.id);
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      session.gameClient.off('packet', onPacket);
+      session.gameClient.off('stateChange', onStateChange);
+    };
+    const finish = (err, data) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (err) reject(err);
+      else resolve(data);
+    };
+    const onPacket = (packet) => {
+      if (!packet || packet.type !== 'ROLE_SYNC_RESPONSE') return;
+      const data = packet.data;
+      if (!packet.success) {
+        finish(new Error(packet.message || '读取背包实况失败'));
+      } else if (Number(data?.role?.id) !== roleId || !Array.isArray(data?.bagItems)) {
+        finish(new Error('背包实况快照不完整'));
+      } else {
+        finish(null, data);
+      }
+    };
+    const onStateChange = ({ connectionState }) => {
+      if (connectionState !== 'online') finish(new Error('账号连接已断开'));
+    };
+    const timer = setTimeout(() => finish(new Error('读取背包实况超时')), timeoutMs);
+    timer.unref?.();
+
+    session.gameClient.on('packet', onPacket);
+    session.gameClient.on('stateChange', onStateChange);
+    if (!session.gameClient.send('ROLE_SYNC', {})) {
+      finish(new Error('发送背包实况查询失败（连接不可用）'));
+    }
+  });
+}
+
+/**
+ * 生成按物品模板统计持有量时使用的键。
+ *
+ * @param {string} kind 资产类型（BAG / EQUIP）
+ * @param {number} itemId 物品或装备模板 ID
+ * @returns {string} 统计键，模板 ID 无效时返回空串
+ */
+function holdingKey(kind, itemId) {
+  const id = Number(itemId) || 0;
+  return id > 0 ? `${kind}:${id}` : '';
+}
+
+/**
+ * 按模板统计角色快照中的背包物品总数量与未穿戴装备件数（含绑定物品，因领取后可能变为绑定）。
+ *
+ * @param {object} snapshot ROLE_SYNC_RESPONSE.data
+ * @returns {Map<string, number>} 统计键 -> 持有数量
+ */
+function countRoleHoldings(snapshot) {
+  const counts = new Map();
+  const add = (key, n) => {
+    if (key && n > 0) counts.set(key, (counts.get(key) || 0) + n);
+  };
+  for (const bag of Array.isArray(snapshot?.bagItems) ? snapshot.bagItems : []) {
+    add(holdingKey('BAG', bag?.itemId ?? bag?.itemTmpl?.id), Math.floor(Number(bag?.count) || 0));
+  }
+  for (const eq of Array.isArray(snapshot?.equipments) ? snapshot.equipments : []) {
+    if (!eq || eq.isEquipped) continue;
+    add(holdingKey('EQUIP', eq.tmplId ?? eq.equipTmpl?.id), 1);
+  }
+  return counts;
+}
+
+/**
+ * 读取账号背包实况并按模板统计持有量（命中「角色存档已更新」时自动重连重试一次）。
+ *
+ * @param {import('./account-session.mjs').AccountSession} session 目标账号会话
+ * @param {number} commandTimeoutMs 指令超时毫秒
+ * @param {number} battleStopTimeoutMs 重连后停战等待超时毫秒
+ * @returns {Promise<Map<string, number>>} 统计键 -> 持有数量
+ */
+async function fetchRoleHoldings(session, commandTimeoutMs, battleStopTimeoutMs) {
+  try {
+    return countRoleHoldings(await requestRoleSnapshot(session, commandTimeoutMs));
+  } catch (err) {
+    if (!isStaleArchiveError(err)) throw err;
+    await reconnectSessionForFreshArchive(session, commandTimeoutMs, battleStopTimeoutMs);
+    return countRoleHoldings(await requestRoleSnapshot(session, commandTimeoutMs));
+  }
+}
+
+/**
+ * 用归集前后接收账号背包实况的模板数量差，逐项核验已成交物品是否真实到账。
+ * 只有背包里确实多出对应数量的条目才标记为 `claimed`；读取失败时标记 `unverified`，其余为 `pending_claim`。
+ *
+ * @param {Array<object>} okItems 已成交的物品结果列表（会被原地更新 claimStatus / reason）
+ * @param {Map<string, number>} before 归集前持有量
+ * @param {Map<string, number> | null} after 归集后持有量（读取失败为 null）
+ * @returns {number} 核验确认到账的格数
+ */
+function verifyItemArrival(okItems, before, after) {
+  let arrived = 0;
+  const remaining = new Map();
+  for (const item of okItems) {
+    if (!after) {
+      item.claimStatus = 'unverified';
+      item.reason = '无法读取接收账号背包，未能确认是否到账';
+      continue;
+    }
+    const key = holdingKey(item.kind, item.itemId);
+    if (key && !remaining.has(key)) {
+      remaining.set(key, Math.max(0, (after.get(key) || 0) - (before.get(key) || 0)));
+    }
+    const need = item.kind === 'EQUIP' ? 1 : item.transferredCount;
+    const left = key ? remaining.get(key) : 0;
+    if (need > 0 && left >= need) {
+      remaining.set(key, left - need);
+      item.claimStatus = 'claimed';
+      item.reason = '';
+      arrived += 1;
+    } else {
+      item.claimStatus = 'pending_claim';
+      item.reason = '已成交，但接收账号背包中未查到到账';
+    }
+  }
+  return arrived;
+}
+
+/**
  * 将商会 inventory 响应中的 assets 数组按 BAG 与 EQUIP 分别建立 ID 索引映射。
  *
  * @param {object} inventoryData MARKET_RESPONSE (inventory) 的 data 对象
@@ -1486,55 +1626,6 @@ function findCreatedItemListingId(listings, knownListingIds, { targetId, kind, i
   );
 
   return (exactMatch || candidates[0]).id;
-}
-
-/**
- * 将大号刚刚成功领取的商会待领记录精确匹配回对应的已成交物品条目，标记为 `claimed`。
- *
- * @param {object} claim 商会待领记录对象
- * @param {Array<object>} okItems 本次成交的物品结果列表
- */
-function markMatchedItemClaimed(claim, okItems) {
-  const pending = okItems.filter((item) => item.claimStatus === 'pending_claim');
-  if (pending.length === 0) return;
-
-  const assets = Array.isArray(claim?.assets) ? claim.assets : [];
-  const primary = assets[0];
-  if (!primary) {
-    pending[0].claimStatus = 'claimed';
-    return;
-  }
-
-  const assetKind = String(primary.kind || '').toUpperCase();
-  const assetId =
-    assetKind === 'BAG'
-      ? primary.bag?.id
-      : (primary.equip?.id ?? primary.equipment?.id ?? primary.id);
-  const assetItemId =
-    assetKind === 'BAG'
-      ? Number(primary.bag?.itemId ?? primary.display?.itemTmpl?.id ?? 0)
-      : Number(primary.equip?.tmplId ?? primary.equip?.equipTmpl?.id ?? primary.display?.equipTmpl?.id ?? 0);
-  const assetCount =
-    assetKind === 'BAG' ? Math.floor(Number(primary.bag?.count) || 0) : 1;
-  const assetName = getMarketAssetName(primary);
-
-  const matched =
-    (assetId != null &&
-      pending.find((it) => it.kind === assetKind && String(it.id) === String(assetId))) ||
-    (assetItemId > 0 &&
-      pending.find(
-        (it) =>
-          it.kind === assetKind &&
-          it.itemId === assetItemId &&
-          (assetCount <= 0 || it.transferredCount === assetCount),
-      )) ||
-    (assetItemId > 0 && pending.find((it) => it.kind === assetKind && it.itemId === assetItemId)) ||
-    (assetName && pending.find((it) => it.kind === assetKind && it.name === assetName)) ||
-    (assetKind ? pending.find((it) => it.kind === assetKind) : pending[0]);
-
-  if (matched) {
-    matched.claimStatus = 'claimed';
-  }
 }
 
 /**
@@ -1790,6 +1881,21 @@ export async function executeItemTransfer({
         await stopBattleAndWaitIdle(session, battleStopTimeoutMs);
       }),
     );
+
+    // 6a. 读取接收账号背包实况基线，归集结束后据此逐项核验真实到账（读取失败则不发起任何交易）
+    let mainHoldingsBefore;
+    try {
+      mainHoldingsBefore = await fetchRoleHoldings(
+        mainSession,
+        commandTimeoutMs,
+        battleStopTimeoutMs,
+      );
+    } catch (syncErr) {
+      throw createHttpError(
+        502,
+        `读取接收账号背包实况失败（${syncErr?.message || '未知错误'}），已中止归集`,
+      );
+    }
 
     // 6. 查询大号商会全部历史待领取基线（支持跨页采集，遇「角色存档已更新」自动重连重试一次）
     let mainBaseReconnected = false;
@@ -2226,6 +2332,7 @@ export async function executeItemTransfer({
 
     // 8. 大号自动领取商会待领物品（异常隔离：背包已满等单条失败不抛 500，继续领取其余栏位物品）
     let firstClaimError = '';
+    let claimAckCount = 0;
     if (transferredSlots > 0 && isSessionOnlineWithRole(mainSession)) {
       const attemptedClaimIds = new Set();
       let claimPhaseReconnected = false;
@@ -2255,7 +2362,7 @@ export async function executeItemTransfer({
       let currentPage = 1;
 
       for (let round = 0; round < maxRounds; round += 1) {
-        if (claimedSlots >= transferredSlots) break;
+        if (claimAckCount >= transferredSlots) break;
 
         let mainMine;
         try {
@@ -2299,9 +2406,8 @@ export async function executeItemTransfer({
           attemptedClaimIds.add(String(claim.id));
           try {
             await sendMainClaimCommand({ action: 'claim', claimId: claim.id });
-            claimedSlots += 1;
+            claimAckCount += 1;
             succeededInRound += 1;
-            markMatchedItemClaimed(claim, okItems);
           } catch (claimErr) {
             const msg = claimErr?.message || '领取失败';
             if (!firstClaimError) firstClaimError = msg;
@@ -2335,25 +2441,40 @@ export async function executeItemTransfer({
       }
     }
 
-    pendingClaimSlots = Math.max(0, transferredSlots - claimedSlots);
-    if (pendingClaimSlots === 0) {
-      for (const item of okItems) {
-        item.claimStatus = 'claimed';
+    // 9. 再次读取接收账号背包实况，以背包数量变化为准核验到账（不再以商会回执当作到账依据）
+    let verifyError = '';
+    let mainHoldingsAfter = null;
+    if (okItems.length > 0) {
+      try {
+        mainHoldingsAfter = await fetchRoleHoldings(
+          mainSession,
+          commandTimeoutMs,
+          battleStopTimeoutMs,
+        );
+      } catch (syncErr) {
+        verifyError = syncErr?.message || '读取接收账号背包失败';
       }
-    } else if (firstClaimError) {
-      const isBagFull = /满|空间|上限/.test(firstClaimError);
-      claimWarning = isBagFull
-        ? `部分物品因接收账号背包空间不足（${firstClaimError}），已有 ${pendingClaimSlots} 格安全暂存在商会「待领取」列表中`
-        : `有 ${pendingClaimSlots} 格物品暂未能自动领取（${firstClaimError}），已安全暂存在商会「待领取」列表中`;
-    } else {
-      claimWarning = `有 ${pendingClaimSlots} 格物品暂未自动领取，已安全暂存在商会「待领取」列表中`;
+    }
+    claimedSlots = verifyItemArrival(okItems, mainHoldingsBefore, mainHoldingsAfter);
+    pendingClaimSlots = Math.max(0, transferredSlots - claimedSlots);
+    if (verifyError) {
+      claimWarning = `无法读取接收账号背包实况（${verifyError}），${pendingClaimSlots} 格已成交物品未能确认是否到账，请进游戏核对背包与商会「待领取」`;
+    } else if (pendingClaimSlots > 0) {
+      claimWarning = firstClaimError
+        ? `有 ${pendingClaimSlots} 格已成交物品未在接收账号背包中查到（自动领取失败：${firstClaimError}），请到商会「待领取」核对`
+        : `有 ${pendingClaimSlots} 格已成交物品未在接收账号背包中查到，请到商会「待领取」核对`;
     }
 
+    const missingNames = okItems
+      .filter((item) => item.claimStatus !== 'claimed')
+      .map((item) => `${item.name}×${item.transferredCount}`);
     mainSession.controller?.log(
-      `物品归集完成：成交 ${transferredSlots} 格（共 ${transferredUnits} 件），已自动入包 ${claimedSlots} 格，待手动领取 ${pendingClaimSlots} 格，消耗铜币 ${copperSpent}`,
+      `物品归集完成：成交 ${transferredSlots} 格（共 ${transferredUnits} 件），背包核验到账 ${claimedSlots} 格，未确认到账 ${pendingClaimSlots} 格，消耗铜币 ${copperSpent}` +
+        (missingNames.length > 0 ? `；未到账：${missingNames.slice(0, 10).join('、')}` : ''),
+      pendingClaimSlots > 0 ? 'warning' : 'info',
     );
   } finally {
-    // 9. 释放物品归集忙碌标志，并在尊重期间用户手动暂停的前提下恢复原托管状态
+    // 10. 释放物品归集忙碌标志，并在尊重期间用户手动暂停的前提下恢复原托管状态
     for (const session of participants) {
       session.setItemTransferBusy?.(false);
       const wasEnabled = savedAutopilotStates.get(session.config.id);

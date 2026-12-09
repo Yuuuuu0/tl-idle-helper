@@ -65,6 +65,7 @@ import {
   sortReceiverAccounts,
   summarizeTransferItemsResult,
   toggleSourceAccountSelection,
+  buildTransferToast,
 } from '../utils/item-transfer.js';
 
 const VIEW_MODE_OPTIONS = [
@@ -847,19 +848,8 @@ async function handleExecuteTransfer() {
   try {
     const res = await props.executor(submission.value.payload);
     transferResult.value = res;
-    const slots = Number(res?.transferredSlots) || 0;
-    const units = Number(res?.transferredUnits) || 0;
-    const pending = Number(res?.pendingClaimSlots) || 0;
-    const failed = Number(res?.failedSlots) || 0;
-    if (failed > 0) {
-      message.warning(`物品归集执行完毕：成功 ${slots} 格（${units} 件），${failed} 格未成功`);
-    } else if (pending > 0) {
-      message.warning(
-        `物品归集完成：共 ${slots} 格（${units} 件），其中 ${pending} 格暂存商会待领取`,
-      );
-    } else {
-      message.success(`物品归集完成：共归集 ${slots} 格（${units} 件）至目标账号`);
-    }
+    const toast = buildTransferToast(res);
+    message[toast.type](toast.text);
   } catch (err) {
     const msg = err?.message || '物品归集执行失败';
     errorMessage.value = msg;
@@ -930,9 +920,11 @@ function handleClose() {
         </div>
 
         <div class="result-tags tabular-nums">
-          <a-tag color="success">成功 {{ resultMeta.transferredSlots }} 格</a-tag>
+          <a-tag :color="resultMeta.claimedSlots > 0 ? 'success' : 'error'">
+            已到账 {{ resultMeta.claimedSlots }} / {{ resultMeta.totalRequestedSlots }} 格
+          </a-tag>
           <a-tag v-if="resultMeta.pendingClaimSlots > 0" color="warning">
-            商会待领 {{ resultMeta.pendingClaimSlots }} 格
+            已成交未到账 {{ resultMeta.pendingClaimSlots }} 格
           </a-tag>
           <a-tag v-if="resultMeta.skippedSlots > 0" color="warning">
             跳过 {{ resultMeta.skippedSlots }} 格
@@ -949,7 +941,7 @@ function handleClose() {
         <div class="claim-warning-copy">
           <strong v-if="resultMeta.claimWarning">{{ resultMeta.claimWarning }}</strong>
           <span class="claim-warning-reassure">
-            未自动领入背包的物品已安全存放在接收账号九州商会「待领取」中，清理背包空位后即可领取，无任何物品丢失风险。
+            以上物品未在接收账号背包中查到，请进游戏核对接收账号九州商会「待领取」并手动领取。
           </span>
         </div>
       </div>
@@ -957,20 +949,20 @@ function handleClose() {
       <!-- 4 项核心指标卡片 -->
       <div class="kpi-grid tabular-nums">
         <div class="kpi-card kpi-card--jade">
-          <span class="kpi-label">成功归集格数</span>
-          <strong class="kpi-value kpi-value--jade">{{ resultMeta.transferredSlots }}</strong>
+          <span class="kpi-label">确认到账格数</span>
+          <strong class="kpi-value kpi-value--jade">{{ resultMeta.claimedSlots }}</strong>
           <span class="kpi-unit">共请求 {{ resultMeta.totalRequestedSlots }} 格</span>
         </div>
         <div class="kpi-card">
-          <span class="kpi-label">归集总件数</span>
+          <span class="kpi-label">商会成交件数</span>
           <strong class="kpi-value">{{ formatExactYuanbao(resultMeta.transferredUnits) }}</strong>
-          <span class="kpi-unit">件未绑定物品</span>
+          <span class="kpi-unit">件 · 成交 {{ resultMeta.transferredSlots }} 格</span>
         </div>
         <div
           class="kpi-card"
           :class="{ 'kpi-card--amber': resultMeta.pendingClaimSlots > 0 }"
         >
-          <span class="kpi-label">已领入背包 / 商会待领</span>
+          <span class="kpi-label">背包已到账 / 未到账</span>
           <strong
             class="kpi-value"
             :class="resultMeta.pendingClaimSlots > 0 ? 'kpi-value--amber' : 'kpi-value--jade'"
@@ -978,7 +970,7 @@ function handleClose() {
             {{ resultMeta.claimedSlots }} / {{ resultMeta.pendingClaimSlots }}
           </strong>
           <span class="kpi-unit">
-            {{ resultMeta.pendingClaimSlots > 0 ? '部分物品存放于商会待领' : '已全部自动领入背包' }}
+            {{ resultMeta.pendingClaimSlots > 0 ? '部分已成交物品未在背包查到' : '以接收账号背包实况核验' }}
           </span>
         </div>
         <div class="kpi-card kpi-card--gold">
@@ -1010,7 +1002,7 @@ function handleClose() {
               </div>
               <div class="result-account-stats tabular-nums">
                 <span class="acc-stat-ok">
-                  成功 {{ accRes.transferredSlots }} 格 · {{ formatExactYuanbao(accRes.transferredUnits) }} 件
+                  成交 {{ accRes.transferredSlots }} 格 · {{ formatExactYuanbao(accRes.transferredUnits) }} 件
                 </span>
                 <span v-if="accRes.skippedSlots > 0" class="acc-stat-warn">跳过 {{ accRes.skippedSlots }}</span>
                 <span v-if="accRes.failedSlots > 0" class="acc-stat-err">失败 {{ accRes.failedSlots }}</span>

@@ -29,6 +29,7 @@ import {
   sortReceiverAccounts,
   summarizeTransferItemsResult,
   toggleSourceAccountSelection,
+  buildTransferToast,
 } from '../src/utils/item-transfer.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -517,15 +518,17 @@ test('item-transfer.js 纯函数完整覆盖默认选品、分类检索、账号
 
   // 执行结果徽标与汇总元数据
   assert.deepEqual(resolveResultItemBadge({ status: 'ok', claimStatus: 'claimed' }), {
-    label: '已入包',
+    label: '已到账',
     color: 'success',
     rowTone: 'ok',
   });
   assert.deepEqual(resolveResultItemBadge({ status: 'ok', claimStatus: 'pending_claim' }), {
-    label: '商会待领',
+    label: '未到账',
     color: 'warning',
     rowTone: 'pending',
   });
+  assert.deepEqual(resolveResultItemBadge({ status: 'ok' }).label, '未到账', '缺省 claimStatus 不得视为已到账');
+  assert.deepEqual(resolveResultItemBadge({ status: 'ok', claimStatus: 'unverified' }).label, '未核验');
   assert.deepEqual(resolveResultItemBadge({ status: 'skipped' }), {
     label: '跳过',
     color: 'warning',
@@ -554,6 +557,31 @@ test('item-transfer.js 纯函数完整覆盖默认选品、分类检索、账号
   assert.equal(summary.tone, 'warn');
   assert.equal(summary.hasClaimNotice, true);
   assert.equal(summary.copperSpent, 2);
+
+  // 全部跳过/失败（0 格到账）必须是错误态，绝不提示成功
+  const allSkipped = {
+    totalRequestedSlots: 2,
+    transferredSlots: 0,
+    claimedSlots: 0,
+    skippedSlots: 2,
+    failedSlots: 0,
+    accountResults: [{ items: [{ status: 'skipped', reason: '物品不存在或已被消耗' }] }],
+  };
+  assert.equal(summarizeTransferItemsResult(allSkipped).tone, 'err');
+  const skippedToast = buildTransferToast(allSkipped);
+  assert.equal(skippedToast.type, 'error');
+  assert.ok(skippedToast.text.includes('物品不存在或已被消耗'));
+
+  // 商会成交但背包未到账同样是错误态
+  const tradedNotArrived = { totalRequestedSlots: 1, transferredSlots: 1, claimedSlots: 0, pendingClaimSlots: 1 };
+  assert.equal(summarizeTransferItemsResult(tradedNotArrived).tone, 'err');
+  assert.equal(buildTransferToast(tradedNotArrived).type, 'error');
+
+  // 部分到账为警告，全部到账才为成功
+  assert.equal(buildTransferToast(summary).type, 'warning');
+  const allArrived = { totalRequestedSlots: 3, transferredSlots: 3, claimedSlots: 3 };
+  assert.equal(summarizeTransferItemsResult(allArrived).tone, 'ok');
+  assert.equal(buildTransferToast(allArrived).type, 'success');
 });
 
 test('ItemTransferModal / AccountSidebar / App SFC 编译无误且全量变更文件零 Emoji', () => {

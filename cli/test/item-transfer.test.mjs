@@ -55,6 +55,7 @@ async function startItemMarketMockServer({
   staleOnClaimOnceUsername = '',
   claimPageSize = 0,
   marketDelayMs = 0,
+  claimAckWithoutDeliveryUsernames = new Set(),
 } = {}) {
   let nextBagId = 95000;
   let nextEquipId = 75000;
@@ -186,6 +187,18 @@ async function startItemMarketMockServer({
 
       if (msg.type === 'GET_ARTIFACT_SKILLS') {
         ws.send(JSON.stringify({ type: 'GET_ARTIFACT_SKILLS_RESPONSE', success: true, data: [] }));
+        return;
+      }
+
+      if (msg.type === 'ROLE_SYNC') {
+        state.events.push({ type: 'ROLE_SYNC', username: currentEntry.username });
+        ws.send(
+          JSON.stringify({
+            type: 'ROLE_SYNC_RESPONSE',
+            success: true,
+            data: buildRoleInfo(currentEntry),
+          }),
+        );
         return;
       }
 
@@ -643,7 +656,7 @@ async function startItemMarketMockServer({
           if (yb > 0) {
             currentEntry.role.yuanbao += yb;
           }
-          if (Array.isArray(claim.assets)) {
+          if (Array.isArray(claim.assets) && !claimAckWithoutDeliveryUsernames.has(currentEntry.username)) {
             for (const asset of claim.assets) {
               if (asset.kind === 'BAG' && asset.bag) {
                 currentEntry.bagItems.push({
@@ -1183,6 +1196,109 @@ describe('小号未绑定物品通过商会 1 铜币定向交易一键归集全�
       assert.equal(mainSession.controller.enabled, true);
       assert.equal(manager.requireSession(alt1.id).controller.enabled, true);
       assert.equal(manager.requireSession(alt2.id).controller.enabled, false);
+    } finally {
+      await server.close();
+      manager.shutdown();
+      await gameMock.close();
+    }
+  });
+
+  it('真实到账核验：商会回执领取成功但接收账号背包未到账时，绝不报告已入包', async () => {
+    const gameMock = await startItemMarketMockServer({
+      claimAckWithoutDeliveryUsernames: new Set(['main_ghost']),
+      rolesByUsername: {
+        main_ghost: {
+          id: 1901,
+          nickname: '核验大号',
+          money: 100,
+          bagItems: [
+            { id: 8900, itemId: 5007, count: 3, isBound: false, itemTmpl: { id: 5007, name: '棉布碎片', type: 3 } },
+          ],
+        },
+        alt_ghost: {
+          id: 2901,
+          nickname: '核验小号',
+          bagItems: [
+            { id: 8901, itemId: 5007, count: 12, isBound: false, itemTmpl: { id: 5007, name: '棉布碎片', type: 3 } },
+          ],
+        },
+      },
+    });
+
+    const dataDir = path.join(tempRoot, 'data-verify-arrival');
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: {
+        reconnectBaseMs: 50,
+        reconnectMaxMs: 120,
+        heartbeatIntervalMs: 0,
+        watchdogIntervalMs: 0,
+        autoResumeSettleMs: 25,
+      },
+    });
+    const server = new ControlServer({
+      accountManager: manager,
+      webDistDir: path.join(tempRoot, 'missing-dist'),
+      snapshotIntervalMs: 5000,
+      panelTickIntervalMs: 5000,
+    });
+    const { url } = await server.listen({ host: '127.0.0.1', port: 0 });
+
+    try {
+      const createAcc = async (body) => {
+        const res = await fetch(`${url}/api/accounts`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        assert.equal(res.status, 201);
+        return (await res.json()).account;
+      };
+      const mainAcc = await createAcc({
+        label: '核验大号',
+        roleTag: 'main',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'main_ghost',
+        password: 'pw',
+      });
+      const altAcc = await createAcc({
+        label: '核验小号',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'alt_ghost',
+        password: 'pw',
+      });
+      for (const acc of [mainAcc, altAcc]) manager.requireSession(acc.id).connect();
+      await waitFor(
+        () => [mainAcc, altAcc].every((a) => manager.requireSession(a.id).connectionState === 'online'),
+        5000,
+        '全员上线',
+      );
+
+      const res = await fetch(`${url}/api/accounts/transfer-items`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mainAccountId: mainAcc.id,
+          items: [{ accountId: altAcc.id, kind: 'BAG', id: '8901', itemId: 5007, count: 12, name: '棉布碎片' }],
+        }),
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+
+      assert.equal(body.transferredSlots, 1, '商会成交应如实计数');
+      assert.equal(body.claimedSlots, 0, '背包未到账时绝不能计为已入包');
+      assert.equal(body.pendingClaimSlots, 1);
+      assert.ok(body.claimWarning.includes('未在接收账号背包中查到'));
+      const item = body.accountResults[0].items[0];
+      assert.equal(item.status, 'ok');
+      assert.equal(item.claimStatus, 'pending_claim');
+      assert.ok(item.reason.includes('未查到到账'));
+
+      const syncs = gameMock.state.events.filter((e) => e.type === 'ROLE_SYNC' && e.username === 'main_ghost');
+      assert.ok(syncs.length >= 2, '归集前后均应读取接收账号背包实况');
     } finally {
       await server.close();
       manager.shutdown();

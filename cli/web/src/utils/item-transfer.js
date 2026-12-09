@@ -1563,11 +1563,14 @@ export function getInventorySlotSeverity(used, cap) {
  */
 export function resolveResultItemBadge(item) {
   if (item?.status === 'ok') {
-    const claimStatus = String(item.claimStatus || 'claimed').trim();
+    const claimStatus = String(item.claimStatus || '').trim();
     if (claimStatus === 'claimed') {
-      return { label: '已入包', color: 'success', rowTone: 'ok' };
+      return { label: '已到账', color: 'success', rowTone: 'ok' };
     }
-    return { label: '商会待领', color: 'warning', rowTone: 'pending' };
+    if (claimStatus === 'unverified') {
+      return { label: '未核验', color: 'warning', rowTone: 'pending' };
+    }
+    return { label: '未到账', color: 'warning', rowTone: 'pending' };
   }
   if (item?.status === 'skipped') {
     return { label: '跳过', color: 'warning', rowTone: 'skipped' };
@@ -1595,20 +1598,15 @@ export function summarizeTransferItemsResult(result) {
   const hasClaimNotice = Boolean(claimWarning || pendingClaimSlots > 0);
 
   let tone = 'ok';
-  let headline = '小号未绑物品归集已完成';
+  let headline = '物品已全部确认到账';
 
-  if (failedSlots > 0 && transferredSlots === 0) {
+  // 以接收账号背包核验到账数（claimedSlots）为准，而非商会成交数
+  if (claimedSlots === 0) {
     tone = 'err';
-    headline = '物品归集未能完成';
-  } else if (failedSlots > 0 || skippedSlots > 0) {
+    headline = transferredSlots > 0 ? '物品已成交但未确认到账' : '物品归集未成功';
+  } else if (claimedSlots < totalRequestedSlots) {
     tone = 'warn';
-    headline = transferredSlots > 0 ? '物品归集部分完成' : '本次无可归集的物品项';
-  } else if (pendingClaimSlots > 0) {
-    tone = 'warn';
-    headline = '物品归集已完成（部分待商会领取）';
-  } else if (transferredSlots === 0) {
-    tone = 'warn';
-    headline = '本次无可归集的物品项';
+    headline = '物品归集部分完成';
   }
 
   return {
@@ -1626,4 +1624,40 @@ export function summarizeTransferItemsResult(result) {
     tone,
     headline,
   };
+}
+
+/**
+ * 根据归集接口响应生成执行完毕后的提示消息：仅当全部所选物品均经背包核验到账时才提示成功。
+ * @param {object|null} result `POST /api/accounts/transfer-items` 返回对象
+ * @returns {{ type: 'success'|'warning'|'error', text: string }} 提示类型与文案
+ */
+export function buildTransferToast(result) {
+  const total = Number(result?.totalRequestedSlots) || 0;
+  const arrived = Number(result?.claimedSlots) || 0;
+  const traded = Number(result?.transferredSlots) || 0;
+  const accountResults = Array.isArray(result?.accountResults) ? result.accountResults : [];
+  const firstReason =
+    accountResults
+      .flatMap((acc) => (Array.isArray(acc?.items) ? acc.items : []))
+      .map((item) => String(item?.reason || '').trim())
+      .find(Boolean) ||
+    accountResults.map((acc) => String(acc?.reason || '').trim()).find(Boolean) ||
+    String(result?.claimWarning || '').trim();
+  const reasonText = firstReason ? `（${firstReason}）` : '';
+
+  if (arrived === 0) {
+    return {
+      type: 'error',
+      text: traded > 0
+        ? `物品归集未确认到账：已成交 ${traded} 格，但接收账号背包未查到${reasonText}`
+        : `物品归集未成功：没有物品到账${reasonText}`,
+    };
+  }
+  if (arrived < total) {
+    return {
+      type: 'warning',
+      text: `物品归集部分完成：已确认到账 ${arrived}/${total} 格，其余 ${total - arrived} 格未到账${reasonText}`,
+    };
+  }
+  return { type: 'success', text: `物品归集完成：${arrived} 格已确认到账接收账号背包` };
 }
