@@ -9,6 +9,10 @@ import { AccountManager } from '../src/account-manager.mjs';
 import { DEFAULT_SCRIPT_PATH } from '../src/runtime-loader.mjs';
 import { ScriptUpdater } from '../src/script-updater.mjs';
 import { ControlServer } from '../src/server.mjs';
+import {
+  calculateMarketGoldFee,
+  calculateMarketYuanbaoFee,
+} from '../src/yuanbao-transfer.mjs';
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tl-cli-test-yuanbao-'));
 
@@ -44,11 +48,13 @@ async function waitFor(predicate, timeoutMs = 4000, label = '条件') {
 async function startMarketMockServer({
   rolesByUsername,
   omitCreateListingId = false,
+  omitClaimGoldField = false,
   failBuyForUsernames = new Set(),
   failClaimForUsernames = new Set(),
   staleArchiveOnceUsernames = new Set(),
   staleOnMineAfterCreateOnce = false,
   staleOnClaimOnce = false,
+  staleOnClaimUsername = 'main_stale',
   marketDelayMs = 0,
 } = {}) {
   let nextBagId = 9000;
@@ -435,33 +441,76 @@ async function startMarketMockServer({
             );
             return;
           }
-          if (currentEntry.role.yuanbao < listing.price) {
+          if (payload.currency != null && Number(payload.currency) !== Number(listing.currency)) {
             ws.send(
               JSON.stringify({
                 type: 'MARKET_RESPONSE',
                 success: false,
-                message: '元宝余额不足',
+                message: '挂单货币类型不匹配',
                 data: { requestId, action: 'buy' },
               }),
             );
             return;
           }
 
-          currentEntry.role.yuanbao -= listing.price;
-          listing.state = 'SOLD';
+          if (Number(listing.currency) === 1) {
+            if (currentEntry.role.money < listing.price) {
+              ws.send(
+                JSON.stringify({
+                  type: 'MARKET_RESPONSE',
+                  success: false,
+                  message: '铜币余额不足',
+                  data: { requestId, action: 'buy' },
+                }),
+              );
+              return;
+            }
 
-          const fee = Math.ceil(listing.price / 100);
-          const net = listing.price - fee;
+            currentEntry.role.money -= listing.price;
+            listing.state = 'SOLD';
 
-          // 卖家进入待领元宝（使用真实游戏服务端字段 recharge/gift）
-          state.claimsByRoleId.get(listing.owner_id).push({
-            id: ++nextClaimId,
-            reason: `售出给 ${currentEntry.role.nickname}`,
-            assets: [],
-            gold: 0,
-            recharge: net,
-            gift: 0,
-          });
+            const fee = Math.floor((listing.price + 19) / 20);
+            const net = listing.price - fee;
+
+            // 卖家进入待领金币（使用真实游戏服务端字段 gold，单位为整数铜币）
+            state.claimsByRoleId.get(listing.owner_id).push({
+              id: ++nextClaimId,
+              reason: `售出给 ${currentEntry.role.nickname}`,
+              assets: [],
+              gold: omitClaimGoldField ? 0 : net,
+              ...(omitClaimGoldField ? { _hiddenGold: net } : {}),
+              recharge: 0,
+              gift: 0,
+            });
+          } else {
+            if (currentEntry.role.yuanbao < listing.price) {
+              ws.send(
+                JSON.stringify({
+                  type: 'MARKET_RESPONSE',
+                  success: false,
+                  message: '元宝余额不足',
+                  data: { requestId, action: 'buy' },
+                }),
+              );
+              return;
+            }
+
+            currentEntry.role.yuanbao -= listing.price;
+            listing.state = 'SOLD';
+
+            const fee = Math.ceil(listing.price / 100);
+            const net = listing.price - fee;
+
+            // 卖家进入待领元宝（使用真实游戏服务端字段 recharge/gift）
+            state.claimsByRoleId.get(listing.owner_id).push({
+              id: ++nextClaimId,
+              reason: `售出给 ${currentEntry.role.nickname}`,
+              assets: [],
+              gold: 0,
+              recharge: net,
+              gift: 0,
+            });
+          }
           // 买家进入待领首乌丹
           state.claimsByRoleId.get(currentEntry.role.id).push({
             id: ++nextClaimId,
@@ -527,7 +576,7 @@ async function startMarketMockServer({
           if (
             staleOnClaimOnce &&
             !state._usedStaleClaim &&
-            currentEntry.username === 'main_stale'
+            currentEntry.username === staleOnClaimUsername
           ) {
             state._usedStaleClaim = true;
             isStaleConnection = true;
@@ -569,6 +618,10 @@ async function startMarketMockServer({
           const yb = (claim.recharge || 0) + (claim.gift || 0);
           if (yb > 0) {
             currentEntry.role.yuanbao += yb;
+          }
+          const gold = Math.floor(Number(claim.gold || claim._hiddenGold) || 0);
+          if (gold > 0) {
+            currentEntry.role.money += gold;
           }
           if (Array.isArray(claim.assets)) {
             for (const asset of claim.assets) {
@@ -764,6 +817,7 @@ describe('小号元宝通过首乌丹定向交易一键归集全链路测试', (
       const body = await res.json();
 
       assert.equal(body.ok, true);
+      assert.equal(body.currency, 'yuanbao');
       assert.equal(body.mainAccountId, mainAcc.id);
       assert.equal(typeof body.seq, 'number');
       assert.deepEqual(body.autoSupply, {
@@ -1304,6 +1358,709 @@ describe('小号元宝通过首乌丹定向交易一键归集全链路测试', (
       );
       assert.ok((gameMock.state.roles.get('main_stale').loginCount || 0) >= 3);
       assert.ok((gameMock.state.roles.get('alt_stale_1').loginCount || 0) >= 2);
+    } finally {
+      await server.close();
+      manager.shutdown();
+      await gameMock.close();
+    }
+  });
+
+  it('手续费公式单元测试：元宝 1% 向上取整与金币 5% 纯整数向上取整（覆盖 140/280 浮点敏感边界）', () => {
+    assert.equal(calculateMarketYuanbaoFee(0), 0);
+    assert.equal(calculateMarketYuanbaoFee(1), 1);
+    assert.equal(calculateMarketYuanbaoFee(100), 1);
+    assert.equal(calculateMarketYuanbaoFee(101), 2);
+    assert.equal(calculateMarketYuanbaoFee(205), 3);
+    assert.equal(calculateMarketYuanbaoFee(1000), 10);
+
+    assert.equal(calculateMarketGoldFee(0), 0);
+    assert.equal(calculateMarketGoldFee(-100), 0);
+    assert.equal(calculateMarketGoldFee(1), 1);
+    assert.equal(calculateMarketGoldFee(2), 1);
+    assert.equal(calculateMarketGoldFee(19), 1);
+    assert.equal(calculateMarketGoldFee(20), 1);
+    assert.equal(calculateMarketGoldFee(21), 2);
+    // 140 * 0.05 = 7.000000000000001、280 * 0.05 = 14.000000000000002，纯整数运算必须精准等于 7 与 14
+    assert.equal(calculateMarketGoldFee(140), 7);
+    assert.equal(calculateMarketGoldFee(280), 14);
+    assert.equal(calculateMarketGoldFee(10000), 500);
+    assert.equal(calculateMarketGoldFee(100001), 5001);
+    assert.equal(calculateMarketGoldFee(2000000000), 100000000);
+  });
+
+  it('金币归集全链路：自动补给首乌丹+reserveCopper+5%精准税(含140/280)+跳过<=1铜与离线+不误领元宝/物品待领+托管恢复', async () => {
+    const gameMock = await startMarketMockServer({
+      omitCreateListingId: true,
+      rolesByUsername: {
+        main_gold: {
+          id: 11001,
+          nickname: '慕容复',
+          money: 50000,
+          yuanbao: 100,
+          bagItems: [
+            { id: 9101, itemId: 3001, count: 1, isBound: false, itemTmpl: { id: 3001, name: '首乌丹' } },
+            { id: 9102, itemId: 3001, count: 2, isBound: true, itemTmpl: { id: 3001, name: '首乌丹' } },
+          ],
+          warehouseItems: [
+            { id: 7201, itemId: 3001, count: 1, isBound: false, itemTmpl: { id: 3001, name: '首乌丹' } },
+            { id: 7202, itemId: 3001, count: 1, isBound: true, itemTmpl: { id: 3001, name: '首乌丹' } },
+          ],
+          initialClaims: [
+            // 大号原有待领元宝与待领物品：金币归集阶段 6 绝不得误领
+            { id: 79001, reason: '历史元宝售出', assets: [], gold: 0, recharge: 88, gift: 0 },
+            {
+              id: 79002,
+              reason: '历史下架物品',
+              assets: [{ kind: 'BAG', bag: { id: 9999, itemId: 3001, count: 1, isBound: false }, display: { itemName: '首乌丹' } }],
+              gold: 0,
+              recharge: 0,
+              gift: 0,
+            },
+          ],
+        },
+        gold_alt_1: { id: 12001, nickname: '邓百川', money: 110000, yuanbao: 500 },
+        gold_alt_2: { id: 12002, nickname: '公冶乾', money: 10140, yuanbao: 500 },
+        gold_alt_3: { id: 12003, nickname: '包不同', money: 10280, yuanbao: 500 },
+        gold_alt_one: { id: 12004, nickname: '剩一铜号', money: 10001 },
+        gold_alt_zero: { id: 12005, nickname: '正好留足号', money: 10000 },
+        gold_alt_less: { id: 12006, nickname: '余额不足号', money: 5000 },
+        gold_alt_offline: { id: 12007, nickname: '离线金币号', money: 99999 },
+      },
+    });
+
+    const dataDir = path.join(tempRoot, 'data-transfer-gold-ok');
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: {
+        reconnectBaseMs: 50,
+        reconnectMaxMs: 120,
+        heartbeatIntervalMs: 0,
+        watchdogIntervalMs: 0,
+        autoResumeSettleMs: 30,
+      },
+    });
+    const server = new ControlServer({
+      accountManager: manager,
+      webDistDir: path.join(tempRoot, 'missing-dist'),
+      snapshotIntervalMs: 5000,
+      panelTickIntervalMs: 5000,
+    });
+    const { url } = await server.listen({ host: '127.0.0.1', port: 0 });
+
+    try {
+      const createAcc = async (body) => {
+        const res = await fetch(`${url}/api/accounts`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        assert.equal(res.status, 201);
+        return (await res.json()).account;
+      };
+
+      const mainAcc = await createAcc({
+        label: '金币大号',
+        roleTag: 'main',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'main_gold',
+        password: 'pw',
+        autopilotEnabled: true,
+      });
+      const alt1 = await createAcc({
+        label: '金币小号1',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'gold_alt_1',
+        password: 'pw',
+        autopilotEnabled: true,
+      });
+      const alt2 = await createAcc({
+        label: '金币小号2',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'gold_alt_2',
+        password: 'pw',
+      });
+      const alt3 = await createAcc({
+        label: '金币小号3',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'gold_alt_3',
+        password: 'pw',
+      });
+      const altOne = await createAcc({
+        label: '剩一铜小号',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'gold_alt_one',
+        password: 'pw',
+      });
+      const altZero = await createAcc({
+        label: '零可转小号',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'gold_alt_zero',
+        password: 'pw',
+      });
+      const altLess = await createAcc({
+        label: '不足保留小号',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'gold_alt_less',
+        password: 'pw',
+      });
+      const altOffline = await createAcc({
+        label: '离线金币小号',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'gold_alt_offline',
+        password: 'pw',
+      });
+
+      for (const acc of [mainAcc, alt1, alt2, alt3, altOne, altZero, altLess]) {
+        manager.requireSession(acc.id).connect();
+      }
+      await waitFor(
+        () =>
+          [mainAcc, alt1, alt2, alt3, altOne, altZero, altLess].every(
+            (acc) => manager.requireSession(acc.id).connectionState === 'online',
+          ) &&
+          manager.requireSession(mainAcc.id).controller.enabled === true &&
+          manager.requireSession(alt1.id).controller.enabled === true,
+        5000,
+        '金币归集账号上线且托管启动',
+      );
+
+      manager.requireSession(mainAcc.id).gameClient.battleState.stage = 'fighting';
+      manager.requireSession(alt1.id).gameClient.battleState.stage = 'fighting';
+
+      const res = await fetch(`${url}/api/accounts/transfer-yuanbao`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mainAccountId: mainAcc.id,
+          currency: 'gold',
+          reserveCopper: 10000,
+        }),
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+
+      assert.equal(body.ok, true);
+      assert.equal(body.currency, 'gold');
+      assert.equal(body.mainAccountId, mainAcc.id);
+      assert.equal(typeof body.seq, 'number');
+      assert.equal('claimedYuanbao' in body, false, '金币模式响应不应含 claimedYuanbao');
+      assert.deepEqual(body.autoSupply, {
+        withdrawnFromWarehouse: 1,
+        boughtFromShop: 1,
+      });
+
+      // 100000 (fee 5000, net 95000) + 140 (fee 7, net 133) + 280 (fee 14, net 266)
+      assert.equal(body.totalGross, 100420);
+      assert.equal(body.totalFee, 5021);
+      assert.equal(body.totalNet, 95399);
+      assert.equal(body.claimedCopper, 95399);
+
+      const byId = new Map(body.results.map((r) => [r.accountId, r]));
+      assert.deepEqual(byId.get(alt1.id), {
+        accountId: alt1.id,
+        label: '金币小号1',
+        roleName: '邓百川',
+        status: 'ok',
+        grossCopper: 100000,
+        feeCopper: 5000,
+        netCopper: 95000,
+        reason: '',
+      });
+      assert.deepEqual(byId.get(alt2.id), {
+        accountId: alt2.id,
+        label: '金币小号2',
+        roleName: '公冶乾',
+        status: 'ok',
+        grossCopper: 140,
+        feeCopper: 7,
+        netCopper: 133,
+        reason: '',
+      });
+      assert.deepEqual(byId.get(alt3.id), {
+        accountId: alt3.id,
+        label: '金币小号3',
+        roleName: '包不同',
+        status: 'ok',
+        grossCopper: 280,
+        feeCopper: 14,
+        netCopper: 266,
+        reason: '',
+      });
+      assert.deepEqual(byId.get(altOne.id), {
+        accountId: altOne.id,
+        label: '剩一铜小号',
+        roleName: '剩一铜号',
+        status: 'skipped',
+        grossCopper: 0,
+        feeCopper: 0,
+        netCopper: 0,
+        reason: '可转铜币不足 2（扣除 5% 商会税后实收为 0）',
+      });
+      assert.deepEqual(byId.get(altZero.id), {
+        accountId: altZero.id,
+        label: '零可转小号',
+        roleName: '正好留足号',
+        status: 'skipped',
+        grossCopper: 0,
+        feeCopper: 0,
+        netCopper: 0,
+        reason: '无可用金币',
+      });
+      assert.deepEqual(byId.get(altLess.id), {
+        accountId: altLess.id,
+        label: '不足保留小号',
+        roleName: '余额不足号',
+        status: 'skipped',
+        grossCopper: 0,
+        feeCopper: 0,
+        netCopper: 0,
+        reason: '无可用金币',
+      });
+      assert.deepEqual(byId.get(altOffline.id), {
+        accountId: altOffline.id,
+        label: '离线金币小号',
+        roleName: '',
+        status: 'skipped',
+        grossCopper: 0,
+        feeCopper: 0,
+        netCopper: 0,
+        reason: '账号未在线',
+      });
+
+      // 验证全部 create 与 buy 指令均使用 currency: 1
+      const createEvents = gameMock.state.events.filter(
+        (e) => e.type === 'MARKET_COMMAND' && e.action === 'create',
+      );
+      const buyEvents = gameMock.state.events.filter(
+        (e) => e.type === 'MARKET_COMMAND' && e.action === 'buy',
+      );
+      assert.equal(createEvents.length, 3);
+      assert.equal(buyEvents.length, 3);
+      assert.ok(createEvents.every((e) => e.payload.currency === 1));
+      assert.ok(buyEvents.every((e) => e.payload.currency === 1));
+
+      // 验证大号铜币 = 50000 - 500(买首乌丹) + 95399 = 144899，元宝保持 100 且历史元宝/物品待领项未被误领
+      const mainSession = manager.requireSession(mainAcc.id);
+      assert.equal(mainSession.characterStore.role.money, 144899);
+      assert.equal(mainSession.characterStore.role.yuanbao, 100);
+      const remainingMainClaims = gameMock.state.claimsByRoleId.get(11001) || [];
+      assert.deepEqual(
+        remainingMainClaims.map((c) => c.id),
+        [79001, 79002],
+        '金币归集不应误领大号历史元宝或纯物品待领记录',
+      );
+
+      // 验证每个成交小号精确保留 10000 铜币、元宝未变动且收到了首乌丹
+      for (const username of ['gold_alt_1', 'gold_alt_2', 'gold_alt_3']) {
+        const mockRole = gameMock.state.roles.get(username);
+        assert.equal(mockRole.role.money, 10000);
+        assert.equal(mockRole.role.yuanbao, 500);
+        assert.ok(
+          mockRole.bagItems.some((b) => b.itemTmpl?.name === '首乌丹' && b.count >= 1),
+          `${username} 应从商会待领取领回首乌丹`,
+        );
+      }
+
+      // 验证停战、托管恢复与 lastPause 清理
+      const stoppedUsers = new Set(
+        gameMock.state.events.filter((e) => e.type === 'COMBAT_STOP').map((e) => e.username),
+      );
+      assert.ok(stoppedUsers.has('main_gold'));
+      assert.ok(stoppedUsers.has('gold_alt_1'));
+      assert.equal(mainSession.controller.enabled, true);
+      assert.equal(mainSession.controller.lastPause, null);
+      assert.equal(manager.requireSession(alt1.id).controller.enabled, true);
+      assert.equal(manager.requireSession(alt1.id).controller.lastPause, null);
+      assert.equal(manager.requireSession(alt2.id).controller.enabled, false);
+    } finally {
+      await server.close();
+      manager.shutdown();
+      await gameMock.close();
+    }
+  });
+
+  it('金币归集边界：400参数校验、购买失败撤单回滚、最小可转2铜、缺省claim.gold回退差额统计与全跳过响应结构', async () => {
+    const gameMock = await startMarketMockServer({
+      omitCreateListingId: false,
+      omitClaimGoldField: true,
+      failBuyForUsernames: new Set(['gold_fail']),
+      rolesByUsername: {
+        main_edge: {
+          id: 13001,
+          nickname: '段延庆',
+          money: 20000,
+          yuanbao: 20,
+          bagItems: [
+            { id: 9201, itemId: 3001, count: 2, isBound: false, itemTmpl: { id: 3001, name: '首乌丹' } },
+          ],
+          warehouseItems: [],
+        },
+        gold_fail: { id: 14001, nickname: '购买失败金币号', money: 50000 },
+        gold_min: { id: 14002, nickname: '最小二铜号', money: 102 },
+        gold_skip: { id: 14003, nickname: '跳过一铜号', money: 101 },
+      },
+    });
+
+    const dataDir = path.join(tempRoot, 'data-transfer-gold-edge');
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: {
+        reconnectBaseMs: 50,
+        reconnectMaxMs: 120,
+        heartbeatIntervalMs: 0,
+        watchdogIntervalMs: 0,
+        autoResumeSettleMs: 30,
+      },
+    });
+    const server = new ControlServer({
+      accountManager: manager,
+      webDistDir: path.join(tempRoot, 'missing-dist'),
+      snapshotIntervalMs: 5000,
+      panelTickIntervalMs: 5000,
+    });
+    const { url } = await server.listen({ host: '127.0.0.1', port: 0 });
+
+    try {
+      const createAcc = async (body) => {
+        const res = await fetch(`${url}/api/accounts`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        return (await res.json()).account;
+      };
+
+      const mainAcc = await createAcc({
+        label: '边界大号',
+        roleTag: 'main',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'main_edge',
+        password: 'pw',
+        autopilotEnabled: true,
+      });
+      const altFail = await createAcc({
+        label: '失败金币号',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'gold_fail',
+        password: 'pw',
+        autopilotEnabled: true,
+      });
+      const altMin = await createAcc({
+        label: '最小二铜小号',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'gold_min',
+        password: 'pw',
+      });
+      const altSkip = await createAcc({
+        label: '跳过一铜小号',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'gold_skip',
+        password: 'pw',
+      });
+
+      for (const acc of [mainAcc, altFail, altMin, altSkip]) {
+        manager.requireSession(acc.id).connect();
+      }
+      await waitFor(
+        () =>
+          [mainAcc, altFail, altMin, altSkip].every(
+            (acc) => manager.requireSession(acc.id).connectionState === 'online',
+          ) &&
+          manager.requireSession(mainAcc.id).controller.enabled === true &&
+          manager.requireSession(altFail.id).controller.enabled === true,
+        5000,
+        '金币边界测试账号上线',
+      );
+
+      // 1. 非法 currency 返回 400
+      for (const badCurrency of ['copper', 'GOLD', 1, true]) {
+        const badRes = await fetch(`${url}/api/accounts/transfer-yuanbao`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mainAccountId: mainAcc.id, currency: badCurrency }),
+        });
+        assert.equal(badRes.status, 400);
+        const badBody = await badRes.json();
+        assert.equal(badBody.error, 'currency 仅支持 yuanbao 或 gold');
+      }
+
+      // 2. 非法 reserveCopper 返回 400
+      for (const badReserve of [-1, 1.5, 'abc', Number.MAX_SAFE_INTEGER + 1, true]) {
+        const badRes = await fetch(`${url}/api/accounts/transfer-yuanbao`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mainAccountId: mainAcc.id,
+            currency: 'gold',
+            reserveCopper: badReserve,
+          }),
+        });
+        assert.equal(badRes.status, 400);
+        const badBody = await badRes.json();
+        assert.equal(badBody.error, 'reserveCopper 必须为非负整数');
+      }
+
+      // 3. 非法 reserveYuanbao（含超安全整数）返回 400
+      for (const badReserve of [-1, 2.5, Number.MAX_SAFE_INTEGER + 1, false]) {
+        const badRes = await fetch(`${url}/api/accounts/transfer-yuanbao`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mainAccountId: mainAcc.id,
+            currency: 'yuanbao',
+            reserveYuanbao: badReserve,
+          }),
+        });
+        assert.equal(badRes.status, 400);
+        const badBody = await badRes.json();
+        assert.equal(badBody.error, 'reserveYuanbao 必须为非负整数');
+      }
+
+      // 4. currency 传 '' 或 null 时默认回退 yuanbao
+      for (const emptyCurrency of ['', null]) {
+        const fallbackRes = await fetch(`${url}/api/accounts/transfer-yuanbao`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mainAccountId: mainAcc.id,
+            altAccountIds: [altSkip.id],
+            currency: emptyCurrency,
+          }),
+        });
+        assert.equal(fallbackRes.status, 200);
+        const fallbackBody = await fallbackRes.json();
+        assert.equal(fallbackBody.currency, 'yuanbao');
+        assert.equal(fallbackBody.claimedYuanbao, 0);
+        assert.equal('claimedCopper' in fallbackBody, false);
+      }
+
+      // 5. 金币模式全跳过快速返回路径（严格返回 currency: 'gold'、claimedCopper: 0 与 8 键铜币明细）
+      const allSkipRes = await fetch(`${url}/api/accounts/transfer-yuanbao`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mainAccountId: mainAcc.id,
+          altAccountIds: [altSkip.id],
+          currency: 'gold',
+          reserveCopper: 100,
+        }),
+      });
+      assert.equal(allSkipRes.status, 200);
+      const allSkipBody = await allSkipRes.json();
+      assert.equal(allSkipBody.currency, 'gold');
+      assert.equal(allSkipBody.claimedCopper, 0);
+      assert.equal('claimedYuanbao' in allSkipBody, false);
+      assert.deepEqual(allSkipBody.results, [
+        {
+          accountId: altSkip.id,
+          label: '跳过一铜小号',
+          roleName: '跳过一铜号',
+          status: 'skipped',
+          grossCopper: 0,
+          feeCopper: 0,
+          netCopper: 0,
+          reason: '可转铜币不足 2（扣除 5% 商会税后实收为 0）',
+        },
+      ]);
+
+      // 6. 购买失败自动撤单 + 继续处理最小 2 铜小号 + 回包省略 claim.gold 时通过 role.money 差额准确累计 claimedCopper
+      const execRes = await fetch(`${url}/api/accounts/transfer-yuanbao`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mainAccountId: mainAcc.id,
+          altAccountIds: [altFail.id, altMin.id, altSkip.id],
+          currency: 'gold',
+          reserveCopper: 100,
+        }),
+      });
+      assert.equal(execRes.status, 200);
+      const execBody = await execRes.json();
+      assert.equal(execBody.ok, true);
+      assert.equal(execBody.currency, 'gold');
+      assert.equal(execBody.totalGross, 2);
+      assert.equal(execBody.totalFee, 1);
+      assert.equal(execBody.totalNet, 1);
+      assert.equal(execBody.claimedCopper, 1, '省略 claim.gold 时应按领取前后 role.money 差额准确统计');
+
+      const byId = new Map(execBody.results.map((r) => [r.accountId, r]));
+      assert.equal(byId.get(altFail.id).status, 'failed');
+      assert.ok(byId.get(altFail.id).reason.includes('模拟交易系统繁忙导致购买失败'));
+      assert.deepEqual(byId.get(altMin.id), {
+        accountId: altMin.id,
+        label: '最小二铜小号',
+        roleName: '最小二铜号',
+        status: 'ok',
+        grossCopper: 2,
+        feeCopper: 1,
+        netCopper: 1,
+        reason: '',
+      });
+      assert.equal(byId.get(altSkip.id).status, 'skipped');
+
+      const cancelEvents = gameMock.state.events.filter(
+        (e) => e.type === 'MARKET_COMMAND' && e.username === 'main_edge' && e.action === 'cancel',
+      );
+      assert.equal(cancelEvents.length, 1, '金币模式购买失败必须自动发送 cancel 撤单');
+      assert.equal(manager.requireSession(mainAcc.id).characterStore.role.money, 20001);
+      assert.equal(manager.requireSession(altMin.id).characterStore.role.money, 100);
+      assert.equal(manager.requireSession(mainAcc.id).controller.enabled, true);
+      assert.equal(manager.requireSession(altFail.id).controller.enabled, true);
+    } finally {
+      await server.close();
+      manager.shutdown();
+      await gameMock.close();
+    }
+  });
+
+  it('金币归集存档更新自愈：create后mine、小号buy、大号claim命中「角色存档已更新」均自动重连一次成功且不重复建单', async () => {
+    const gameMock = await startMarketMockServer({
+      omitCreateListingId: true,
+      staleOnMineAfterCreateOnce: true,
+      staleOnClaimOnce: true,
+      staleOnClaimUsername: 'main_gold_stale',
+      staleArchiveOnceUsernames: new Set(['main_gold_stale', 'alt_gold_stale_1']),
+      rolesByUsername: {
+        main_gold_stale: {
+          id: 15101,
+          nickname: '扫地僧',
+          money: 10000,
+          yuanbao: 0,
+          bagItems: [
+            { id: 9301, itemId: 3001, count: 5, isBound: false, itemTmpl: { id: 3001, name: '首乌丹' } },
+          ],
+          warehouseItems: [],
+        },
+        alt_gold_stale_1: { id: 15201, nickname: '玄慈', money: 20140 },
+        alt_gold_stale_2: { id: 15202, nickname: '玄寂', money: 10000 },
+      },
+    });
+
+    const dataDir = path.join(tempRoot, 'data-transfer-gold-stale');
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: {
+        reconnectBaseMs: 40,
+        reconnectMaxMs: 100,
+        heartbeatIntervalMs: 0,
+        watchdogIntervalMs: 0,
+        autoResumeSettleMs: 20,
+        staleSaveReconnectCooldownMs: 50,
+      },
+    });
+    const server = new ControlServer({
+      accountManager: manager,
+      webDistDir: path.join(tempRoot, 'missing-dist'),
+      snapshotIntervalMs: 5000,
+      panelTickIntervalMs: 5000,
+    });
+    const { url } = await server.listen({ host: '127.0.0.1', port: 0 });
+
+    try {
+      const createAcc = async (body) => {
+        const res = await fetch(`${url}/api/accounts`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        return (await res.json()).account;
+      };
+
+      const mainAcc = await createAcc({
+        label: '金币存档大号',
+        roleTag: 'main',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'main_gold_stale',
+        password: 'pw',
+        autopilotEnabled: true,
+      });
+      const alt1 = await createAcc({
+        label: '金币存档小号1',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'alt_gold_stale_1',
+        password: 'pw',
+        autopilotEnabled: true,
+      });
+      const alt2 = await createAcc({
+        label: '金币存档小号2',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'alt_gold_stale_2',
+        password: 'pw',
+      });
+
+      for (const acc of [mainAcc, alt1, alt2]) {
+        manager.requireSession(acc.id).connect();
+      }
+      await waitFor(
+        () =>
+          [mainAcc, alt1, alt2].every(
+            (acc) => manager.requireSession(acc.id).connectionState === 'online',
+          ) &&
+          manager.requireSession(mainAcc.id).controller.enabled === true &&
+          manager.requireSession(alt1.id).controller.enabled === true,
+        5000,
+        '金币存档自愈测试账号上线',
+      );
+
+      const res = await fetch(`${url}/api/accounts/transfer-yuanbao`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mainAccountId: mainAcc.id,
+          altAccountIds: [alt1.id, alt2.id],
+          currency: 'gold',
+          reserveCopper: 0,
+        }),
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+
+      // 20140 (fee 1007, net 19133) + 10000 (fee 500, net 9500)
+      assert.equal(body.ok, true);
+      assert.equal(body.currency, 'gold');
+      assert.equal(body.totalGross, 30140);
+      assert.equal(body.totalFee, 1507);
+      assert.equal(body.totalNet, 28633);
+      assert.equal(body.claimedCopper, 28633);
+      assert.ok(body.results.every((r) => r.status === 'ok'));
+
+      const mainCreateEvents = gameMock.state.events.filter(
+        (e) =>
+          e.type === 'MARKET_COMMAND' && e.username === 'main_gold_stale' && e.action === 'create',
+      );
+      assert.equal(mainCreateEvents.length, 2, 'mine 命中存档更新只应重查 mine，绝不重复 create');
+      assert.equal(manager.requireSession(mainAcc.id).characterStore.role.money, 38633);
+      assert.ok((gameMock.state.roles.get('main_gold_stale').loginCount || 0) >= 3);
+      assert.ok((gameMock.state.roles.get('alt_gold_stale_1').loginCount || 0) >= 2);
+      assert.equal(manager.requireSession(mainAcc.id).controller.enabled, true);
+      assert.equal(manager.requireSession(alt1.id).controller.enabled, true);
     } finally {
       await server.close();
       manager.shutdown();

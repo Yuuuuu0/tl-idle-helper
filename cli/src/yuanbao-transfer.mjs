@@ -21,6 +21,47 @@ function createHttpError(statusCode, message) {
 }
 
 /**
+ * 校验并规范化货币归集类型（undefined / null / 空串默认 yuanbao）。
+ *
+ * @param {unknown} currency 原始货币类型参数
+ * @returns {'yuanbao' | 'gold'} 规范化后的货币类型
+ */
+function normalizeTransferCurrency(currency) {
+  if (currency === undefined || currency === null || currency === '') {
+    return 'yuanbao';
+  }
+  if (currency === 'yuanbao' || currency === 'gold') {
+    return currency;
+  }
+  throw createHttpError(400, 'currency 仅支持 yuanbao 或 gold');
+}
+
+/**
+ * 解析并校验非负安全整数参数（undefined / null / 空串默认 0）。
+ *
+ * @param {unknown} rawValue 原始输入值
+ * @param {string} fieldName 参数字段名（用于错误提示）
+ * @returns {number} 合法的非负安全整数
+ */
+function parseNonNegativeSafeInteger(rawValue, fieldName) {
+  if (rawValue === undefined || rawValue === null || rawValue === '') {
+    return 0;
+  }
+  if (
+    typeof rawValue === 'boolean' ||
+    (typeof rawValue !== 'number' && typeof rawValue !== 'string') ||
+    (typeof rawValue === 'string' && rawValue.trim() === '')
+  ) {
+    throw createHttpError(400, `${fieldName} 必须为非负整数`);
+  }
+  const num = Number(rawValue);
+  if (!Number.isSafeInteger(num) || num < 0) {
+    throw createHttpError(400, `${fieldName} 必须为非负整数`);
+  }
+  return num;
+}
+
+/**
  * 计算商会元宝成交手续费（1% 向上取整）。
  *
  * @param {number} price 成交总价（元宝）
@@ -28,6 +69,18 @@ function createHttpError(statusCode, message) {
  */
 export function calculateMarketYuanbaoFee(price) {
   return Math.ceil(Number(price) / 100);
+}
+
+/**
+ * 计算商会金币成交手续费（5% 向上取整，纯整数运算规避浮点误差）。
+ *
+ * @param {number} price 成交总价（铜币）
+ * @returns {number} 扣除的手续费铜币数
+ */
+export function calculateMarketGoldFee(price) {
+  const n = Math.floor(Number(price) || 0);
+  if (n <= 0) return 0;
+  return Math.floor((n + 19) / 20);
 }
 
 /**
@@ -94,6 +147,38 @@ function extractClaimYuanbao(claim) {
 }
 
 /**
+ * 提取单条商会待领记录或回包中的金币（铜币）数额（兼容 gold / moneyCopper / money 字段）。
+ *
+ * @param {object} claim 待领记录或回包对象
+ * @returns {number} 非负整数铜币数额
+ */
+function extractClaimGold(claim) {
+  if (!claim || typeof claim !== 'object') return 0;
+  const gold = Math.max(0, Math.floor(Number(claim.gold) || 0));
+  if (gold > 0) return gold;
+  const fallback = claim.moneyCopper ?? claim.money;
+  return Math.max(0, Math.floor(Number(fallback) || 0));
+}
+
+/**
+ * 根据可转余额与货币模式生成跳过原因提示文案。
+ *
+ * @param {number} transferAmount 可转金额（元宝或铜币）
+ * @param {boolean} isGold 是否为金币归集模式
+ * @returns {string} 跳过原因
+ */
+function getInsufficientBalanceReason(transferAmount, isGold) {
+  if (isGold) {
+    return transferAmount <= 0
+      ? '无可用金币'
+      : '可转铜币不足 2（扣除 5% 商会税后实收为 0）';
+  }
+  return transferAmount <= 0
+    ? '无可用元宝'
+    : '可转元宝不足 2（扣除 1% 商会税后实收为 0）';
+}
+
+/**
  * 判断错误是否属于服务端「角色存档已更新，请重新登录后重试」会话陈旧提示。
  *
  * @param {unknown} err 捕获的异常对象
@@ -125,12 +210,14 @@ function isSessionOnlineWithRole(session) {
  * @param {import('./account-session.mjs').AccountSession} session 目标账号会话
  * @param {number} [reconnectTimeoutMs=10000] 重连等待超时毫秒
  * @param {number} [battleStopTimeoutMs=2500] 重连后停战等待超时毫秒
+ * @param {string} [transferLabel='元宝归集'] 归集任务名称（用于日志文案）
  * @returns {Promise<void>}
  */
 async function reconnectSessionForFreshArchive(
   session,
   reconnectTimeoutMs = DEFAULT_COMMAND_TIMEOUT_MS,
   battleStopTimeoutMs = DEFAULT_BATTLE_STOP_TIMEOUT_MS,
+  transferLabel = '元宝归集',
 ) {
   if (!session || session._disposed) {
     throw new Error('账号会话不可用，无法自动重连');
@@ -138,7 +225,7 @@ async function reconnectSessionForFreshArchive(
   if (session.takeoverActive || session.connectionState === 'yielded') {
     throw new Error('账号当前已进入让位或弹窗接管状态，中止自动重连');
   }
-  session.controller?.log('元宝归集检测到角色存档已更新，正在自动重连刷新会话…', 'warning');
+  session.controller?.log(`${transferLabel}检测到角色存档已更新，正在自动重连刷新会话…`, 'warning');
   session.gameClient.disconnect();
   session.gameClient.connect();
 
@@ -491,10 +578,10 @@ async function ensureMainShouwuSupply(mainSession, needed, commandTimeoutMs) {
  *
  * @param {Array<object>} listings mine.listings 列表
  * @param {Set<string>} knownListingIds 创建前已有的挂单 ID 集合
- * @param {{ targetId: number, price: number }} criteria 定向交易匹配条件
+ * @param {{ targetId: number, price: number, currency?: number }} criteria 定向交易匹配条件
  * @returns {string | number | null} 匹配到的挂单 ID
  */
-function findCreatedListingId(listings, knownListingIds, { targetId, price }) {
+function findCreatedListingId(listings, knownListingIds, { targetId, price, currency = 2 }) {
   const list = Array.isArray(listings) ? listings : [];
   const matchesCriteria = (item) => {
     if (
@@ -504,7 +591,7 @@ function findCreatedListingId(listings, knownListingIds, { targetId, price }) {
       (item.state != null && item.state !== 'OPEN') ||
       Number(item.target_id ?? item.targetId) !== Number(targetId) ||
       Number(item.price) !== Number(price) ||
-      Number(item.currency) !== 2
+      Number(item.currency) !== Number(currency)
     ) {
       return false;
     }
@@ -522,14 +609,16 @@ function findCreatedListingId(listings, knownListingIds, { targetId, price }) {
 }
 
 /**
- * 小号元宝通过「首乌丹」定向交易一键归集至大号的核心编排函数。
+ * 小号元宝或金币通过「首乌丹」定向交易一键归集至大号的核心编排函数。
  *
  * @param {object} params 归集参数
  * @param {import('./account-manager.mjs').AccountManager} params.accountManager 账号管理器实例
  * @param {Function} params.normalizeServerUrl 服务端 URL 规范化函数
- * @param {string} params.mainAccountId 接收元宝的大号 ID
+ * @param {string} params.mainAccountId 接收货币的大号 ID
  * @param {Array<string>} [params.altAccountIds] 指定归集的小号 ID 列表（省略时默认取同区服全部 alt 账号）
- * @param {number} [params.reserveYuanbao=0] 每个小号保留的元宝数（非负整数）
+ * @param {'yuanbao' | 'gold'} [params.currency='yuanbao'] 归集货币类型（yuanbao=元宝，gold=金币/铜币）
+ * @param {number} [params.reserveYuanbao=0] 元宝模式下每个小号保留的元宝数（非负安全整数）
+ * @param {number} [params.reserveCopper=0] 金币模式下每个小号保留的铜币数（非负安全整数）
  * @param {number} [params.commandTimeoutMs=10000] 单条协议指令超时毫秒
  * @param {number} [params.battleStopTimeoutMs=2500] 停战等待超时毫秒
  * @returns {Promise<object>} 完整归集汇总结果
@@ -539,22 +628,29 @@ export async function executeYuanbaoTransfer({
   normalizeServerUrl,
   mainAccountId,
   altAccountIds,
+  currency,
   reserveYuanbao = 0,
+  reserveCopper = 0,
   commandTimeoutMs = DEFAULT_COMMAND_TIMEOUT_MS,
   battleStopTimeoutMs = DEFAULT_BATTLE_STOP_TIMEOUT_MS,
 }) {
+  const currencyMode = normalizeTransferCurrency(currency);
+  const isGold = currencyMode === 'gold';
+  const currencyLabel = isGold ? '金币' : '元宝';
+  const transferLabel = isGold ? '金币归集' : '元宝归集';
+  const marketCurrency = isGold ? 1 : 2;
+
   if (!mainAccountId || typeof mainAccountId !== 'string') {
-    throw createHttpError(400, '请指定接收元宝的大号 mainAccountId');
+    throw createHttpError(400, `请指定接收${currencyLabel}的大号 mainAccountId`);
   }
   const mainSession = accountManager.requireSession(mainAccountId);
-  if (!isSessionOnlineWithRole(mainSession)) {
-    throw createHttpError(400, '接收元宝的大号当前未在线或角色数据尚未加载');
-  }
 
-  const hasReserve = reserveYuanbao !== undefined && reserveYuanbao !== null && reserveYuanbao !== '';
-  const reserve = hasReserve ? Number(reserveYuanbao) : 0;
-  if (!Number.isFinite(reserve) || reserve < 0 || !Number.isInteger(reserve)) {
-    throw createHttpError(400, 'reserveYuanbao 必须为非负整数');
+  const reserve = isGold
+    ? parseNonNegativeSafeInteger(reserveCopper, 'reserveCopper')
+    : parseNonNegativeSafeInteger(reserveYuanbao, 'reserveYuanbao');
+
+  if (!isSessionOnlineWithRole(mainSession)) {
+    throw createHttpError(400, `接收${currencyLabel}的大号当前未在线或角色数据尚未加载`);
   }
 
   const mainServerUrl = normalizeServerUrl(mainSession.config.serverUrl);
@@ -586,16 +682,27 @@ export async function executeYuanbaoTransfer({
   const executableAlts = [];
   for (const altSession of candidateSessions) {
     const accountId = altSession.config.id;
-    const baseItem = {
-      accountId,
-      label: altSession.config.label,
-      roleName: altSession.characterStore.role?.nickname || '',
-      status: 'skipped',
-      grossYuanbao: 0,
-      feeYuanbao: 0,
-      netYuanbao: 0,
-      reason: '',
-    };
+    const baseItem = isGold
+      ? {
+          accountId,
+          label: altSession.config.label,
+          roleName: altSession.characterStore.role?.nickname || '',
+          status: 'skipped',
+          grossCopper: 0,
+          feeCopper: 0,
+          netCopper: 0,
+          reason: '',
+        }
+      : {
+          accountId,
+          label: altSession.config.label,
+          roleName: altSession.characterStore.role?.nickname || '',
+          status: 'skipped',
+          grossYuanbao: 0,
+          feeYuanbao: 0,
+          netYuanbao: 0,
+          reason: '',
+        };
 
     if (normalizeServerUrl(altSession.config.serverUrl) !== mainServerUrl) {
       resultSlots.set(accountId, { ...baseItem, reason: '与大号不在同一区服' });
@@ -606,14 +713,14 @@ export async function executeYuanbaoTransfer({
       continue;
     }
 
-    const transferAmount = Math.floor(Number(altSession.characterStore.role.yuanbao) || 0) - reserve;
+    const currentBalance = isGold
+      ? Math.floor(Number(altSession.characterStore.role.money) || 0)
+      : Math.floor(Number(altSession.characterStore.role.yuanbao) || 0);
+    const transferAmount = currentBalance - reserve;
     if (transferAmount <= 1) {
       resultSlots.set(accountId, {
         ...baseItem,
-        reason:
-          transferAmount <= 0
-            ? '无可用元宝'
-            : '可转元宝不足 2（扣除 1% 商会税后实收为 0）',
+        reason: getInsufficientBalanceReason(transferAmount, isGold),
       });
       continue;
     }
@@ -625,22 +732,33 @@ export async function executeYuanbaoTransfer({
   let totalGross = 0;
   let totalFee = 0;
   let totalNet = 0;
-  let claimedYuanbao = 0;
+  let claimedAmount = 0;
   let withdrawnFromWarehouse = 0;
   let boughtFromShop = 0;
 
+  /**
+   * 按当前货币模式组装严格对齐接口契约的响应载荷。
+   *
+   * @returns {object} 归集响应结果
+   */
+  const buildResponse = () => ({
+    ok: true,
+    currency: currencyMode,
+    mainAccountId,
+    totalGross,
+    totalFee,
+    totalNet,
+    ...(isGold ? { claimedCopper: claimedAmount } : { claimedYuanbao: claimedAmount }),
+    autoSupply: {
+      withdrawnFromWarehouse,
+      boughtFromShop,
+    },
+    results: candidateSessions.map((s) => resultSlots.get(s.config.id)),
+    accounts: accountManager.listSummaries(),
+  });
+
   if (executableAlts.length === 0) {
-    return {
-      ok: true,
-      mainAccountId,
-      totalGross,
-      totalFee,
-      totalNet,
-      claimedYuanbao,
-      autoSupply: { withdrawnFromWarehouse, boughtFromShop },
-      results: candidateSessions.map((s) => resultSlots.get(s.config.id)),
-      accounts: accountManager.listSummaries(),
-    };
+    return buildResponse();
   }
 
   // 2. 安全停战并临时挂起大号与全部参与小号的托管（标记归集占用以防看门狗误杀连接，finally 保证恢复）
@@ -651,7 +769,7 @@ export async function executeYuanbaoTransfer({
     const wasEnabled = Boolean(session.controller?.enabled);
     savedAutopilotStates.set(session.config.id, wasEnabled);
     if (wasEnabled) {
-      session.controller.pause('正在执行元宝归集', false);
+      session.controller.pause(`正在执行${transferLabel}`, false);
     }
   }
 
@@ -690,7 +808,12 @@ export async function executeYuanbaoTransfer({
       if (!isStaleArchiveError(prepErr)) {
         throw prepErr;
       }
-      await reconnectSessionForFreshArchive(mainSession, commandTimeoutMs, battleStopTimeoutMs);
+      await reconnectSessionForFreshArchive(
+        mainSession,
+        commandTimeoutMs,
+        battleStopTimeoutMs,
+        transferLabel,
+      );
       const prepared = await prepareMainMarketState();
       stacks = prepared.stacks;
       initialMine = prepared.mineRes;
@@ -713,7 +836,7 @@ export async function executeYuanbaoTransfer({
     if (openListingCount >= MAX_OPEN_LISTINGS) {
       throw createHttpError(
         400,
-        `大号商会当前在售挂单已达 ${MAX_OPEN_LISTINGS} 条上限，请先清理后再执行元宝归集`,
+        `大号商会当前在售挂单已达 ${MAX_OPEN_LISTINGS} 条上限，请先清理后再执行${transferLabel}`,
       );
     }
 
@@ -740,7 +863,7 @@ export async function executeYuanbaoTransfer({
             mode: 'SALE',
             assets: [{ kind: 'BAG', id: String(stack.id), count: 1 }],
             price: listingPrice,
-            currency: 2,
+            currency: marketCurrency,
             targetId: targetRoleId,
             note: '',
           },
@@ -771,7 +894,12 @@ export async function executeYuanbaoTransfer({
         if (!isStaleArchiveError(firstMineErr)) {
           throw firstMineErr;
         }
-        await reconnectSessionForFreshArchive(mainSession, commandTimeoutMs, battleStopTimeoutMs);
+        await reconnectSessionForFreshArchive(
+          mainSession,
+          commandTimeoutMs,
+          battleStopTimeoutMs,
+          transferLabel,
+        );
         mineAfterCreate = await sendMarketCommand(
           mainSession,
           { action: 'mine', page: 1 },
@@ -781,6 +909,7 @@ export async function executeYuanbaoTransfer({
       return findCreatedListingId(mineAfterCreate.data?.listings, knownListingIds, {
         targetId: targetRoleId,
         price: listingPrice,
+        currency: marketCurrency,
       });
     };
 
@@ -797,12 +926,13 @@ export async function executeYuanbaoTransfer({
         continue;
       }
 
-      const currentYuanbao = Math.floor(Number(altSession.characterStore.role.yuanbao) || 0);
-      const price = Math.min(MAX_MARKET_PRICE, currentYuanbao - reserve);
+      const currentBalance = isGold
+        ? Math.floor(Number(altSession.characterStore.role.money) || 0)
+        : Math.floor(Number(altSession.characterStore.role.yuanbao) || 0);
+      const price = Math.min(MAX_MARKET_PRICE, currentBalance - reserve);
       if (price <= 1) {
         slot.status = 'skipped';
-        slot.reason =
-          price <= 0 ? '无可用元宝' : '可转元宝不足 2（扣除 1% 商会税后实收为 0）';
+        slot.reason = getInsufficientBalanceReason(price, isGold);
         continue;
       }
 
@@ -816,7 +946,12 @@ export async function executeYuanbaoTransfer({
           if (!isStaleArchiveError(firstCreateErr)) {
             throw firstCreateErr;
           }
-          await reconnectSessionForFreshArchive(mainSession, commandTimeoutMs, battleStopTimeoutMs);
+          await reconnectSessionForFreshArchive(
+            mainSession,
+            commandTimeoutMs,
+            battleStopTimeoutMs,
+            transferLabel,
+          );
           const refreshedInv = await sendMarketCommand(
             mainSession,
             { action: 'inventory' },
@@ -852,7 +987,7 @@ export async function executeYuanbaoTransfer({
         listingId,
         legacyId: listingId,
         price,
-        currency: 2,
+        currency: marketCurrency,
       };
       try {
         try {
@@ -862,7 +997,12 @@ export async function executeYuanbaoTransfer({
             throw firstBuyErr;
           }
           // 小号命中「角色存档已更新」时自动重连该小号刷新会话，并对同一挂单重试一次购买
-          await reconnectSessionForFreshArchive(altSession, commandTimeoutMs, battleStopTimeoutMs);
+          await reconnectSessionForFreshArchive(
+            altSession,
+            commandTimeoutMs,
+            battleStopTimeoutMs,
+            transferLabel,
+          );
           await sendMarketCommand(altSession, buyPayload, commandTimeoutMs);
         }
       } catch (buyErr) {
@@ -883,6 +1023,7 @@ export async function executeYuanbaoTransfer({
               mainSession,
               commandTimeoutMs,
               battleStopTimeoutMs,
+              transferLabel,
             );
             await sendMarketCommand(mainSession, cancelPayload, commandTimeoutMs);
           }
@@ -911,24 +1052,30 @@ export async function executeYuanbaoTransfer({
           );
         }
       } catch {
-        // 领回首乌丹失败不影响元宝转移主结果
+        // 领回首乌丹失败不影响货币转移主结果
       }
 
-      const feeYuanbao = calculateMarketYuanbaoFee(price);
-      const netYuanbao = price - feeYuanbao;
+      const fee = isGold ? calculateMarketGoldFee(price) : calculateMarketYuanbaoFee(price);
+      const net = price - fee;
       slot.status = 'ok';
-      slot.grossYuanbao = price;
-      slot.feeYuanbao = feeYuanbao;
-      slot.netYuanbao = netYuanbao;
+      if (isGold) {
+        slot.grossCopper = price;
+        slot.feeCopper = fee;
+        slot.netCopper = net;
+      } else {
+        slot.grossYuanbao = price;
+        slot.feeYuanbao = fee;
+        slot.netYuanbao = net;
+      }
       slot.reason = '';
 
       totalGross += price;
-      totalFee += feeYuanbao;
-      totalNet += netYuanbao;
+      totalFee += fee;
+      totalNet += net;
       successCount += 1;
     }
 
-    // 6. 大号统一领取商会待领元宝（异常隔离：单条或查询异常不抛 500，且支持一次存档更新自动重连重试）
+    // 6. 大号统一领取商会待领款项（异常隔离：单条或查询异常不抛 500，且支持一次存档更新自动重连重试）
     if (successCount > 0 && isSessionOnlineWithRole(mainSession)) {
       const attemptedClaimIds = new Set();
       let claimPhaseReconnected = false;
@@ -942,6 +1089,7 @@ export async function executeYuanbaoTransfer({
               mainSession,
               commandTimeoutMs,
               battleStopTimeoutMs,
+              transferLabel,
             );
             return await sendMarketCommand(mainSession, payload, commandTimeoutMs);
           }
@@ -955,49 +1103,70 @@ export async function executeYuanbaoTransfer({
           mainMine = await sendMainClaimCommand({ action: 'mine', page: 1 });
         } catch (mineErr) {
           mainSession.controller?.log(
-            `元宝归集后查询大号待领取列表失败（${mineErr?.message || '未知错误'}），可稍后在商会手动领取`,
+            `${transferLabel}后查询大号待领取列表失败（${mineErr?.message || '未知错误'}），可稍后在商会手动领取`,
             'warning',
           );
           break;
         }
         const mainClaims = Array.isArray(mainMine.data?.claims) ? mainMine.data.claims : [];
-        const yuanbaoClaims = mainClaims.filter((claim) => {
+        const targetClaims = mainClaims.filter((claim) => {
           if (!claim || claim.id == null) return false;
           const claimKey = String(claim.id);
           if (attemptedClaimIds.has(claimKey)) return false;
-          const amount = extractClaimYuanbao(claim);
-          if (amount > 0) return true;
-          if (knownClaimIds.has(claimKey)) return false;
           const hasAssets = Array.isArray(claim.assets) && claim.assets.length > 0;
-          const hasGold = Number(claim.gold) > 0;
-          return !hasAssets && !hasGold;
+          if (hasAssets) return false;
+          if (isGold) {
+            if (extractClaimGold(claim) > 0) return true;
+            if (knownClaimIds.has(claimKey)) return false;
+            return extractClaimYuanbao(claim) === 0;
+          }
+          if (extractClaimYuanbao(claim) > 0) return true;
+          if (knownClaimIds.has(claimKey)) return false;
+          return extractClaimGold(claim) === 0;
         });
-        if (yuanbaoClaims.length === 0) break;
+        if (targetClaims.length === 0) break;
 
-        for (const claim of yuanbaoClaims) {
+        for (const claim of targetClaims) {
           attemptedClaimIds.add(String(claim.id));
-          const beforeYb = Math.floor(Number(mainSession.characterStore.role?.yuanbao) || 0);
-          try {
-            const claimRes = await sendMainClaimCommand({ action: 'claim', claimId: claim.id });
-            const afterYb = Math.floor(Number(mainSession.characterStore.role?.yuanbao) || 0);
-            const explicitYb =
-              extractClaimYuanbao(claim) || extractClaimYuanbao(claimRes.data);
-            claimedYuanbao += explicitYb > 0 ? explicitYb : Math.max(0, afterYb - beforeYb);
-          } catch (claimErr) {
-            mainSession.controller?.log(
-              `领取商会元宝记录 #${claim.id} 失败（${claimErr?.message || '未知错误'}），将继续领取其余款项`,
-              'warning',
-            );
+          if (isGold) {
+            const beforeMoney = Math.floor(Number(mainSession.characterStore.role?.money) || 0);
+            try {
+              const claimRes = await sendMainClaimCommand({ action: 'claim', claimId: claim.id });
+              const afterMoney = Math.floor(Number(mainSession.characterStore.role?.money) || 0);
+              const explicitGold =
+                extractClaimGold(claim) || extractClaimGold(claimRes.data);
+              claimedAmount += explicitGold > 0 ? explicitGold : Math.max(0, afterMoney - beforeMoney);
+            } catch (claimErr) {
+              mainSession.controller?.log(
+                `领取商会${currencyLabel}记录 #${claim.id} 失败（${claimErr?.message || '未知错误'}），将继续领取其余款项`,
+                'warning',
+              );
+            }
+          } else {
+            const beforeYb = Math.floor(Number(mainSession.characterStore.role?.yuanbao) || 0);
+            try {
+              const claimRes = await sendMainClaimCommand({ action: 'claim', claimId: claim.id });
+              const afterYb = Math.floor(Number(mainSession.characterStore.role?.yuanbao) || 0);
+              const explicitYb =
+                extractClaimYuanbao(claim) || extractClaimYuanbao(claimRes.data);
+              claimedAmount += explicitYb > 0 ? explicitYb : Math.max(0, afterYb - beforeYb);
+            } catch (claimErr) {
+              mainSession.controller?.log(
+                `领取商会${currencyLabel}记录 #${claim.id} 失败（${claimErr?.message || '未知错误'}），将继续领取其余款项`,
+                'warning',
+              );
+            }
           }
         }
 
         const remainingTotal = Math.floor(Number(mainMine.data?.claimTotal) || 0);
-        if (remainingTotal <= yuanbaoClaims.length) break;
+        if (remainingTotal <= targetClaims.length) break;
       }
     }
 
+    const unitSuffix = isGold ? ' 铜' : '';
     mainSession.controller?.log(
-      `元宝归集完成：成功 ${successCount} 个小号，总额 ${totalGross}，手续费 ${totalFee}，实收 ${totalNet}，已领取 ${claimedYuanbao}`,
+      `${transferLabel}完成：成功 ${successCount} 个小号，总额 ${totalGross}${unitSuffix}，手续费 ${totalFee}${unitSuffix}，实收 ${totalNet}${unitSuffix}，已领取 ${claimedAmount}${unitSuffix}`,
     );
   } finally {
     // 7. 释放归集占用标志，并在尊重用户期间手动暂停的前提下恢复此前运行中的托管状态
@@ -1006,10 +1175,11 @@ export async function executeYuanbaoTransfer({
       const wasEnabled = savedAutopilotStates.get(session.config.id);
       if (wasEnabled) {
         const pausedByUser = session.controller?.lastPause?.byUser === true;
+        const lastPauseReason = String(session.controller?.lastPause?.reason || '');
         if (
           session.controller?.lastPause &&
           !pausedByUser &&
-          String(session.controller.lastPause.reason || '').includes('元宝归集')
+          (lastPauseReason.includes('元宝归集') || lastPauseReason.includes('金币归集'))
         ) {
           session.controller.lastPause = null;
         }
@@ -1033,18 +1203,5 @@ export async function executeYuanbaoTransfer({
     }
   }
 
-  return {
-    ok: true,
-    mainAccountId,
-    totalGross,
-    totalFee,
-    totalNet,
-    claimedYuanbao,
-    autoSupply: {
-      withdrawnFromWarehouse,
-      boughtFromShop,
-    },
-    results: candidateSessions.map((s) => resultSlots.get(s.config.id)),
-    accounts: accountManager.listSummaries(),
-  };
+  return buildResponse();
 }

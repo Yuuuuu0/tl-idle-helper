@@ -599,22 +599,35 @@ export class AccountManager extends EventEmitter {
   }
 
   /**
-   * 通过非绑定「首乌丹」商会定向交易，将同区服小号元宝一键归集至指定大号。
+   * 通过非绑定「首乌丹」商会定向交易，将同区服小号元宝或金币一键归集至指定大号。
    *
    * @param {object} [params] 归集参数
-   * @param {string} params.mainAccountId 接收元宝的大号 ID
+   * @param {string} params.mainAccountId 接收货币的大号 ID
    * @param {Array<string>} [params.altAccountIds] 指定归集的小号 ID 数组（省略时默认取同区服全部 alt 账号）
-   * @param {number} [params.reserveYuanbao=0] 每个小号保留的元宝数
+   * @param {'yuanbao' | 'gold'} [params.currency='yuanbao'] 归集货币类型（yuanbao=元宝，gold=金币/铜币）
+   * @param {number} [params.reserveYuanbao=0] 元宝模式下每个小号保留的元宝数
+   * @param {number} [params.reserveCopper=0] 金币模式下每个小号保留的铜币数
    * @returns {Promise<object>} 完整归集汇总结果
    */
-  async transferYuanbao({ mainAccountId, altAccountIds, reserveYuanbao = 0 } = {}) {
+  async transferYuanbao({
+    mainAccountId,
+    altAccountIds,
+    currency,
+    reserveYuanbao = 0,
+    reserveCopper = 0,
+  } = {}) {
     if (!mainAccountId || typeof mainAccountId !== 'string') {
-      throw createHttpError(400, '请指定接收元宝的大号 mainAccountId');
+      throw createHttpError(
+        400,
+        currency === 'gold'
+          ? '请指定接收金币的大号 mainAccountId'
+          : '请指定接收元宝的大号 mainAccountId',
+      );
     }
     const mainSession = this.requireSession(mainAccountId);
     const lockKey = normalizeServerUrl(mainSession.config.serverUrl);
     if (this._yuanbaoTransferLocks.has(lockKey)) {
-      throw createHttpError(409, '当前区服正在执行元宝归集，请等待完成后重试');
+      throw createHttpError(409, '当前区服正在执行元宝/金币归集，请等待完成后重试');
     }
     if (this._itemTransferLocks.has(lockKey)) {
       throw createHttpError(409, '当前区服正在执行物品归集，请等待完成后重试');
@@ -627,7 +640,9 @@ export class AccountManager extends EventEmitter {
         normalizeServerUrl,
         mainAccountId,
         altAccountIds,
+        currency,
         reserveYuanbao,
+        reserveCopper,
         commandTimeoutMs: this.clientOptions?.yuanbaoCommandTimeoutMs,
         battleStopTimeoutMs: this.clientOptions?.yuanbaoBattleStopTimeoutMs,
       });
