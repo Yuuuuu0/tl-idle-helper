@@ -92,6 +92,18 @@ const hasYuanbao = computed(() => {
   return Math.floor(Number(props.account.role?.yuanbao) || 0) > 0;
 });
 
+const compactGoldText = computed(() => {
+  return formatStatsCoins(props.account.role?.money);
+});
+
+const exactGoldText = computed(() => {
+  return formatCoins(props.account.role?.money);
+});
+
+const hasGold = computed(() => {
+  return Math.floor(Number(props.account.role?.money) || 0) > 0;
+});
+
 const roleHeadline = computed(() => {
   const role = props.account.role;
   if (!role) return '';
@@ -183,18 +195,29 @@ function handleConfirmDelete() {
       </span>
     </div>
 
-    <!-- 行 2：角色身份、精确元宝徽标（标准与紧凑模式均可见）与当前地图 -->
+    <!-- 行 2：角色身份、资产徽标（紧凑模式展示金币与元宝，标准模式展示元宝）与当前地图 -->
     <div v-if="account.role" class="role-meta">
       <div class="role-meta-top">
         <span class="role-headline" :title="roleHeadline">{{ roleHeadline }}</span>
-        <span
-          class="yuanbao-badge tabular-nums"
-          :class="{ 'yuanbao-badge--zero': !hasYuanbao }"
-          :title="`当前角色精确元宝：${exactYuanbaoText} 元宝`"
-        >
-          <Gem :size="11" class="yuanbao-badge-icon" />
-          <span>{{ exactYuanbaoText }} 元宝</span>
-        </span>
+        <div class="role-currency-badges tabular-nums">
+          <span
+            v-if="compact"
+            class="gold-badge"
+            :class="{ 'gold-badge--zero': !hasGold }"
+            :title="`当前角色精确金币：${exactGoldText}`"
+          >
+            <Coins :size="10" class="gold-badge-icon" />
+            <span>{{ compactGoldText }}</span>
+          </span>
+          <span
+            class="yuanbao-badge"
+            :class="{ 'yuanbao-badge--zero': !hasYuanbao }"
+            :title="`当前角色精确元宝：${exactYuanbaoText} 元宝`"
+          >
+            <Gem :size="compact ? 10 : 11" class="yuanbao-badge-icon" />
+            <span>{{ exactYuanbaoText }} 元宝</span>
+          </span>
+        </div>
       </div>
       <div class="role-meta-sub">
         <span class="map-chip" :title="account.role.mapName || `地图 #${account.role.mapId}`">
@@ -473,7 +496,22 @@ function handleConfirmDelete() {
 
 .account-card--compact .role-meta {
   padding: 5px 8px;
-  gap: 2px;
+  gap: 3px;
+}
+
+.account-card--compact .role-meta-top {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.account-card--compact .role-headline {
+  flex: 1 1 76px;
+}
+
+.account-card--compact .yuanbao-badge {
+  padding: 1px 6px;
+  font-size: 10.5px;
+  gap: 3px;
 }
 
 .account-card--compact .card-footer {
@@ -640,16 +678,29 @@ function handleConfirmDelete() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
+  min-width: 0;
 }
 
 .role-headline {
   font-size: 12.5px;
   font-weight: 500;
   color: var(--text-primary);
+  min-width: 0;
+  flex: 1 1 auto;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.role-currency-badges {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  flex-shrink: 0;
+  margin-left: auto;
+  max-width: 100%;
 }
 
 .combat-power {
@@ -659,6 +710,40 @@ function handleConfirmDelete() {
   font-size: 10.5px;
   color: var(--gold);
   flex-shrink: 0;
+}
+
+.gold-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: #ffe2b8;
+  background: linear-gradient(135deg, rgba(255, 180, 84, 0.21) 0%, rgba(196, 122, 42, 0.1) 100%);
+  border: 1px solid rgba(255, 180, 84, 0.42);
+  box-shadow: inset 0 1px 0 rgba(255, 236, 204, 0.16);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.gold-badge-icon {
+  color: var(--amber);
+  flex-shrink: 0;
+}
+
+.gold-badge--zero {
+  color: var(--text-muted);
+  font-weight: 500;
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.08);
+  box-shadow: none;
+}
+
+.gold-badge--zero .gold-badge-icon {
+  color: var(--text-muted);
 }
 
 .yuanbao-badge {

@@ -261,17 +261,39 @@ export function closeAccountTakeover(id, reason = 'window_closed') {
 }
 
 /**
- * 执行小号元宝一键归集给大号（大号自动备齐首乌丹并逐一定向挂单，小号购买领回后大号统一收款）。
- * @param {{ mainAccountId: string, altAccountIds?: string[], reserveYuanbao?: number }} payload 归集参数
+ * 执行小号元宝或金币一键归集给大号（大号自动备齐首乌丹并逐一定向挂单，小号购买领回后大号统一收款）。
+ * 元宝模式（默认，1% 税）载荷：{ mainAccountId, altAccountIds, reserveYuanbao }；
+ * 金币模式（5% 税，单位铜币）载荷：{ mainAccountId, altAccountIds, currency: 'gold', reserveCopper }。
+ * @param {{
+ *   mainAccountId: string,
+ *   altAccountIds?: string[],
+ *   currency?: 'yuanbao'|'gold',
+ *   reserveYuanbao?: number,
+ *   reserveCopper?: number
+ * }} payload 归集参数
  * @returns {Promise<{
  *   ok: boolean,
+ *   currency?: 'yuanbao'|'gold',
  *   mainAccountId: string,
  *   totalGross: number,
  *   totalFee: number,
  *   totalNet: number,
- *   claimedYuanbao: number,
+ *   claimedYuanbao?: number,
+ *   claimedCopper?: number,
  *   autoSupply?: { withdrawnFromWarehouse?: number, boughtFromShop?: number },
- *   results: Array<object>,
+ *   results: Array<{
+ *     accountId: string,
+ *     label?: string,
+ *     roleName?: string,
+ *     status: 'ok'|'skipped'|'failed',
+ *     grossYuanbao?: number,
+ *     feeYuanbao?: number,
+ *     netYuanbao?: number,
+ *     grossCopper?: number,
+ *     feeCopper?: number,
+ *     netCopper?: number,
+ *     reason?: string
+ *   }>,
  *   accounts?: Array<object>,
  *   seq?: number
  * }>}

@@ -6,8 +6,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { compileScript, parse } from '@vue/compiler-sfc';
-import { computed, effectScope, nextTick, reactive, ref } from 'vue';
+import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc';
+import { computed, createSSRApp, effectScope, h, nextTick, reactive, ref } from 'vue';
+import { renderToString } from 'vue/server-renderer';
 import { parseTagged, stringifyTagged } from '../src/utils/serializer.js';
 import {
   formatCoins,
@@ -27,9 +28,15 @@ import {
   transferMatrixYuanbao,
 } from '../src/services/api.js';
 import {
+  COPPER_PER_GOLD,
+  MAX_MARKET_PRICE,
+  MAX_MARKET_YUANBAO,
   buildYuanbaoTransferPlan,
+  calcMarketGoldFee,
   calcMarketYuanbaoFee,
+  goldToCopper,
   pickDefaultMainAccountId,
+  summarizeCollectableAltGold,
   summarizeCollectableAltYuanbao,
 } from '../src/utils/yuanbao-transfer.js';
 import {
@@ -1051,6 +1058,7 @@ test('YuanbaoTransferModal 默认勾选同区服在线可转小号、快照刷�
     'AlertTriangle',
     'ArrowRight',
     'CheckCircle2',
+    'Coins',
     'Crown',
     'Gem',
     'Info',
@@ -1192,5 +1200,685 @@ test('YuanbaoTransferModal 默认勾选同区服在线可转小号、快照刷�
     );
   } finally {
     scope.stop();
+  }
+});
+
+test('金币归集 5% 纯整数商会税（含浮点边界）、金转铜换算、汇总与保留金币数过滤准确', () => {
+  assert.equal(COPPER_PER_GOLD, 10_000);
+  assert.equal(MAX_MARKET_PRICE, 2_000_000_000);
+  assert.equal(MAX_MARKET_YUANBAO, MAX_MARKET_PRICE);
+
+  // 5% 向上取整纯整数边界（含 IEEE 754 浮点 140 * 0.05 = 7.000000000000001 陷阱）
+  assert.equal(calcMarketGoldFee(0), 0);
+  assert.equal(calcMarketGoldFee(-100), 0);
+  assert.equal(calcMarketGoldFee(1), 1);
+  assert.equal(calcMarketGoldFee(2), 1);
+  assert.equal(calcMarketGoldFee(20), 1);
+  assert.equal(calcMarketGoldFee(21), 2);
+  assert.equal(calcMarketGoldFee(140), 7);
+  assert.equal(calcMarketGoldFee(10_000), 500);
+  assert.equal(calcMarketGoldFee(2_000_000_000), 100_000_000);
+
+  // 金转铜安全换算（支持整数与最多 4 位小数）
+  assert.equal(goldToCopper(0), 0);
+  assert.equal(goldToCopper(-5), 0);
+  assert.equal(goldToCopper(null), 0);
+  assert.equal(goldToCopper(50), 500_000);
+  assert.equal(goldToCopper(0.5), 5_000);
+  assert.equal(goldToCopper(0.01), 100);
+  assert.equal(goldToCopper(0.0001), 1);
+  assert.equal(goldToCopper(12.3456), 123_456);
+  assert.equal(goldToCopper('10.25'), 102_500);
+
+  const accounts = [
+    {
+      id: 'acc_main',
+      label: '主力大号',
+      roleTag: 'main',
+      serverUrl: 'https://tl2.jayczee.top:11212/',
+      connectionState: 'online',
+      role: { id: 1001, nickname: '乔峰', sect: 3, level: 88, yuanbao: 500, money: 2_000_000 },
+    },
+    {
+      id: 'acc_alt_rich',
+      label: '富小号',
+      roleTag: 'alt',
+      serverUrl: 'https://tl2.jayczee.top:11212',
+      connectionState: 'online',
+      role: { id: 2001, nickname: '虚竹', sect: 1, level: 70, yuanbao: 0, money: 1_500_000 },
+    },
+    {
+      id: 'acc_alt_1copper_left',
+      label: '临界小号',
+      roleTag: 'alt',
+      serverUrl: 'https://tl2.jayczee.top:11212',
+      connectionState: 'online',
+      role: { id: 2002, nickname: '段誉', sect: 7, level: 70, yuanbao: 0, money: 500_001 },
+    },
+    {
+      id: 'acc_alt_below_reserve',
+      label: '低于保留小号',
+      roleTag: 'alt',
+      serverUrl: 'https://tl2.jayczee.top:11212',
+      connectionState: 'online',
+      role: { id: 2003, nickname: '阿紫', sect: 6, level: 68, yuanbao: 0, money: 400_000 },
+    },
+    {
+      id: 'acc_alt_zero',
+      label: '零金币小号',
+      roleTag: 'alt',
+      serverUrl: 'https://tl2.jayczee.top:11212',
+      connectionState: 'online',
+      role: { id: 2004, nickname: '木婉清', sect: 8, level: 65, yuanbao: 0, money: 0 },
+    },
+    {
+      id: 'acc_alt_off',
+      label: '离线小号',
+      roleTag: 'alt',
+      serverUrl: 'https://tl2.jayczee.top:11212',
+      connectionState: 'disconnected',
+      role: { id: 2005, nickname: '阿朱', sect: 5, level: 65, yuanbao: 0, money: 8_000_000 },
+    },
+    {
+      id: 'acc_alt_other',
+      label: '跨服小号',
+      roleTag: 'alt',
+      serverUrl: 'https://tl3.jayczee.top:11212',
+      connectionState: 'online',
+      role: { id: 3001, nickname: '王语嫣', sect: 9, level: 68, yuanbao: 0, money: 9_999_999 },
+    },
+  ];
+
+  // 侧边栏统计仅汇总同区服在线且 >= 2 铜的小号（1_500_000 + 500_001 + 400_000 = 2_400_001）
+  const goldStats = summarizeCollectableAltGold(accounts);
+  assert.equal(goldStats.eligibleAltCount, 3);
+  assert.equal(goldStats.totalGross, 2_400_001);
+  assert.equal(
+    goldStats.totalNet,
+    1_500_000 - calcMarketGoldFee(1_500_000) +
+      (500_001 - calcMarketGoldFee(500_001)) +
+      (400_000 - calcMarketGoldFee(400_000)),
+  );
+
+  // 保留 50 金（500,000 铜）时：仅 acc_alt_rich 可转 1,000,000 铜（税 50,000，净收 950,000）
+  const plan = buildYuanbaoTransferPlan({
+    accounts,
+    mainAccountId: 'acc_main',
+    currency: 'gold',
+    reserveGold: 50,
+    selectedAltIds: ['acc_alt_rich', 'acc_alt_1copper_left', 'acc_alt_below_reserve', 'acc_alt_off'],
+  });
+  assert.equal(plan.currency, 'gold');
+  assert.equal(plan.mainCurrentCopper, 2_000_000);
+  assert.equal(plan.reserveCopper, 500_000);
+  assert.equal(plan.otherServerAltCount, 1);
+  assert.deepEqual(plan.eligibleAltIds, ['acc_alt_rich']);
+  assert.deepEqual(plan.checkedAltIds, ['acc_alt_rich']);
+  assert.equal(plan.summary.selectedCount, 1);
+  assert.equal(plan.summary.totalGross, 1_000_000);
+  assert.equal(plan.summary.totalFee, 50_000);
+  assert.equal(plan.summary.totalNet, 950_000);
+  assert.equal(plan.summary.projectedMainCopper, 2_950_000);
+
+  const rowRich = plan.altRows.find((r) => r.accountId === 'acc_alt_rich');
+  assert.equal(rowRich.currentCopper, 1_500_000);
+  assert.equal(rowRich.feeCopper, 50_000);
+  assert.equal(rowRich.netCopper, 950_000);
+
+  const rowOneCopper = plan.altRows.find((r) => r.accountId === 'acc_alt_1copper_left');
+  assert.equal(rowOneCopper.eligible, false);
+  assert.equal(rowOneCopper.disabledReason, '≤1 铜扣税后实收为 0');
+
+  const rowBelow = plan.altRows.find((r) => r.accountId === 'acc_alt_below_reserve');
+  assert.equal(rowBelow.eligible, false);
+  assert.equal(rowBelow.disabledReason, '扣除保留额后无可用金币');
+
+  const rowZero = plan.altRows.find((r) => r.accountId === 'acc_alt_zero');
+  assert.equal(rowZero.eligible, false);
+  assert.equal(rowZero.disabledReason, '无可用金币');
+
+  // 显式传入 reserveCopper 时优先于 reserveGold
+  const explicitPlan = buildYuanbaoTransferPlan({
+    accounts,
+    mainAccountId: 'acc_main',
+    currency: 'gold',
+    reserveGold: 999,
+    reserveCopper: 100_000,
+    selectedAltIds: ['acc_alt_below_reserve'],
+  });
+  assert.equal(explicitPlan.reserveCopper, 100_000);
+  assert.equal(explicitPlan.summary.totalGross, 300_000);
+  assert.equal(explicitPlan.summary.totalFee, 15_000);
+  assert.equal(explicitPlan.summary.totalNet, 285_000);
+});
+
+/**
+ * 将 SFC 编译为可在 Node 中执行的组件对象（含 setup 与 SSR render）。
+ * @param {string} absPath 组件绝对路径
+ * @param {string[]} iconNames 需 stub 的 lucide-vue-next 图标名
+ * @returns {Promise<object>} 编译后的 Vue 组件定义
+ */
+async function loadCompiledSfcForSsr(absPath, iconNames) {
+  const src = fs.readFileSync(absPath, 'utf8');
+  const { descriptor, errors } = parse(src, { filename: absPath });
+  assert.equal(errors.length, 0, `${path.basename(absPath)} SFC 解析报错`);
+  const id = `test-${path.basename(absPath, '.vue')}`;
+  const compiledScript = compileScript(descriptor, { id });
+  const compiledTemplate = compileTemplate({
+    source: descriptor.template.content,
+    filename: absPath,
+    id,
+    ssr: true,
+    ssrCssVars: descriptor.cssVars,
+    compilerOptions: { bindingMetadata: compiledScript.bindings },
+  });
+  assert.equal(compiledTemplate.errors.length, 0, `${path.basename(absPath)} 模板编译报错`);
+
+  const iconStubCode = iconNames
+    .map((n) => `export const ${n}={name:'${n}',render(){return null}};`)
+    .join('');
+
+  const rewriteImports = (code) =>
+    code
+      .replace(/from\s+['"]vue['"]/g, `from "${import.meta.resolve('vue')}"`)
+      .replace(
+        /from\s+['"]vue\/server-renderer['"]/g,
+        `from "${import.meta.resolve('vue/server-renderer')}"`,
+      )
+      .replace(
+        /from\s+['"]ant-design-vue['"]/g,
+        'from "data:text/javascript,export const message = { warning(){}, success(){}, error(){} }"',
+      )
+      .replace(/from\s+['"]lucide-vue-next['"]/g, `from "data:text/javascript,${iconStubCode}"`)
+      .replace(
+        /from\s+['"](\.[^'"]+)['"]/g,
+        (_m, rel) => `from "${pathToFileURL(path.resolve(path.dirname(absPath), rel)).href}"`,
+      );
+
+  const scriptMod = await import(
+    `data:text/javascript;base64,${Buffer.from(rewriteImports(compiledScript.content), 'utf8').toString('base64')}`
+  );
+  const tplMod = await import(
+    `data:text/javascript;base64,${Buffer.from(rewriteImports(compiledTemplate.code), 'utf8').toString('base64')}`
+  );
+  return {
+    ...scriptMod.default,
+    ssrRender: tplMod.ssrRender,
+  };
+}
+
+/** 通用透明占位 Ant Design Vue 组件集合，供 SSR 渲染验证业务模板 */
+const PASS_THROUGH_ANTD_STUBS = [
+  'a-modal',
+  'a-tag',
+  'a-button',
+  'a-select',
+  'a-select-option',
+  'a-input-number',
+  'a-checkbox',
+  'a-radio-group',
+  'a-radio-button',
+  'a-tooltip',
+  'a-popconfirm',
+  'a-input',
+  'a-segmented',
+];
+
+function registerAntdStubs(app) {
+  for (const tag of PASS_THROUGH_ANTD_STUBS) {
+    app.component(tag, {
+      inheritAttrs: false,
+      setup(_props, { slots, attrs }) {
+        return () => {
+          const children = [];
+          if (slots.title) children.push(h('div', { class: 'stub-title' }, slots.title()));
+          if (slots.default) children.push(...slots.default());
+          return h('div', { 'data-antd': tag, ...attrs }, children);
+        };
+      },
+    });
+  }
+}
+
+test('YuanbaoTransferModal 支持切换金币模式、设置保留金币数、提交 currency=gold 载荷并渲染结果视图', async () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const modalPath = path.resolve(testDir, '../src/components/YuanbaoTransferModal.vue');
+  const iconNames = [
+    'AlertTriangle',
+    'ArrowRight',
+    'CheckCircle2',
+    'Coins',
+    'Crown',
+    'Gem',
+    'Info',
+    'Loader2',
+    'Package',
+    'RefreshCw',
+    'Server',
+    'ShieldCheck',
+    'Users',
+    'XCircle',
+  ];
+  const ModalComp = await loadCompiledSfcForSsr(modalPath, iconNames);
+
+  const accounts = ref([
+    {
+      id: 'acc_main',
+      label: '大号-逍遥',
+      roleTag: 'main',
+      serverUrl: 'https://tl2.jayczee.top:11212',
+      connectionState: 'online',
+      role: { id: 1, nickname: '段誉', sect: 9, level: 88, yuanbao: 2000, money: 5_000_000 },
+    },
+    {
+      id: 'acc_alt1',
+      label: '金库小号1',
+      roleTag: 'alt',
+      serverUrl: 'https://tl2.jayczee.top:11212',
+      connectionState: 'online',
+      role: { id: 2, nickname: '虚竹', sect: 1, level: 70, yuanbao: 0, money: 1_500_000 },
+    },
+    {
+      id: 'acc_alt2',
+      label: '小金库2',
+      roleTag: 'alt',
+      serverUrl: 'https://tl2.jayczee.top:11212',
+      connectionState: 'online',
+      role: { id: 3, nickname: '阿紫', sect: 6, level: 70, yuanbao: 300, money: 400_000 },
+    },
+  ]);
+
+  const executedPayloads = [];
+  const open = ref(false);
+  const initialCurrency = ref('yuanbao');
+  const props = reactive({
+    get open() {
+      return open.value;
+    },
+    get accounts() {
+      return accounts.value;
+    },
+    get initialCurrency() {
+      return initialCurrency.value;
+    },
+    async executor(payload) {
+      executedPayloads.push(payload);
+      return {
+        ok: true,
+        currency: 'gold',
+        mainAccountId: payload.mainAccountId,
+        totalGross: 1_000_000,
+        totalFee: 50_000,
+        totalNet: 950_000,
+        claimedCopper: 950_000,
+        autoSupply: { withdrawnFromWarehouse: 1, boughtFromShop: 0 },
+        results: [
+          {
+            accountId: 'acc_alt1',
+            label: '金库小号1',
+            roleName: '虚竹',
+            status: 'ok',
+            grossCopper: 1_000_000,
+            feeCopper: 50_000,
+            netCopper: 950_000,
+            reason: '',
+          },
+        ],
+      };
+    },
+  });
+
+  const scope = effectScope();
+  let bindings;
+  scope.run(() => {
+    bindings = ModalComp.setup(props, { expose() {}, emit() {} });
+  });
+
+  try {
+    // 1. 默认以元宝模式打开：仅 acc_alt2 有元宝
+    open.value = true;
+    await nextTick();
+    assert.equal(bindings.currencyMode.value, 'yuanbao');
+    assert.deepEqual(bindings.selectedAltIds.value, ['acc_alt2']);
+
+    // 2. 手动切换至金币模式：清空错误并自动勾选全部有金币小号
+    bindings.errorMessage.value = '上次失败';
+    bindings.currencyMode.value = 'gold';
+    await nextTick();
+    assert.equal(bindings.errorMessage.value, '');
+    assert.deepEqual(bindings.selectedAltIds.value, ['acc_alt1', 'acc_alt2']);
+
+    // 3. WS 后台刷新 accounts 数组引用不得重置用户勾选
+    accounts.value = accounts.value.map((a) => ({ ...a }));
+    await nextTick();
+    assert.deepEqual(bindings.selectedAltIds.value, ['acc_alt1', 'acc_alt2']);
+
+    // 4. 设置小号保留金币数为 50 金（500,000 铜）：acc_alt2（40 金）被自动剔除，仅剩 acc_alt1 可转 100 金
+    bindings.reserveGold.value = 50;
+    await nextTick();
+    assert.deepEqual(bindings.selectedAltIds.value, ['acc_alt1']);
+    assert.equal(bindings.plan.value.reserveCopper, 500_000);
+    assert.equal(bindings.plan.value.summary.totalGross, 1_000_000);
+    assert.equal(bindings.plan.value.summary.totalFee, 50_000);
+    assert.equal(bindings.plan.value.summary.totalNet, 950_000);
+    assert.equal(bindings.plan.value.summary.projectedMainCopper, 5_950_000);
+
+    // 5. 提交金币归集，验证严格契约载荷与结果汇总
+    await bindings.handleExecuteTransfer();
+    assert.equal(executedPayloads.length, 1);
+    assert.deepEqual(executedPayloads[0], {
+      mainAccountId: 'acc_main',
+      altAccountIds: ['acc_alt1'],
+      currency: 'gold',
+      reserveCopper: 500_000,
+    });
+    assert.equal(bindings.resultMeta.value.isGold, true);
+    assert.equal(bindings.resultMeta.value.taxRateText, '5%');
+    assert.equal(bindings.resultMeta.value.headline, '小号金币归集已完成');
+    assert.equal(bindings.resultMeta.value.claimedAmount, 950_000);
+    assert.equal(bindings.resultMeta.value.rows[0].netAmount, 950_000);
+
+    // 6. 验证以 initialCurrency='gold' 重新打开时直接进入金币模式并重置保留额
+    open.value = false;
+    await nextTick();
+    initialCurrency.value = 'gold';
+    open.value = true;
+    await nextTick();
+    assert.equal(bindings.currencyMode.value, 'gold');
+    assert.equal(bindings.reserveGold.value, 0);
+    assert.deepEqual(bindings.selectedAltIds.value, ['acc_alt1', 'acc_alt2']);
+  } finally {
+    scope.stop();
+  }
+
+  // 7. SSR 渲染预览态（initialCurrency='gold'）与结果态模板，确认无渲染异常且展示 5% 税与保留金币文案
+  const previewApp = createSSRApp(ModalComp, {
+    open: true,
+    accounts: accounts.value,
+    initialCurrency: 'gold',
+    executor: async () => ({ ok: true }),
+  });
+  registerAntdStubs(previewApp);
+  const previewHtml = await renderToString(previewApp);
+  assert.match(previewHtml, /小号金币一键归集/);
+  assert.match(previewHtml, /5% 商会税/);
+  assert.match(previewHtml, /小号保留金币数/);
+  assert.match(previewHtml, /开始归集金币/);
+  assert.match(previewHtml, /150\.0金/);
+
+  // 渲染执行结果视图（通过包装组件控制内部 transferResult 场景：模拟执行后展示结果明细）
+  const resultOnlyComp = {
+    ssrRender: ModalComp.ssrRender,
+    setup() {
+      const inner = ModalComp.setup(
+        {
+          open: true,
+          accounts: accounts.value,
+          initialCurrency: 'gold',
+          executor: async () => ({ ok: true }),
+        },
+        { expose() {}, emit() {} },
+      );
+      inner.transferResult.value = {
+        ok: true,
+        currency: 'gold',
+        mainAccountId: 'acc_main',
+        totalGross: 1_000_000,
+        totalFee: 50_000,
+        totalNet: 950_000,
+        claimedCopper: 950_000,
+        autoSupply: { withdrawnFromWarehouse: 1, boughtFromShop: 0 },
+        results: [
+          {
+            accountId: 'acc_alt1',
+            label: '金库小号1',
+            roleName: '虚竹',
+            status: 'ok',
+            grossCopper: 1_000_000,
+            feeCopper: 50_000,
+            netCopper: 950_000,
+            reason: '',
+          },
+        ],
+      };
+      return inner;
+    },
+  };
+  const resultApp = createSSRApp(resultOnlyComp);
+  registerAntdStubs(resultApp);
+  const resultHtml = await renderToString(resultApp);
+  assert.match(resultHtml, /小号金币归集已完成/);
+  assert.match(resultHtml, /大号实际到账金币/);
+  assert.match(resultHtml, /95\.00金/);
+  assert.match(resultHtml, /95金/);
+  assert.match(resultHtml, /5% 商会手续费/);
+  assert.match(resultHtml, /实收 \+95\.00金/);
+});
+
+test('AccountCard 紧凑模式同时展示金币徽标与元宝徽标，标准模式保留下方资产格并隐藏紧凑金币徽标', async () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const cardPath = path.resolve(testDir, '../src/components/AccountCard.vue');
+  const iconNames = [
+    'AlertTriangle',
+    'AppWindow',
+    'ArrowRightLeft',
+    'Clock',
+    'Coins',
+    'Crown',
+    'Edit3',
+    'ExternalLink',
+    'Gem',
+    'KeyRound',
+    'Loader2',
+    'MapPin',
+    'Pause',
+    'Play',
+    'Power',
+    'RotateCcw',
+    'Server',
+    'ShieldAlert',
+    'Swords',
+    'Trash2',
+    'Users',
+    'WifiOff',
+  ];
+  const CardComp = await loadCompiledSfcForSsr(cardPath, iconNames);
+
+  const sampleAccount = {
+    id: 'acc_main',
+    label: '主力大号',
+    username: 'hero01',
+    roleTag: 'main',
+    serverUrl: 'https://tl2.jayczee.top:11212',
+    connectionState: 'online',
+    autopilotEnabled: true,
+    battleStage: 'fighting',
+    reason: '野外挂机中',
+    role: {
+      id: 1001,
+      nickname: '乔峰',
+      sect: 3,
+      level: 88,
+      money: 1_234_567,
+      yuanbao: 888,
+      mapName: '雁门关',
+      combatPower: 98000,
+    },
+    incomePerHour: { exp: 500000, gold: 80000, potionCost: 10000, cotton: 2.5, mithril: 1.5 },
+  };
+
+  // 1. 紧凑模式：同时渲染 .gold-badge 与 .yuanbao-badge，并带有精确金银铜悬浮提示，隐藏 .metrics-grid
+  const compactApp = createSSRApp(CardComp, {
+    account: sampleAccount,
+    selected: true,
+    compact: true,
+    busy: false,
+    nowTick: Date.now(),
+  });
+  registerAntdStubs(compactApp);
+  const compactHtml = await renderToString(compactApp);
+  assert.match(compactHtml, /class="gold-badge"/);
+  assert.match(compactHtml, /title="当前角色精确金币：123金 45银 67铜"/);
+  assert.match(compactHtml, /123\.5金/);
+  assert.match(compactHtml, /class="yuanbao-badge"/);
+  assert.match(compactHtml, /888 元宝/);
+  assert.doesNotMatch(compactHtml, /metrics-grid/);
+
+  // 2. 紧凑模式零余额态：应用 .gold-badge--zero 与 .yuanbao-badge--zero 弱化样式
+  const zeroApp = createSSRApp(CardComp, {
+    account: {
+      ...sampleAccount,
+      role: { ...sampleAccount.role, money: 0, yuanbao: 0 },
+    },
+    selected: false,
+    compact: true,
+    busy: false,
+    nowTick: Date.now(),
+  });
+  registerAntdStubs(zeroApp);
+  const zeroHtml = await renderToString(zeroApp);
+  assert.match(zeroHtml, /gold-badge--zero/);
+  assert.match(zeroHtml, /yuanbao-badge--zero/);
+  assert.match(zeroHtml, /title="当前角色精确金币：0铜"/);
+
+  // 3. 标准模式：保留 .metrics-grid 与 .yuanbao-badge，顶部不重复渲染 .gold-badge
+  const stdApp = createSSRApp(CardComp, {
+    account: sampleAccount,
+    selected: false,
+    compact: false,
+    busy: false,
+    nowTick: Date.now(),
+  });
+  registerAntdStubs(stdApp);
+  const stdHtml = await renderToString(stdApp);
+  assert.match(stdHtml, /metrics-grid/);
+  assert.match(stdHtml, /class="yuanbao-badge"/);
+  assert.doesNotMatch(stdHtml, /gold-badge/);
+});
+
+test('AccountSidebar 归集入口聚合元宝与金币并按可归集币种智能传递初始模式，且本次改动零 Emoji', async () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const sidebarPath = path.resolve(testDir, '../src/components/AccountSidebar.vue');
+  const src = fs.readFileSync(sidebarPath, 'utf8');
+  const { descriptor } = parse(src, { filename: sidebarPath });
+  const compiled = compileScript(descriptor, { id: 'account-sidebar-test' });
+  const iconNames = [
+    'ArrowRight',
+    'Coins',
+    'Filter',
+    'Gem',
+    'LayoutList',
+    'Package',
+    'Pause',
+    'Play',
+    'Plus',
+    'Power',
+    'RefreshCw',
+    'Rows3',
+    'Search',
+    'Users',
+    'WifiOff',
+  ];
+  const rewritten = compiled.content
+    .replace(/from\s+['"]vue['"]/g, `from "${import.meta.resolve('vue')}"`)
+    .replace(
+      /from\s+['"]lucide-vue-next['"]/g,
+      `from "data:text/javascript,${iconNames.map((n) => `export const ${n}={}`).join(';')}"`,
+    )
+    .replace(
+      /from\s+['"]\.\/AccountCard\.vue['"]/g,
+      'from "data:text/javascript,export default {}"',
+    )
+    .replace(
+      /from\s+['"](\.[^'"]+)['"]/g,
+      (_m, rel) => `from "${pathToFileURL(path.resolve(path.dirname(sidebarPath), rel)).href}"`,
+    );
+
+  const mod = await import(
+    `data:text/javascript;base64,${Buffer.from(rewritten, 'utf8').toString('base64')}`
+  );
+
+  const accounts = ref([
+    {
+      id: 'acc_main',
+      label: '大号',
+      roleTag: 'main',
+      serverUrl: 'https://tl2.jayczee.top:11212',
+      connectionState: 'online',
+      role: { id: 1, nickname: '乔峰', yuanbao: 100, money: 100_000 },
+    },
+    {
+      id: 'acc_alt1',
+      label: '小号1',
+      roleTag: 'alt',
+      serverUrl: 'https://tl2.jayczee.top:11212',
+      connectionState: 'online',
+      role: { id: 2, nickname: '虚竹', yuanbao: 0, money: 850_000 },
+    },
+  ]);
+
+  const emitted = [];
+  const props = reactive({
+    get accounts() {
+      return accounts.value;
+    },
+    selectedAccountId: 'acc_main',
+    loading: false,
+    busyMap: {},
+    batchBusy: false,
+    nowTick: Date.now(),
+    externalFilter: 'all',
+  });
+
+  const scope = effectScope();
+  let bindings;
+  scope.run(() => {
+    bindings = mod.default.setup(props, {
+      expose() {},
+      emit(event, payload) {
+        emitted.push({ event, payload });
+      },
+    });
+  });
+
+  try {
+    // 元宝为 0 且金币 > 0 时，点击应向父组件传递 'gold'
+    assert.equal(bindings.onlyGoldCollectable.value, true);
+    assert.match(bindings.transferYuanbaoTooltip.value, /金币：1 个在线小号可归集 85\.00金/);
+    bindings.handleOpenTransferCurrency();
+    assert.deepEqual(emitted.at(-1), { event: 'open-transfer-yuanbao', payload: 'gold' });
+
+    // 元宝与金币均有余额时，Tooltip 同时列出两者，默认打开 'yuanbao'
+    accounts.value = [
+      accounts.value[0],
+      {
+        ...accounts.value[1],
+        role: { ...accounts.value[1].role, yuanbao: 500 },
+      },
+    ];
+    await nextTick();
+    assert.equal(bindings.onlyGoldCollectable.value, false);
+    assert.match(bindings.transferYuanbaoTooltip.value, /元宝：1 个在线小号可归集 500 元宝/);
+    assert.match(bindings.transferYuanbaoTooltip.value, /金币：1 个在线小号可归集 85\.00金/);
+    bindings.handleOpenTransferCurrency();
+    assert.deepEqual(emitted.at(-1), { event: 'open-transfer-yuanbao', payload: 'yuanbao' });
+  } finally {
+    scope.stop();
+  }
+
+  // 零 Emoji 守卫：校验本次涉及的全部前端源码
+  const EMOJI_RE = /\p{Extended_Pictographic}/u;
+  const checkedFiles = [
+    '../src/utils/yuanbao-transfer.js',
+    '../src/services/api.js',
+    '../src/components/YuanbaoTransferModal.vue',
+    '../src/components/AccountSidebar.vue',
+    '../src/components/AccountCard.vue',
+    '../src/App.vue',
+  ];
+  for (const rel of checkedFiles) {
+    const content = fs.readFileSync(path.resolve(testDir, rel), 'utf8');
+    const hit = content.match(EMOJI_RE);
+    assert.equal(hit, null, `${rel} 不得包含 Emoji：${hit?.[0]}`);
   }
 });

@@ -110,6 +110,7 @@ const sidebarFilter = ref('all');
 const backupModalOpen = ref(false);
 const scriptModalOpen = ref(false);
 const transferModalOpen = ref(false);
+const transferModalCurrency = ref('yuanbao');
 const itemTransferModalOpen = ref(false);
 const gemSynthModalOpen = ref(false);
 const tradeCatalogModalOpen = ref(false);
@@ -266,7 +267,8 @@ function openCloneModal(sourceId = null) {
   cloneModalOpen.value = true;
 }
 
-function openTransferYuanbaoModal() {
+function openTransferYuanbaoModal(initialCurrency = 'yuanbao') {
+  transferModalCurrency.value = initialCurrency === 'gold' ? 'gold' : 'yuanbao';
   transferModalOpen.value = true;
 }
 
@@ -399,6 +401,7 @@ async function handleCloneSubmit(payload) {
       <YuanbaoTransferModal
         v-model:open="transferModalOpen"
         :accounts="accounts"
+        :initial-currency="transferModalCurrency"
         :executor="handleTransferYuanbao"
       />
 

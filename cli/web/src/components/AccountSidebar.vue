@@ -6,6 +6,7 @@
 import { computed, ref, watch } from 'vue';
 import {
   ArrowRight,
+  Coins,
   Filter,
   Gem,
   LayoutList,
@@ -21,8 +22,11 @@ import {
   WifiOff,
 } from 'lucide-vue-next';
 import AccountCard from './AccountCard.vue';
-import { formatExactYuanbao } from '../utils/format.js';
-import { summarizeCollectableAltYuanbao } from '../utils/yuanbao-transfer.js';
+import { formatCoins, formatExactYuanbao, formatStatsCoins } from '../utils/format.js';
+import {
+  summarizeCollectableAltGold,
+  summarizeCollectableAltYuanbao,
+} from '../utils/yuanbao-transfer.js';
 
 const props = defineProps({
   accounts: {
@@ -125,22 +129,48 @@ const batchCounts = computed(() => {
   return { connectable, startable, pausable, disconnectable };
 });
 
-/** 统计当前可归集的在线小号元宝总额 */
+/** 统计当前可归集的在线小号元宝与金币总额 */
 const collectableYuanbao = computed(() => summarizeCollectableAltYuanbao(props.accounts));
+const collectableGold = computed(() => summarizeCollectableAltGold(props.accounts));
+const hasCollectableCurrency = computed(
+  () => collectableYuanbao.value.totalGross > 0 || collectableGold.value.totalGross > 0,
+);
+const onlyGoldCollectable = computed(
+  () => collectableYuanbao.value.totalGross === 0 && collectableGold.value.totalGross > 0,
+);
 
 const canTransferYuanbao = computed(() => props.accounts.length >= 2);
 const canTransferItems = computed(() => props.accounts.length >= 2);
 
 const transferYuanbaoTooltip = computed(() => {
   if (!canTransferYuanbao.value) {
-    return '至少需要 2 个账号才能执行小号元宝一键归集';
+    return '至少需要 2 个账号才能执行小号元宝/金币一键归集';
   }
-  const { eligibleAltCount, totalGross, totalNet } = collectableYuanbao.value;
-  if (eligibleAltCount > 0) {
-    return `当前 ${eligibleAltCount} 个在线小号共有 ${formatExactYuanbao(totalGross)} 元宝可归集（扣除 1% 商会税预计净收 ${formatExactYuanbao(totalNet)} 元宝）`;
+  const yb = collectableYuanbao.value;
+  const gd = collectableGold.value;
+  const parts = [];
+  if (yb.eligibleAltCount > 0) {
+    parts.push(
+      `元宝：${yb.eligibleAltCount} 个在线小号可归集 ${formatExactYuanbao(yb.totalGross)} 元宝（扣 1% 税预计净收 ${formatExactYuanbao(yb.totalNet)} 元宝）`,
+    );
   }
-  return '打开元宝归集弹窗，检查同区服小号元宝余额并一键归集给大号';
+  if (gd.eligibleAltCount > 0) {
+    parts.push(
+      `金币：${gd.eligibleAltCount} 个在线小号可归集 ${formatStatsCoins(gd.totalGross)}（精确 ${formatCoins(gd.totalGross)}，扣 5% 税预计净收 ${formatStatsCoins(gd.totalNet)}）`,
+    );
+  }
+  if (parts.length > 0) {
+    return parts.join('；');
+  }
+  return '打开元宝/金币归集弹窗，检查同区服在线小号余额并一键归集给大号';
 });
+
+/**
+ * 打开货币归集弹窗：当仅金币可归集时自动以金币模式打开，否则默认元宝模式。
+ */
+function handleOpenTransferCurrency() {
+  emit('open-transfer-yuanbao', onlyGoldCollectable.value ? 'gold' : 'yuanbao');
+}
 
 const transferItemsTooltip = computed(() => {
   if (!canTransferItems.value) {
@@ -283,19 +313,23 @@ const filteredAccounts = computed(() => {
         </a-popconfirm>
       </div>
 
-      <!-- 小号资产双归集操作区（归集元宝 + 归集物品） -->
+      <!-- 小号资产双归集操作区（归集元宝/金币 + 归集物品） -->
       <div v-if="accounts.length > 0" class="gather-bar">
         <a-tooltip :title="transferYuanbaoTooltip">
           <a-button
             size="small"
             class="yuanbao-gather-btn"
-            :class="{ 'yuanbao-gather-btn--ready': canTransferYuanbao && collectableYuanbao.totalGross > 0 }"
+            :class="{
+              'yuanbao-gather-btn--ready': canTransferYuanbao && hasCollectableCurrency,
+              'yuanbao-gather-btn--gold-only': canTransferYuanbao && onlyGoldCollectable,
+            }"
             :disabled="!canTransferYuanbao"
-            @click="emit('open-transfer-yuanbao')"
+            @click="handleOpenTransferCurrency"
           >
             <span class="gather-btn-left">
-              <Gem :size="13" class="gather-gem-icon" />
-              <span class="gather-btn-title">归集元宝</span>
+              <Coins v-if="onlyGoldCollectable" :size="13" class="gather-coin-icon" />
+              <Gem v-else :size="13" class="gather-gem-icon" />
+              <span class="gather-btn-title">归集元宝/金币</span>
             </span>
             <span class="gather-btn-right tabular-nums">
               <template v-if="!canTransferYuanbao">
@@ -304,6 +338,17 @@ const filteredAccounts = computed(() => {
               <template v-else-if="collectableYuanbao.totalGross > 0">
                 <span class="gather-amount-pill">
                   {{ formatExactYuanbao(collectableYuanbao.totalGross) }}
+                </span>
+                <span
+                  v-if="collectableGold.totalGross > 0"
+                  class="gather-amount-pill gather-amount-pill--gold gather-amount-pill--secondary"
+                >
+                  {{ formatStatsCoins(collectableGold.totalGross) }}
+                </span>
+              </template>
+              <template v-else-if="collectableGold.totalGross > 0">
+                <span class="gather-amount-pill gather-amount-pill--gold">
+                  {{ formatStatsCoins(collectableGold.totalGross) }}
                 </span>
               </template>
               <template v-else>
@@ -473,7 +518,7 @@ const filteredAccounts = computed(() => {
 
 .gather-bar {
   display: grid;
-  grid-template-columns: minmax(0, 1.24fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.48fr) minmax(0, 1fr);
   gap: 6px;
 }
 
@@ -482,10 +527,11 @@ const filteredAccounts = computed(() => {
   display: flex !important;
   align-items: center;
   justify-content: space-between !important;
+  gap: 6px;
   width: 100%;
   min-width: 0;
   height: 30px !important;
-  padding: 0 9px !important;
+  padding: 0 8px !important;
   border-radius: 7px !important;
   background: linear-gradient(135deg, rgba(28, 25, 19, 0.92) 0%, rgba(20, 21, 27, 0.96) 100%) !important;
   border: 1px solid rgba(226, 189, 107, 0.24) !important;
@@ -503,9 +549,20 @@ const filteredAccounts = computed(() => {
   box-shadow: inset 0 1px 0 rgba(255, 244, 214, 0.16), 0 4px 14px rgba(0, 0, 0, 0.28);
 }
 
+.yuanbao-gather-btn--gold-only:not(:disabled) {
+  background: linear-gradient(135deg, rgba(255, 180, 84, 0.19) 0%, rgba(31, 25, 18, 0.94) 55%, rgba(21, 22, 28, 0.96) 100%) !important;
+  border-color: rgba(255, 180, 84, 0.54) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 232, 194, 0.16), 0 4px 14px rgba(0, 0, 0, 0.28);
+}
+
 .yuanbao-gather-btn:not(:disabled):hover {
   border-color: rgba(242, 211, 138, 0.78) !important;
   background: linear-gradient(135deg, rgba(226, 189, 107, 0.26) 0%, rgba(35, 31, 22, 0.95) 60%, rgba(24, 26, 33, 0.98) 100%) !important;
+}
+
+.yuanbao-gather-btn--gold-only:not(:disabled):hover {
+  border-color: rgba(255, 198, 120, 0.8) !important;
+  background: linear-gradient(135deg, rgba(255, 180, 84, 0.28) 0%, rgba(36, 29, 20, 0.95) 60%, rgba(24, 26, 33, 0.98) 100%) !important;
 }
 
 .item-gather-btn:not(:disabled):hover {
@@ -513,16 +570,29 @@ const filteredAccounts = computed(() => {
   background: linear-gradient(135deg, rgba(108, 203, 95, 0.2) 0%, rgba(25, 32, 27, 0.95) 60%, rgba(22, 25, 32, 0.98) 100%) !important;
 }
 
-.gather-btn-left,
+.gather-btn-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
 .gather-btn-right {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  justify-content: flex-end;
+  gap: 3px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .gather-gem-icon {
   color: var(--gold-bright);
+  flex-shrink: 0;
+}
+
+.gather-coin-icon {
+  color: var(--amber);
   flex-shrink: 0;
 }
 
@@ -532,14 +602,16 @@ const filteredAccounts = computed(() => {
 }
 
 .gather-btn-title {
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
   color: #fff2ce;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.01em;
   white-space: nowrap;
 }
 
 .gather-amount-pill {
+  min-width: 0;
+  flex: 0 1 auto;
   padding: 1px 6px;
   border-radius: 999px;
   font-size: 10.5px;
@@ -549,6 +621,16 @@ const filteredAccounts = computed(() => {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.gather-amount-pill--gold {
+  color: #1a0f02;
+  background: linear-gradient(135deg, #ffc978 0%, #e19738 100%);
+}
+
+.gather-amount-pill--secondary {
+  padding: 1px 5px;
+  font-size: 10px;
 }
 
 .gather-cost-tag {
@@ -669,7 +751,8 @@ const filteredAccounts = computed(() => {
     min-width: 300px;
   }
 
-  .gather-cost-tag {
+  .gather-cost-tag,
+  .gather-amount-pill--secondary {
     display: none;
   }
 }
