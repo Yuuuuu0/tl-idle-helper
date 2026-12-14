@@ -696,14 +696,30 @@ export function useMatrixStore(options = {}) {
       }
       const added = Number(res?.summary?.addedCount) || 0;
       const total = Number(res?.totalCount ?? catalogItems.value.length);
-      const onlineNote = res?.summary?.onlineQueried
-        ? `（已扫描在线角色「${res.summary.onlineAccountLabel || '在线号'}」与商会商品）`
-        : '（已提取前端静态库，连接任一账号上线可同步更多服务端道具）';
-      message.success(
-        added > 0
-          ? `物品清单同步完成：新增 ${added} 项，共收录 ${total} 项${onlineNote}`
-          : `物品清单已是最新，共收录 ${total} 项${onlineNote}`,
-      );
+      const frontendFetched = res?.summary?.frontendFetched !== false;
+      const frontendError = String(res?.summary?.frontendError || '').trim();
+      const onlineQueried = Boolean(res?.summary?.onlineQueried);
+      if (!frontendFetched) {
+        const addedPart = added > 0 ? `新增 ${added} 项，` : '';
+        if (onlineQueried) {
+          message.warning(
+            `已扫描在线角色「${res.summary.onlineAccountLabel || '在线号'}」，但前端静态库拉取失败（${frontendError || '未知错误'}）；${addedPart}当前共收录 ${total} 项`,
+          );
+        } else {
+          message.warning(
+            `拉取游戏前端静态库失败：${frontendError || '未知错误'}（当前共收录 ${total} 项）`,
+          );
+        }
+      } else {
+        const onlineNote = onlineQueried
+          ? `（已扫描在线角色「${res.summary.onlineAccountLabel || '在线号'}」与商会商品）`
+          : '（已提取前端静态库，连接任一账号上线可同步更多服务端道具）';
+        message.success(
+          added > 0
+            ? `物品清单同步完成：新增 ${added} 项，共收录 ${total} 项${onlineNote}`
+            : `物品清单已是最新，共收录 ${total} 项${onlineNote}`,
+        );
+      }
       return res;
     } catch (err) {
       message.error(`拉取游戏物品清单失败：${err.message}`);

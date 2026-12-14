@@ -116,13 +116,17 @@ export function inferItemCategory(raw) {
     name.includes('万灵石') ||
     name.includes('燕弦') ||
     name.includes('兵魄') ||
+    name.includes('秦皇珠') ||
     name.includes('镶嵌符') ||
     name.includes('合成符') ||
     name.includes('摘除符') ||
+    name.includes('转移符') ||
     name.includes('雕琢符') ||
     name.includes('琢刻') ||
     name.includes('熔炼符') ||
     name.includes('刻铭符') ||
+    name.includes('萃取符') ||
+    name.includes('载效符') ||
     name.includes('打孔') ||
     name.includes('金刚锉') ||
     name.includes('金刚砂') ||
@@ -134,6 +138,58 @@ export function inferItemCategory(raw) {
     return 'consumable';
   }
   return 'other';
+}
+
+/**
+ * 从游戏首页 HTML 中提取主前端脚本候选 URL 列表（兼容 CDN 绝对地址与同源回退地址）。
+ *
+ * @param {string} html 游戏首页 HTML 文本
+ * @param {string} origin 游戏站点 origin
+ * @returns {Array<string>} 按优先级去重后的主脚本 URL 列表
+ */
+export function extractBundleUrlsFromHtml(html, origin = DEFAULT_GAME_SERVER_URL) {
+  if (typeof html !== 'string' || !html) return [];
+  const candidates = [];
+  const seen = new Set();
+  const pushUrl = (rawUrl) => {
+    try {
+      const resolved = new URL(rawUrl, origin).toString();
+      if (!seen.has(resolved)) {
+        seen.add(resolved);
+        candidates.push(resolved);
+      }
+    } catch {
+      // 忽略非法 URL
+    }
+  };
+
+  const scriptTagRe = /<script\b[^>]*>/gi;
+  const assetIndexPathRe = /(?:^|\/)assets\/index-[^/?#]+\.js(?:$|\?)/i;
+  let match;
+  while ((match = scriptTagRe.exec(html)) !== null) {
+    const srcMatch = match[0].match(/\ssrc\s*=\s*["']([^"']+)["']/i);
+    if (!srcMatch) continue;
+    const src = srcMatch[1].trim();
+    if (!assetIndexPathRe.test(src)) continue;
+    pushUrl(src);
+    // 若主脚本托管在独立 CDN，自动追加游戏源站同路径作为回退
+    try {
+      const parsed = new URL(src, origin);
+      if (parsed.origin !== new URL(origin).origin) {
+        pushUrl(`${parsed.pathname}${parsed.search}`);
+      }
+    } catch {
+      // 忽略解析失败
+    }
+  }
+
+  // 兜底提取内联 onerror 回退路径（如 fallback.src='/assets/index-xxx.js'）
+  const fallbackRe = /["'](\/assets\/index-[^"'?#]+\.js(?:\?[^"']*)?)["']/gi;
+  while ((match = fallbackRe.exec(html)) !== null) {
+    pushUrl(match[1]);
+  }
+
+  return candidates;
 }
 
 /**
@@ -168,15 +224,34 @@ export function extractItemsFromFrontendBundle(bundleText) {
     }
   }
 
-  // 匹配未加键引号的内联道具常量对象：{id:30503155,name:"宝石琢刻符",...}
-  const inlineItemRe = /\{\s*id\s*:\s*(\d+)\s*,\s*name\s*:\s*"([^"]+)"[^{}]{0,160}\}/g;
+  // 收集脚本内唯一绑定的正整数常量（用于解析如 Eu=20310004 与 {id:Eu,name:"秦皇珠",...}）
+  const uniqueNumericConsts = new Map();
+  const constRe =
+    /(?:^|[,;\s{(])([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(\d+(?:e\d+)?)(?=[,;\s})]|$)/g;
+  while ((match = constRe.exec(bundleText)) !== null) {
+    const val = Number(match[2]);
+    if (!Number.isSafeInteger(val) || val < 1000) continue;
+    const prev = uniqueNumericConsts.get(match[1]);
+    if (prev === undefined) {
+      uniqueNumericConsts.set(match[1], val);
+    } else if (prev !== val) {
+      uniqueNumericConsts.set(match[1], null);
+    }
+  }
+
+  // 匹配未加键引号的内联道具常量对象：{id:30503155,name:"宝石琢刻符",...} 或 {id:Eu,name:"秦皇珠",...}
+  const inlineItemRe =
+    /\{\s*id\s*:\s*(\d+|[A-Za-z_$][A-Za-z0-9_$]*)\s*,\s*name\s*:\s*"([^"]+)"[^{}]{0,180}\}/g;
   while ((match = inlineItemRe.exec(bundleText)) !== null) {
-    const id = toPositiveInt(match[1]);
+    const rawId = match[1];
+    const id = /^\d+$/.test(rawId)
+      ? toPositiveInt(rawId)
+      : toPositiveInt(uniqueNumericConsts.get(rawId));
     const name = match[2].trim();
     const snippet = match[0];
     if (!id || EXCLUDED_ITEM_IDS.has(id) || !name) continue;
-    // 排除地图定义（含 monsters / bgImage / region）与装备属性预览卡片（含 stats / skill）
-    if (/\b(?:monsters|bgImage|region|stats)\s*:/.test(snippet)) continue;
+    // 排除地图定义（含 monsters / bgImage / region）、外观槽位（含 slot）与装备属性预览卡片（含 stats）
+    if (/\b(?:monsters|bgImage|region|stats|slot)\s*:/.test(snippet)) continue;
     extracted.push({
       id,
       name,
@@ -683,8 +758,8 @@ export class ItemCatalog extends EventEmitter {
         };
       }
       const html = await htmlRes.text();
-      const scriptMatch = html.match(/<script[^>]+src=["'](\/assets\/index-[^"']+\.js)["']/i);
-      if (!scriptMatch) {
+      const bundleUrls = extractBundleUrlsFromHtml(html, origin);
+      if (bundleUrls.length === 0) {
         return {
           fetched: false,
           extractedCount: 0,
@@ -693,21 +768,33 @@ export class ItemCatalog extends EventEmitter {
         };
       }
 
-      const bundleUrl = new URL(scriptMatch[1], origin).toString();
-      const jsRes = await this.fetchImpl(bundleUrl, {
-        headers: { 'User-Agent': CHROME_USER_AGENT },
-        signal: AbortSignal.timeout(FRONTEND_FETCH_TIMEOUT_MS),
-      });
-      if (!jsRes.ok) {
+      let bundleText = '';
+      let lastError = '';
+      for (const bundleUrl of bundleUrls) {
+        try {
+          const jsRes = await this.fetchImpl(bundleUrl, {
+            headers: { 'User-Agent': CHROME_USER_AGENT },
+            signal: AbortSignal.timeout(FRONTEND_FETCH_TIMEOUT_MS),
+          });
+          if (jsRes.ok) {
+            bundleText = await jsRes.text();
+            break;
+          }
+          lastError = `拉取游戏前端脚本返回 HTTP ${jsRes.status}`;
+        } catch (err) {
+          lastError = err?.message || '拉取游戏前端脚本失败';
+        }
+      }
+
+      if (!bundleText) {
         return {
           fetched: false,
           extractedCount: 0,
           updatedCount: 0,
-          error: `拉取游戏前端脚本返回 HTTP ${jsRes.status}`,
+          error: lastError || '拉取游戏前端脚本失败',
         };
       }
 
-      const bundleText = await jsRes.text();
       const items = extractItemsFromFrontendBundle(bundleText);
       const updatedCount = this.ingestItems(items);
       return {

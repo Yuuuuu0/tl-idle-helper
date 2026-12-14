@@ -46,14 +46,16 @@ export const BUILTIN_STANDARD_ITEMS = [
   { id: 30503156, name: '琢刻分离符', category: 'material', type: 3, reqLevel: 1, desc: '分离双属性冥晶石' },
   { id: 30900056, name: '低级宝石熔炼符', category: 'material', type: 3, reqLevel: 1, desc: '1-4 级宝石熔炼转换' },
   { id: 30900057, name: '高级宝石熔炼符', category: 'material', type: 3, reqLevel: 1, desc: '5 级及以上宝石熔炼转换' },
+  { id: 30900104, name: '宝石转移符', category: 'material', type: 3, reqLevel: 1, desc: '转移装备已镶嵌宝石' },
   { id: 5273, name: '万灵石1级', category: 'material', type: 3, reqLevel: 10, desc: '兑换 10 级御赐精纺套' },
   { id: 5274, name: '万灵石2级', category: 'material', type: 3, reqLevel: 20, desc: '兑换 20 级御赐熟铜套' },
   { id: 5275, name: '万灵石3级', category: 'material', type: 3, reqLevel: 30, desc: '兑换 30 级御赐精钢套' },
   { id: 5276, name: '万灵石4级', category: 'material', type: 3, reqLevel: 40, desc: '兑换 40 级御赐黄金套' },
   { id: 5277, name: '万灵石5级', category: 'material', type: 3, reqLevel: 50, desc: '兑换 50 级御赐混沌套' },
   { id: 5281, name: '燕弦玉', category: 'material', type: 3, reqLevel: 50, desc: '兑换与洗炼燕侯装备' },
-  { id: 980302, name: '秦陵兵魄', category: 'material', type: 3, reqLevel: 1, desc: '神器进阶核心材料' },
+  { id: 980302, name: '秦陵兵魄', category: 'material', type: 3, reqLevel: 1, desc: '神器进阶与兑换秦武套装核心材料' },
   { id: 980303, name: '燕弦玄玉', category: 'material', type: 3, reqLevel: 1, desc: '神器进阶核心材料' },
+  { id: 20310004, name: '秦皇珠', category: 'material', type: 3, reqLevel: 1, desc: '兑换与强化秦武套装、装备开第四孔及兑换坐骑材料' },
   { id: null, name: '神兵符', category: 'material', type: 3, reqLevel: 56, desc: '新三环产出，用于兑换重楼装备' },
 
   // 珍兽与坐骑养成用品

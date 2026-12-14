@@ -5,7 +5,11 @@ import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { AccountManager } from '../src/account-manager.mjs';
 import { CharacterStore, ShopStore } from '../src/character-store.mjs';
-import { ItemCatalog, extractItemsFromFrontendBundle } from '../src/item-catalog.mjs';
+import {
+  ItemCatalog,
+  extractBundleUrlsFromHtml,
+  extractItemsFromFrontendBundle,
+} from '../src/item-catalog.mjs';
 import {
   DEFAULT_SCRIPT_PATH,
   TRADE_MAX_RULES,
@@ -148,6 +152,58 @@ describe('ItemCatalog 游戏物品清单采集、去重升级与持久化', () =
     assert.equal(res.updatedCount, 2);
     assert.equal(catalog.getSnapshot().items.find((i) => i.id === 51001001)?.name, '猫眼石(10级)');
     assert.equal(catalog.getSnapshot().items.find((i) => i.id === 30999999)?.name, '神级合成符');
+  });
+
+  it('syncFromGameFrontend 兼容 CDN 绝对脚本地址、同源回退与变量常量道具 ID 解析', async () => {
+    const cdnHtml =
+      '<!doctype html><script type="module" crossorigin src="https://tlbb-cdn.jayczee.cn/assets/index-CdnHash1.js" onerror="const fallback=document.createElement(\'script\');fallback.type=\'module\';fallback.src=\'/assets/index-CdnHash1.js\';this.replaceWith(fallback)"></script>';
+    const urls = extractBundleUrlsFromHtml(cdnHtml, 'https://tl2.jayczee.top:11212');
+    assert.deepEqual(urls, [
+      'https://tlbb-cdn.jayczee.cn/assets/index-CdnHash1.js',
+      'https://tl2.jayczee.top:11212/assets/index-CdnHash1.js',
+    ]);
+
+    const bundleWithConstId = `
+      const a=1,Eu=20319999,Dup=1001,Dup=1002;
+      const pearl={id:Eu,name:"测试秦皇珠",icon:"/appearance/v1/icons/pearl.png"};
+      const dupObj={id:Dup,name:"冲突变量不应解析"};
+      const hair={id:0,name:"初始发型",slot:0};
+    `;
+    const direct = extractItemsFromFrontendBundle(bundleWithConstId);
+    assert.deepEqual(direct, [{ id: 20319999, name: '测试秦皇珠', source: 'frontend' }]);
+
+    const requestedUrls = [];
+    const fallbackFetch = async (url) => {
+      const target = String(url);
+      requestedUrls.push(target);
+      if (target === 'https://tl2.jayczee.top:11212/') {
+        return { ok: true, status: 200, text: async () => cdnHtml };
+      }
+      if (target === 'https://tlbb-cdn.jayczee.cn/assets/index-CdnHash1.js') {
+        return { ok: false, status: 503, text: async () => '' };
+      }
+      if (target === 'https://tl2.jayczee.top:11212/assets/index-CdnHash1.js') {
+        return { ok: true, status: 200, text: async () => bundleWithConstId };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    };
+
+    const catalog = new ItemCatalog({
+      filePath: path.join(tempRoot, 'catalog-cdn-fallback.json'),
+      fetchImpl: fallbackFetch,
+    });
+    const res = await catalog.syncFromGameFrontend('https://tl2.jayczee.top:11212');
+    assert.equal(res.fetched, true);
+    assert.equal(res.extractedCount, 1);
+    assert.equal(res.updatedCount, 1);
+    assert.deepEqual(requestedUrls, [
+      'https://tl2.jayczee.top:11212/',
+      'https://tlbb-cdn.jayczee.cn/assets/index-CdnHash1.js',
+      'https://tl2.jayczee.top:11212/assets/index-CdnHash1.js',
+    ]);
+    assert.equal(catalog.getSnapshot().items.find((i) => i.id === 20319999)?.name, '测试秦皇珠');
+    assert.equal(catalog.getSnapshot().items.find((i) => i.id === 20310004)?.name, '秦皇珠');
+    assert.equal(catalog.getSnapshot().items.find((i) => i.id === 20310004)?.category, 'material');
   });
 });
 
