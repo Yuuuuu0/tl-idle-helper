@@ -3,8 +3,13 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import WebSocket, { WebSocketServer } from 'ws';
-import { DEFAULT_ASSET_CACHE_MAX_BYTES, GameAssetCache } from './asset-cache.mjs';
+import {
+  DEFAULT_ASSET_CACHE_MAX_BYTES,
+  GameAssetCache,
+  clientAcceptsGzip,
+} from './asset-cache.mjs';
 import { buildBrowserVendorBundle } from './runtime-loader.mjs';
 import { ScriptUpdater } from './script-updater.mjs';
 import { parseTagged, stringifyTagged } from './serializer.mjs';
@@ -114,6 +119,36 @@ function sendJson(res, statusCode, payload) {
     'Cache-Control': 'no-store',
   });
   res.end(body);
+}
+
+/**
+ * 发送支持按需 Gzip 压缩的 JSON 响应（供全服图鉴等大体积快照使用，显著减少传输带宽）。
+ *
+ * @param {http.IncomingMessage} req HTTP 请求对象
+ * @param {http.ServerResponse} res HTTP 响应对象
+ * @param {number} statusCode 状态码
+ * @param {unknown} payload JSON 响应负载
+ */
+function sendJsonCompressed(req, res, statusCode, payload) {
+  const bodyBuf = Buffer.from(JSON.stringify(payload), 'utf8');
+  if (bodyBuf.length >= 2048 && clientAcceptsGzip(req?.headers)) {
+    const gzipped = zlib.gzipSync(bodyBuf, { level: zlib.constants.Z_BEST_SPEED });
+    res.writeHead(statusCode, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Encoding': 'gzip',
+      'Content-Length': String(gzipped.length),
+      Vary: 'Accept-Encoding',
+    });
+    res.end(gzipped);
+    return;
+  }
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': String(bodyBuf.length),
+  });
+  res.end(bodyBuf);
 }
 
 /**
@@ -1597,13 +1632,13 @@ export class ControlServer {
       return;
     }
 
-    // GET /api/item-catalog（获取全矩阵共享的游戏物品清单与分类统计）
+    // GET /api/item-catalog（获取全矩阵共享的游戏物品清单与全服装备/套装图鉴）
     if (method === 'GET' && pathname === '/api/item-catalog') {
-      sendJson(res, 200, this.accountManager.getItemCatalog());
+      sendJsonCompressed(req, res, 200, this.accountManager.getItemCatalog());
       return;
     }
 
-    // POST /api/item-catalog/sync（主动从游戏前端与在线账号拉取同步最新物品清单）
+    // POST /api/item-catalog/sync（主动从游戏前端与在线账号拉取同步最新物品清单与全服图鉴）
     if (method === 'POST' && pathname === '/api/item-catalog/sync') {
       const body = await readOptionalJsonBody(req);
       const result = await this.accountManager.syncItemCatalog({
@@ -1616,12 +1651,14 @@ export class ControlServer {
           this._sendTagged(client.ws, {
             type: 'ITEM_CATALOG_UPDATED',
             totalCount: result.totalCount,
+            equipmentCount: result.equipmentCount,
+            equipSetCount: result.equipSetCount,
             lastSyncedAt: result.lastSyncedAt,
             summary: result.summary,
           });
         }
       }
-      sendJson(res, 200, result);
+      sendJsonCompressed(req, res, 200, result);
       return;
     }
 

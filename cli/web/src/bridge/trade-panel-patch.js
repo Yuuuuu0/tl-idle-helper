@@ -277,7 +277,7 @@ export function installTradePanelEnhancements(core) {
         : '';
     const catalogBtn =
       kind === 'sell'
-        ? '<button type="button" class="btn primary trade-catalog-open-btn" data-action="openTradeCatalog" data-catalog-tab="catalog">物品清单 / 自定义列表</button>'
+        ? '<button type="button" class="btn primary trade-catalog-open-btn" data-action="openTradeCatalog" data-catalog-tab="catalog">道具图鉴 / 上架列表</button>'
         : '';
 
     const actionsHtml =

@@ -1,10 +1,11 @@
 <script setup>
 /**
- * 商会游戏物品清单选品与自定义上架列表工作台弹窗。
+ * 全服道具图鉴与商会上架工作台弹窗。
  * 支持：
- * 1. 从全矩阵共享的游戏物品清单（内置基准 + 在线拉取）中分类检索、多选批量添加上架规则（无需背包持有）；
+ * 1. 从全矩阵共享的可交易游戏物品清单中分类检索、多选批量添加商会上架规则（无需背包持有）；
  * 2. 可视化管理最多 200 条上架规则（搜索、行内调价、排序、自由输入任意自定义物品名或 ID）；
- * 3. 多行自定义文本清单快捷解析导入与导出。
+ * 3. 多行自定义文本清单快捷解析导入与导出；
+ * 4. 浏览「全服道具图鉴」（融合全服装备模板、套装效果、不可交易/掉落绑定装备与全部背包道具）。
  */
 import { computed, reactive, ref, watch } from 'vue';
 import { message } from 'ant-design-vue';
@@ -12,21 +13,35 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  BookOpen,
   Check,
+  Copy,
   Crown,
   Database,
   FileText,
   Filter,
+  Info,
   Layers,
   ListChecks,
+  Lock,
   PackageSearch,
   Plus,
   RefreshCw,
   Search,
+  Shield,
   Sparkles,
+  Tag,
   Trash2,
   Users,
 } from 'lucide-vue-next';
+import {
+  COMPENDIUM_CATEGORY_TABS,
+  COMPENDIUM_TRADE_FILTERS,
+  EQUIP_SLOT_OPTIONS,
+  buildCompendiumModel,
+  filterCompendiumEntries,
+  getCompendiumSourceLabel,
+} from '../utils/compendium-helpers.js';
 import {
   TRADE_CATEGORY_OPTIONS,
   TRADE_MAX_RULES_LIMIT,
@@ -96,6 +111,14 @@ const props = defineProps({
     type: Array,
     default: () => [],
   },
+  catalogEquipments: {
+    type: Array,
+    default: () => [],
+  },
+  catalogEquipSets: {
+    type: Array,
+    default: () => [],
+  },
   catalogSyncedAt: {
     type: Number,
     default: null,
@@ -116,7 +139,7 @@ const props = defineProps({
 
 const emit = defineEmits(['update:open']);
 
-const activeMode = ref('catalog'); // 'catalog' | 'rules' | 'text'
+const activeMode = ref('catalog'); // 'catalog' | 'rules' | 'text' | 'compendium'
 const saving = ref(false);
 
 // 顶层商会自动交易基础开关草稿
@@ -153,6 +176,15 @@ const quickCustomItem = ref('');
 
 // Tab 3: 多行自定义文本编辑
 const customListText = ref('');
+
+// Tab 4: 全服道具图鉴检索与详情状态
+const compendiumCategory = ref('all');
+const compendiumKeyword = ref('');
+const compendiumTradeFilter = ref('all');
+const compendiumSlotFilter = ref(0);
+const compendiumGemLevel = ref(0);
+const compendiumPageLimit = ref(80);
+const selectedCompendiumKey = ref('');
 
 const catalogLookup = computed(() => buildCatalogLookup(props.catalogItems));
 
@@ -243,10 +275,11 @@ watch(
   () => props.open,
   (visible) => {
     if (!visible) return;
-    activeMode.value = ['catalog', 'rules', 'text'].includes(props.initialTab)
+    activeMode.value = ['catalog', 'rules', 'text', 'compendium'].includes(props.initialTab)
       ? props.initialTab
       : 'catalog';
     pageLimit.value = 80;
+    compendiumPageLimit.value = 80;
     hydrateFromAccount();
   },
   { immediate: true },
@@ -255,6 +288,19 @@ watch(
 watch([catalogCategory, catalogKeyword, gemLevelFilter], () => {
   pageLimit.value = 80;
 });
+
+watch(
+  [
+    compendiumCategory,
+    compendiumKeyword,
+    compendiumTradeFilter,
+    compendiumSlotFilter,
+    compendiumGemLevel,
+  ],
+  () => {
+    compendiumPageLimit.value = 80;
+  },
+);
 
 /** 融合五大类、背包未收录新物品与共享物品目录的统一展示源 */
 const unifiedCatalogRows = computed(() => {
@@ -379,6 +425,65 @@ const visibleCatalogRows = computed(() => {
 
 const hasMoreCatalogRows = computed(() => {
   return filteredCatalogRows.value.length > pageLimit.value;
+});
+
+/** 全服道具图鉴聚合模型（融合可交易道具、全服装备模板、不可交易装备与套装定义） */
+const compendiumModel = computed(() =>
+  buildCompendiumModel({
+    items: props.catalogItems,
+    equipments: props.catalogEquipments,
+    equipSets: props.catalogEquipSets,
+    stock: accountStock.value,
+  }),
+);
+
+/** 过滤后的全服道具图鉴列表 */
+const filteredCompendiumEntries = computed(() =>
+  filterCompendiumEntries(compendiumModel.value.entries, {
+    category: compendiumCategory.value,
+    keyword: compendiumKeyword.value,
+    tradeFilter: compendiumTradeFilter.value,
+    slotFilter: compendiumSlotFilter.value,
+    gemLevel: compendiumGemLevel.value,
+  }),
+);
+
+const visibleCompendiumEntries = computed(() =>
+  filteredCompendiumEntries.value.slice(0, compendiumPageLimit.value),
+);
+
+const hasMoreCompendiumEntries = computed(
+  () => filteredCompendiumEntries.value.length > compendiumPageLimit.value,
+);
+
+/** 当前右侧检视区选中的图鉴条目（默认展示首条匹配项） */
+const activeCompendiumEntry = computed(() => {
+  if (selectedCompendiumKey.value && compendiumModel.value.byEntryKey.has(selectedCompendiumKey.value)) {
+    return compendiumModel.value.byEntryKey.get(selectedCompendiumKey.value);
+  }
+  return visibleCompendiumEntries.value[0] || null;
+});
+
+/** 当前检视装备所属的完整套装详情（含全部成员件与分档效果） */
+const activeCompendiumSet = computed(() => {
+  const entry = activeCompendiumEntry.value;
+  if (!entry?.setId) return null;
+  const rawSet = compendiumModel.value.equipSetById.get(entry.setId);
+  if (!rawSet) return null;
+  const members = rawSet.equipTmplIds.map((tmplId) => {
+    const eq = compendiumModel.value.equipById.get(tmplId);
+    return {
+      id: tmplId,
+      name: eq?.name || `装备 #${tmplId}`,
+      slotLabel: eq?.slotLabel || '',
+      entryKey: eq?.entryKey || `equip:${tmplId}`,
+      exists: Boolean(eq),
+    };
+  });
+  return {
+    ...rawSet,
+    members,
+  };
 });
 
 const selectedKeySet = computed(() => new Set(selectedCatalogKeys.value));
@@ -700,6 +805,80 @@ async function handleTriggerSync() {
 }
 
 /**
+ * 在全服道具图鉴中按装备模板 ID 跳转检视目标装备（常用于套装成员间互跳）。
+ * @param {number} tmplId 装备模板 ID
+ */
+function inspectCompendiumEquipById(tmplId) {
+  const key = `equip:${tmplId}`;
+  if (compendiumModel.value.byEntryKey.has(key)) {
+    selectedCompendiumKey.value = key;
+  }
+}
+
+/**
+ * 复制图鉴中选中的道具名称或模板 ID。
+ * @param {string | number} rawValue 待复制内容
+ * @param {string} label 提示字段名
+ */
+async function copyCompendiumText(rawValue, label) {
+  const text = String(rawValue ?? '').trim();
+  if (!text) return;
+  try {
+    await navigator.clipboard?.writeText(text);
+    message.success(`已复制${label}：${text}`);
+  } catch {
+    message.info(`${label}：${text}`);
+  }
+}
+
+/**
+ * 将全服图鉴中可交易的背包道具一键加入当前商会上架规则草稿。
+ * @param {object} entry 图鉴条目
+ */
+function handleAddCompendiumItemToSell(entry) {
+  if (!entry?.autoTradeSupported || !entry.itemValue) return;
+  const usedIds = new Set(draftSellRules.value.map((r) => r.id));
+  const nextList = [...draftSellRules.value];
+  const existingIdx = nextList.findIndex((r) =>
+    isSameSellTarget(r.item, entry.itemValue, catalogLookup.value),
+  );
+  if (existingIdx >= 0) {
+    message.info(`「${entry.name}」已在当前上架规则列表中`);
+    activeMode.value = 'rules';
+    ruleSearch.value = entry.name;
+    return;
+  }
+  if (nextList.length >= TRADE_MAX_RULES_LIMIT) {
+    message.warning(`上架规则已达 ${TRADE_MAX_RULES_LIMIT} 条上限`);
+    return;
+  }
+  const targetName = batchForm.targetMode === 'name' ? batchForm.targetValue.trim() : '';
+  const targetId = batchForm.targetMode === 'id' ? batchForm.targetValue.trim() : '';
+  nextList.push(
+    createEditableSellRule(
+      {
+        on: true,
+        item: entry.itemValue,
+        currency: batchForm.currency,
+        priceMode: batchForm.priceMode,
+        unitPrice: batchForm.unitPrice,
+        price: batchForm.price,
+        count: batchForm.count,
+        maxMode: batchForm.maxMode,
+        minCount: Math.min(batchForm.count, batchForm.minCount),
+        keep: batchForm.keep,
+        targetName,
+        targetId,
+      },
+      nextRuleId(usedIds),
+    ),
+  );
+  draftSellRules.value = nextList;
+  message.success(`已将「${entry.name}」加入商会上架列表`);
+  activeMode.value = 'rules';
+}
+
+/**
  * 保存当前上架规则与商会开关至后端配置，并同步刷新内嵌 TLPanel。
  */
 async function handleSave() {
@@ -761,7 +940,7 @@ async function handleSave() {
 <template>
   <a-modal
     :open="open"
-    :width="980"
+    :width="1060"
     :footer="null"
     :mask-closable="false"
     destroy-on-close
@@ -771,10 +950,10 @@ async function handleSave() {
     <template #title>
       <div class="modal-title-row">
         <span class="title-medallion">
-          <PackageSearch :size="16" />
+          <BookOpen :size="16" />
         </span>
         <div class="title-copy">
-          <span class="title-main">商会物品清单与自定义上架列表</span>
+          <span class="title-main">全服道具图鉴与商会上架工作台</span>
           <span v-if="account" class="title-sub">
             <Crown v-if="account.roleTag === 'main'" :size="12" />
             <Users v-else :size="12" />
@@ -802,16 +981,18 @@ async function handleSave() {
         <div class="topbar-catalog-meta">
           <span class="catalog-stat-pill tabular-nums">
             <Database :size="12" />
-            <span>物品库 {{ catalogItems.length }} 项 · {{ formattedSyncTime }}</span>
+            <span>
+              图鉴 {{ compendiumModel.entries.length }} 项（道具 {{ catalogItems.length }} · 装备 {{ catalogEquipments.length }}）· {{ formattedSyncTime }}
+            </span>
           </span>
-          <a-tooltip title="从游戏前端资源与当前在线角色（商店、药品、珍兽书及商会挂单）拉取最新物品清单">
+          <a-tooltip title="从游戏前端资源与当前在线角色（全服装备模板、套装、商店、药品、珍兽书及商会挂单）同步最新图鉴与上架清单">
             <a-button
               size="small"
               :loading="syncingCatalog"
               @click="handleTriggerSync"
             >
               <RefreshCw v-if="!syncingCatalog" :size="13" />
-              <span>拉取游戏物品清单</span>
+              <span>拉取全服道具图鉴</span>
             </a-button>
           </a-tooltip>
         </div>
@@ -822,9 +1003,10 @@ async function handleSave() {
         <a-segmented
           v-model:value="activeMode"
           :options="[
-            { value: 'catalog', label: `游戏物品清单选品 (${unifiedCatalogRows.length})` },
+            { value: 'catalog', label: `商会上架选品 (${unifiedCatalogRows.length})` },
             { value: 'rules', label: `当前上架规则 (${configuredItemSummary.total}/${TRADE_MAX_RULES_LIMIT})` },
-            { value: 'text', label: '自定义列表文本导入/导出' },
+            { value: 'text', label: '自定义文本导入/导出' },
+            { value: 'compendium', label: `全服道具图鉴 (${compendiumModel.entries.length})` },
           ]"
         />
       </div>
@@ -1260,7 +1442,7 @@ async function handleSave() {
       </div>
 
       <!-- 视图 3：多行自定义列表文本导入/导出 -->
-      <div v-else class="mode-pane">
+      <div v-else-if="activeMode === 'text'" class="mode-pane">
         <div class="text-guide-card">
           <div class="text-guide-head">
             <span class="guide-title">
@@ -1313,6 +1495,302 @@ async function handleSave() {
             >
               覆盖替换当前上架列表
             </a-button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 视图 4：全服道具图鉴（包含不可交易装备、套装属性、基础属性与全部背包道具） -->
+      <div v-else class="mode-pane compendium-pane">
+        <div class="catalog-filter-bar">
+          <div class="category-pills">
+            <button
+              v-for="cat in COMPENDIUM_CATEGORY_TABS"
+              :key="cat.key"
+              type="button"
+              class="cat-pill"
+              :class="{ 'cat-pill--active': compendiumCategory === cat.key }"
+              @click="compendiumCategory = cat.key"
+            >
+              <span>{{ cat.label }}</span>
+              <span class="pill-count tabular-nums">{{ compendiumModel.counts[cat.key] ?? 0 }}</span>
+            </button>
+          </div>
+
+          <div class="search-and-subfilter">
+            <a-input
+              v-model:value="compendiumKeyword"
+              allow-clear
+              placeholder="搜索全服装备/道具名、套装名（如「秦武」「重楼」「燕侯」）、模板 ID 或属性..."
+              class="catalog-search-input"
+            >
+              <template #prefix>
+                <Search :size="14" class="muted-icon" />
+              </template>
+            </a-input>
+
+            <a-select
+              v-model:value="compendiumTradeFilter"
+              style="width: 196px"
+              :options="COMPENDIUM_TRADE_FILTERS"
+            />
+
+            <a-select
+              v-if="compendiumCategory === 'equip' || compendiumCategory === 'equip_set'"
+              v-model:value="compendiumSlotFilter"
+              style="width: 112px"
+              :options="EQUIP_SLOT_OPTIONS"
+            />
+
+            <a-select
+              v-else-if="compendiumCategory === 'gem'"
+              v-model:value="compendiumGemLevel"
+              style="width: 112px"
+              :options="GEM_LEVEL_FILTERS"
+            />
+          </div>
+        </div>
+
+        <div class="compendium-split">
+          <!-- 左侧：全服图鉴结果列表 -->
+          <div class="compendium-list-shell">
+            <div class="compendium-list-head">
+              <span>名称 / 套装</span>
+              <span>分类 · 等级</span>
+              <span>模板 ID</span>
+              <span>交易 / 绑定状态</span>
+            </div>
+
+            <div v-if="visibleCompendiumEntries.length === 0" class="empty-box">
+              <template v-if="catalogEquipments.length === 0 && (compendiumCategory === 'equip' || compendiumCategory === 'equip_set')">
+                暂无全服装备模板数据，请先连接任一账号上线后点击右上角「拉取全服道具图鉴」。
+              </template>
+              <template v-else>
+                当前筛选条件下无匹配条目，可尝试清空筛选或点击右上角「拉取全服道具图鉴」同步最新数据。
+              </template>
+            </div>
+
+            <div v-else class="compendium-list-body">
+              <div
+                v-for="entry in visibleCompendiumEntries"
+                :key="entry.entryKey"
+                class="compendium-row"
+                :class="{
+                  'compendium-row--active': activeCompendiumEntry?.entryKey === entry.entryKey,
+                }"
+                @click="selectedCompendiumKey = entry.entryKey"
+              >
+                <div class="comp-col-name">
+                  <span
+                    class="comp-name-text"
+                    :class="{
+                      'comp-name-text--mythic': entry.kind === 'equip' && entry.qualityBase >= 5,
+                      'comp-name-text--legend': entry.kind === 'equip' && entry.qualityBase === 4,
+                    }"
+                    :title="entry.name"
+                  >
+                    {{ entry.name }}
+                  </span>
+                  <span v-if="entry.setName" class="comp-set-chip">{{ entry.setName }}</span>
+                </div>
+
+                <div class="comp-col-meta tabular-nums">
+                  <span class="mini-tag">{{ entry.categoryLabel }}</span>
+                  <span v-if="entry.reqLevel > 1 || entry.kind === 'equip'" class="comp-lv">
+                    Lv.{{ entry.reqLevel }}
+                  </span>
+                </div>
+
+                <span class="col-id tabular-nums">
+                  {{ entry.id != null ? `#${entry.id}` : '按名' }}
+                </span>
+
+                <div class="comp-col-trade">
+                  <span
+                    class="trade-pill"
+                    :class="`trade-pill--${entry.tradeStatus}`"
+                  >
+                    {{ entry.tradeLabel }}
+                  </span>
+                </div>
+              </div>
+
+              <div v-if="hasMoreCompendiumEntries" class="load-more-row">
+                <a-button size="small" @click="compendiumPageLimit += 100">
+                  加载更多（已显示 {{ visibleCompendiumEntries.length }} / {{ filteredCompendiumEntries.length }} 项）
+                </a-button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 右侧：选中条目完整属性、套装联动与交易规则详情 -->
+          <div class="compendium-detail-card">
+            <div v-if="!activeCompendiumEntry" class="empty-box">
+              请在左侧选择任意道具或装备查看完整属性与绑定说明。
+            </div>
+
+            <template v-else>
+              <div class="detail-head">
+                <div class="detail-title-group">
+                  <div class="detail-name-line">
+                    <h4
+                      class="detail-name"
+                      :class="{
+                        'comp-name-text--mythic':
+                          activeCompendiumEntry.kind === 'equip' && activeCompendiumEntry.qualityBase >= 5,
+                        'comp-name-text--legend':
+                          activeCompendiumEntry.kind === 'equip' && activeCompendiumEntry.qualityBase === 4,
+                      }"
+                    >
+                      {{ activeCompendiumEntry.name }}
+                    </h4>
+                    <span class="detail-id tabular-nums">
+                      {{ activeCompendiumEntry.id != null ? `#${activeCompendiumEntry.id}` : '无固定 ID' }}
+                    </span>
+                  </div>
+                  <div class="detail-badges">
+                    <span class="mini-tag">
+                      {{ activeCompendiumEntry.kind === 'equip' ? `装备 · ${activeCompendiumEntry.slotLabel}` : activeCompendiumEntry.categoryLabel }}
+                    </span>
+                    <span class="mini-tag tabular-nums">需求 {{ activeCompendiumEntry.reqLevel }} 级</span>
+                    <span
+                      class="trade-pill"
+                      :class="`trade-pill--${activeCompendiumEntry.tradeStatus}`"
+                    >
+                      <Lock v-if="activeCompendiumEntry.bindOnDrop" :size="11" />
+                      <Shield v-else-if="activeCompendiumEntry.bindOnEquip" :size="11" />
+                      <Tag v-else :size="11" />
+                      <span>{{ activeCompendiumEntry.tradeLabel }}</span>
+                    </span>
+                  </div>
+                </div>
+
+                <div class="detail-copy-actions">
+                  <a-tooltip title="复制名称">
+                    <a-button
+                      size="small"
+                      @click="copyCompendiumText(activeCompendiumEntry.name, '名称')"
+                    >
+                      <Copy :size="12" />
+                      <span>名称</span>
+                    </a-button>
+                  </a-tooltip>
+                  <a-tooltip v-if="activeCompendiumEntry.id != null" title="复制模板 ID">
+                    <a-button
+                      size="small"
+                      @click="copyCompendiumText(activeCompendiumEntry.id, '模板 ID')"
+                    >
+                      <Copy :size="12" />
+                      <span>ID</span>
+                    </a-button>
+                  </a-tooltip>
+                </div>
+              </div>
+
+              <!-- 装备基础属性 -->
+              <div
+                v-if="activeCompendiumEntry.statEntries.length > 0 || activeCompendiumEntry.statsText"
+                class="detail-section"
+              >
+                <div class="detail-section-title">基础属性</div>
+                <div v-if="activeCompendiumEntry.statEntries.length > 0" class="stat-chips-grid">
+                  <span
+                    v-for="st in activeCompendiumEntry.statEntries"
+                    :key="st.key"
+                    class="stat-chip tabular-nums"
+                  >
+                    {{ st.text }}
+                  </span>
+                </div>
+                <p v-else class="detail-paragraph">{{ activeCompendiumEntry.statsText }}</p>
+              </div>
+
+              <!-- 专属特技（如重楼戒/玉） -->
+              <div v-if="activeCompendiumEntry.skill" class="detail-section">
+                <div class="detail-section-title">装备特技</div>
+                <p class="detail-paragraph detail-paragraph--highlight">
+                  {{ activeCompendiumEntry.skill }}
+                </p>
+              </div>
+
+              <!-- 所属套装成员与分档效果 -->
+              <div v-if="activeCompendiumSet" class="detail-section detail-set-box">
+                <div class="detail-section-title">
+                  <span>{{ activeCompendiumSet.displayName }}</span>
+                  <span class="set-id-note tabular-nums">套装 #{{ activeCompendiumSet.id }}</span>
+                </div>
+                <div class="set-members-list">
+                  <button
+                    v-for="mem in activeCompendiumSet.members"
+                    :key="mem.id"
+                    type="button"
+                    class="set-member-pill"
+                    :class="{
+                      'set-member-pill--current': mem.id === activeCompendiumEntry.id,
+                    }"
+                    :disabled="!mem.exists"
+                    @click="inspectCompendiumEquipById(mem.id)"
+                  >
+                    <span>{{ mem.name }}</span>
+                    <span v-if="mem.slotLabel" class="set-member-slot">{{ mem.slotLabel }}</span>
+                  </button>
+                </div>
+
+                <div v-if="activeCompendiumSet.tiers.length > 0" class="set-tiers-list">
+                  <div
+                    v-for="tier in activeCompendiumSet.tiers"
+                    :key="tier.pieces"
+                    class="set-tier-row"
+                  >
+                    <span class="tier-badge tabular-nums">{{ tier.pieces }} 件</span>
+                    <span class="tier-text">
+                      {{ tier.statEntries.map((s) => s.text).join('，') }}
+                      <template v-if="tier.skill">
+                        <span class="tier-skill-tag">
+                          套装技能「{{ tier.skill.name }}」最终伤害 +{{ tier.skill.finalDamagePercent }}%
+                        </span>
+                      </template>
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 描述与来源 -->
+              <div class="detail-section">
+                <div class="detail-section-title">说明与来源</div>
+                <p class="detail-paragraph">
+                  {{ activeCompendiumEntry.desc || '暂无额外文字说明。' }}
+                </p>
+                <div class="detail-meta-footer">
+                  <span>来源：{{ getCompendiumSourceLabel(activeCompendiumEntry.source) }}</span>
+                  <span v-if="activeCompendiumEntry.stockCount > 0" class="stock-badge tabular-nums">
+                    当前账号非绑库存 ×{{ activeCompendiumEntry.stockCount }}
+                  </span>
+                </div>
+              </div>
+
+              <!-- 底部交易提示或快捷上架按钮 -->
+              <div class="detail-action-bar">
+                <template v-if="activeCompendiumEntry.autoTradeSupported">
+                  <a-button
+                    type="primary"
+                    size="small"
+                    @click="handleAddCompendiumItemToSell(activeCompendiumEntry)"
+                  >
+                    <Plus :size="13" />
+                    <span>加入商会上架规则</span>
+                  </a-button>
+                </template>
+                <div v-else class="detail-untradable-note">
+                  <Info :size="13" />
+                  <span v-if="activeCompendiumEntry.bindOnDrop">
+                    该装备为掉落/兑换即绑定（bindOnDrop），游戏内不可上架商会交易，仅作图鉴查阅。
+                  </span>
+                  <span v-else>
+                    装备类暂不支持自动上架规则（自动交易仅面向可堆叠背包道具），可在游戏商会手动挂单。
+                  </span>
+                </div>
+              </div>
+            </template>
           </div>
         </div>
       </div>
@@ -1853,5 +2331,382 @@ async function handleSave() {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+/* 全服道具图鉴双栏工作区 */
+.pill-count {
+  margin-left: 5px;
+  font-size: 11px;
+  opacity: 0.72;
+}
+
+.compendium-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.32fr) minmax(300px, 1fr);
+  gap: 10px;
+  min-height: 410px;
+}
+
+.compendium-list-shell {
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  background: #14161c;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.compendium-list-head {
+  display: grid;
+  grid-template-columns: minmax(160px, 1.5fr) 108px 78px 132px;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #9e9a90;
+  background: #191c24;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.compendium-list-body {
+  max-height: 392px;
+  overflow-y: auto;
+}
+
+.compendium-row {
+  display: grid;
+  grid-template-columns: minmax(160px, 1.5fr) 108px 78px 132px;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  font-size: 12.5px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.compendium-row:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.compendium-row--active {
+  background: rgba(226, 189, 107, 0.14);
+  box-shadow: inset 2px 0 0 #e2bd6b;
+}
+
+.comp-col-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.comp-name-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #f4f2ec;
+  font-weight: 500;
+}
+
+.comp-name-text--legend {
+  color: #ffba6b;
+  font-weight: 600;
+}
+
+.comp-name-text--mythic {
+  color: #ff7e88;
+  font-weight: 600;
+}
+
+.comp-set-chip {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  line-height: 18px;
+  color: #f0d287;
+  background: rgba(226, 189, 107, 0.14);
+  border: 1px solid rgba(226, 189, 107, 0.28);
+}
+
+.comp-col-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.comp-lv {
+  font-size: 11px;
+  color: #9c988e;
+}
+
+.comp-col-trade {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.trade-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.trade-pill--bound_drop {
+  color: #ff9aa3;
+  background: rgba(239, 83, 80, 0.15);
+  border: 1px solid rgba(239, 83, 80, 0.34);
+}
+
+.trade-pill--bound_equip {
+  color: #f6c87a;
+  background: rgba(240, 173, 78, 0.14);
+  border: 1px solid rgba(240, 173, 78, 0.32);
+}
+
+.trade-pill--equip_free {
+  color: #9ec8f5;
+  background: rgba(96, 165, 250, 0.14);
+  border: 1px solid rgba(96, 165, 250, 0.3);
+}
+
+.trade-pill--tradable_bag {
+  color: #8ee083;
+  background: rgba(108, 203, 95, 0.14);
+  border: 1px solid rgba(108, 203, 95, 0.3);
+}
+
+.compendium-detail-card {
+  border: 1px solid rgba(226, 189, 107, 0.22);
+  border-radius: 8px;
+  background: linear-gradient(180deg, #191d26 0%, #14171f 100%);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 432px;
+  overflow-y: auto;
+}
+
+.detail-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 9px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.detail-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.detail-name-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.detail-name {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: #f4f2ec;
+}
+
+.detail-id {
+  font-size: 12px;
+  color: #9c988e;
+}
+
+.detail-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.detail-copy-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+
+.detail-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.detail-section-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: #d6c8a5;
+}
+
+.set-id-note {
+  font-weight: 400;
+  color: #8c887e;
+}
+
+.stat-chips-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.stat-chip {
+  padding: 3px 8px;
+  border-radius: 5px;
+  font-size: 12px;
+  color: #f4f2ec;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.detail-set-box {
+  padding: 9px 10px;
+  border-radius: 7px;
+  background: rgba(226, 189, 107, 0.06);
+  border: 1px solid rgba(226, 189, 107, 0.22);
+}
+
+.set-members-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.set-member-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(17, 20, 27, 0.86);
+  color: #dcd8ce;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+
+.set-member-pill:hover:not(:disabled) {
+  border-color: rgba(226, 189, 107, 0.55);
+  color: #fff4d6;
+}
+
+.set-member-pill--current {
+  border-color: rgba(226, 189, 107, 0.7);
+  background: rgba(226, 189, 107, 0.2);
+  color: #fff4d6;
+  font-weight: 600;
+}
+
+.set-member-slot {
+  font-size: 10.5px;
+  color: #9e9a90;
+}
+
+.set-tiers-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.set-tier-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #d7d3c8;
+}
+
+.tier-badge {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  color: #f0d287;
+  background: rgba(226, 189, 107, 0.16);
+}
+
+.tier-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.tier-skill-tag {
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  color: #ffd089;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.32);
+}
+
+.detail-paragraph {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #b7b3a9;
+}
+
+.detail-paragraph--highlight {
+  color: #ffd396;
+}
+
+.detail-meta-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  color: #8f8b80;
+}
+
+.detail-action-bar {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.detail-untradable-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #cfc8b8;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+@media (max-width: 960px) {
+  .compendium-split {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

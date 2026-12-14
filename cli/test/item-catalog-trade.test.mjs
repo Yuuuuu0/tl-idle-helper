@@ -8,6 +8,7 @@ import { CharacterStore, ShopStore } from '../src/character-store.mjs';
 import {
   ItemCatalog,
   extractBundleUrlsFromHtml,
+  extractEquipmentsFromFrontendBundle,
   extractItemsFromFrontendBundle,
 } from '../src/item-catalog.mjs';
 import {
@@ -204,6 +205,134 @@ describe('ItemCatalog 游戏物品清单采集、去重升级与持久化', () =
     assert.equal(catalog.getSnapshot().items.find((i) => i.id === 20319999)?.name, '测试秦皇珠');
     assert.equal(catalog.getSnapshot().items.find((i) => i.id === 20310004)?.name, '秦皇珠');
     assert.equal(catalog.getSnapshot().items.find((i) => i.id === 20310004)?.category, 'material');
+  });
+
+  it('全服图鉴同步采集 allEquipTemplates、equipSets、QINWU_RESPONSE 与前端重楼卡片并支持磁盘持久化，且不污染可交易上架清单', () => {
+    const catalogPath = path.join(tempRoot, 'catalog-compendium.json');
+    const catalog = new ItemCatalog({ filePath: catalogPath });
+    const baseBagCount = catalog.getSnapshot().totalCount;
+
+    // 1. 前端 bundle 兜底提取重楼装备预览卡片
+    const bundleEquips = extractEquipmentsFromFrontendBundle(
+      'const list=[{id:98011,name:"重楼戒",icon:"ring",stats:"外攻+500 · 内攻+500",skill:"命中5%概率回血0.5%。"}];',
+    );
+    assert.equal(bundleEquips.length, 1);
+    assert.equal(bundleEquips[0].id, 98011);
+    assert.equal(bundleEquips[0].slotType, 7);
+    catalog.ingestEquipments(bundleEquips);
+
+    // 2. 模拟在线角色仓库包含秦武套装与重楼官方模板
+    const shopStore = new ShopStore();
+    const charStore = new CharacterStore(shopStore);
+    charStore.setCharacterData({
+      role: { id: 1, nickname: '图鉴号', level: 65 },
+      allEquipTemplates: [
+        {
+          id: 661001,
+          name: '秦武·焚天',
+          slotType: 1,
+          reqLevel: 62,
+          qualityBase: 4,
+          baseStats: '{"extAtk":867,"intAtk":867}',
+          bindOnDrop: 1,
+          bindOnEquip: 1,
+          suitType: 6610,
+          descTpl: '秦武套装',
+        },
+        {
+          id: 661002,
+          name: '秦武·碎月',
+          slotType: 1,
+          reqLevel: 62,
+          qualityBase: 4,
+          baseStats: '{"extAtk":867,"intAtk":867}',
+          bindOnDrop: 1,
+          bindOnEquip: 1,
+          suitType: 6610,
+          descTpl: '秦武套装',
+        },
+        {
+          id: 98011,
+          name: '重楼戒',
+          slotType: 7,
+          reqLevel: 56,
+          qualityBase: 5,
+          baseStats: '{"ext_atk":500,"int_atk":500,"crit_rate":11}',
+          bindOnDrop: 1,
+          bindOnEquip: 1,
+          suitType: 0,
+          descTpl: '重楼套装。何悦处兑换，获得即绑定。',
+        },
+      ],
+      equipSets: [
+        {
+          id: 6610,
+          name: '秦武',
+          equipTmplIds: [661001, 661002],
+          memberGroups: [[661001, 661002]],
+          bonusTiers: [
+            { pieces: 2, effects: { hp: 3000 } },
+            {
+              pieces: 5,
+              effects: { all_atk: 22 },
+              skill: { id: 6610, name: '秦武', finalDamagePercent: 5 },
+            },
+          ],
+        },
+      ],
+    });
+    catalog.ingestFromCharacterStore(charStore);
+
+    // 3. 模拟收到 QINWU_RESPONSE 补充「秦武·灭」
+    catalog.ingestFromPacket({
+      type: 'QINWU_RESPONSE',
+      success: true,
+      data: {
+        panel: {
+          catalog: [
+            {
+              tmplId: 661004,
+              equipTmpl: {
+                id: 661004,
+                name: '秦武·灭',
+                slotType: 11,
+                reqLevel: 62,
+                qualityBase: 4,
+                baseStats: '{"extDef":189,"intDef":189}',
+                bindOnDrop: 1,
+                bindOnEquip: 1,
+                suitType: 6610,
+                descTpl: '秦武套装',
+              },
+            },
+          ],
+        },
+      },
+    });
+    catalog.flushSync();
+
+    const snap = catalog.getSnapshot();
+    assert.equal(snap.totalCount, baseBagCount, '装备模板绝不混入可交易上架清单 items');
+    assert.equal(snap.equipmentCount, 4);
+    assert.equal(snap.equipSetCount, 1);
+    assert.equal(snap.compendiumCount, snap.totalCount + 4);
+
+    const suiYue = snap.equipments.find((e) => e.id === 661002);
+    assert.equal(suiYue?.name, '秦武·碎月');
+    assert.equal(suiYue?.bindOnDrop, true);
+    assert.equal(suiYue?.baseStats?.extAtk, 867);
+
+    const chonglou = snap.equipments.find((e) => e.id === 98011);
+    assert.equal(chonglou?.skill, '命中5%概率回血0.5%。');
+    assert.equal(chonglou?.baseStats?.ext_atk, 500);
+
+    // 重新实例化验证 v2 磁盘持久化完整恢复
+    const reloaded = new ItemCatalog({ filePath: catalogPath });
+    const reloadedSnap = reloaded.getSnapshot();
+    assert.equal(reloadedSnap.equipmentCount, 4);
+    assert.equal(reloadedSnap.equipSetCount, 1);
+    assert.equal(reloadedSnap.equipments.find((e) => e.id === 661004)?.name, '秦武·灭');
+    assert.equal(reloadedSnap.equipSets[0]?.bonusTiers?.[1]?.skill?.finalDamagePercent, 5);
   });
 });
 
@@ -429,11 +558,14 @@ describe('商会上架规则扩容（200 条）与无背包盲选/按名称匹�
     const { url } = await server.listen({ host: '127.0.0.1', port: 0 });
 
     try {
-      // 1. GET /api/item-catalog
+      // 1. GET /api/item-catalog（含图鉴扩展字段）
       const getRes = await fetch(`${url}/api/item-catalog`);
       assert.equal(getRes.status, 200);
       const getBody = await getRes.json();
       assert.ok(getBody.totalCount >= 470);
+      assert.ok(Array.isArray(getBody.equipments));
+      assert.ok(Array.isArray(getBody.equipSets));
+      assert.equal(getBody.compendiumCount, getBody.totalCount + getBody.equipmentCount);
 
       // 2. POST /api/item-catalog/sync
       const syncRes = await fetch(`${url}/api/item-catalog/sync`, {

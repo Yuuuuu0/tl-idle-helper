@@ -6,6 +6,12 @@ import { fileURLToPath } from 'node:url';
 import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc';
 import { fetchItemCatalog, syncItemCatalog } from '../src/services/api.js';
 import {
+  buildCompendiumModel,
+  filterCompendiumEntries,
+  formatEquipSetDisplayName,
+  formatStatEntries,
+} from '../src/utils/compendium-helpers.js';
+import {
   buildCatalogLookup,
   computeAccountTradableStock,
   formatCustomSellTextLines,
@@ -176,6 +182,7 @@ test('TradeCatalogModal.vue 与 TlPanelStage.vue SFC 编译无误且零 Emoji', 
 
   const emojiCheckFiles = [
     'utils/trade-helpers.js',
+    'utils/compendium-helpers.js',
     'bridge/trade-panel-patch.js',
     'bridge/panel-embed.css.js',
     'services/api.js',
@@ -190,4 +197,97 @@ test('TradeCatalogModal.vue 与 TlPanelStage.vue SFC 编译无误且零 Emoji', 
     const hit = content.match(emojiRegex);
     assert.equal(hit, null, `${rel} 不得包含任何 Emoji 字符：${hit?.[0]}`);
   }
+});
+
+test('全服道具图鉴 buildCompendiumModel 与 filterCompendiumEntries 精准聚合装备、套装与不可交易筛选', () => {
+  const stats = formatStatEntries({ extAtk: 867, crit_rate: 8, all_atk: 22 });
+  assert.deepEqual(
+    stats.map((s) => s.text),
+    ['外攻 +867', '会心 +8', '全属性攻 +22'],
+  );
+  assert.equal(formatEquipSetDisplayName({ id: 6610, name: '秦武' }), '秦武套装');
+
+  const model = buildCompendiumModel({
+    items: [
+      { id: 20310004, name: '秦皇珠', category: 'material', reqLevel: 1, desc: '秦武套装兑换强化材料' },
+      { id: 4000, name: '猫眼石(1级)', category: 'gem', gemLevel: 1, desc: '内攻攻击+127' },
+    ],
+    equipments: [
+      {
+        id: 661002,
+        name: '秦武·碎月',
+        slotType: 1,
+        reqLevel: 62,
+        qualityBase: 4,
+        baseStats: { extAtk: 867, intAtk: 867 },
+        bindOnDrop: true,
+        bindOnEquip: true,
+        suitType: 6610,
+        desc: '秦武套装',
+      },
+      {
+        id: 661004,
+        name: '秦武·灭',
+        slotType: 11,
+        reqLevel: 62,
+        qualityBase: 4,
+        baseStats: { extDef: 189, intDef: 189 },
+        bindOnDrop: true,
+        bindOnEquip: true,
+        suitType: 6610,
+        desc: '秦武套装',
+      },
+      {
+        id: 10001,
+        name: '松纹古剑',
+        slotType: 1,
+        reqLevel: 10,
+        qualityBase: 1,
+        baseStats: { extAtk: 50 },
+        bindOnDrop: false,
+        bindOnEquip: false,
+        suitType: 0,
+      },
+    ],
+    equipSets: [
+      {
+        id: 6610,
+        name: '秦武',
+        equipTmplIds: [661002, 661004],
+        bonusTiers: [
+          { pieces: 2, effects: { hp: 3000 } },
+          { pieces: 5, effects: { all_atk: 22 }, skill: { name: '秦武', finalDamagePercent: 5 } },
+        ],
+      },
+    ],
+  });
+
+  assert.equal(model.counts.all, 5);
+  assert.equal(model.counts.equip, 3);
+  assert.equal(model.counts.equip_set, 2);
+  assert.equal(model.counts.material, 1);
+
+  // 搜索「秦武」同时命中秦武套装装备与关联说明材料，且精确前缀「秦武·」排在前
+  const qinwuHits = filterCompendiumEntries(model.entries, { keyword: '秦武' });
+  assert.equal(qinwuHits.length, 3);
+  assert.equal(qinwuHits[0].setName, '秦武套装');
+  assert.equal(qinwuHits[0].tradeStatus, 'bound_drop');
+  assert.equal(qinwuHits[0].autoTradeSupported, false);
+
+  // 仅看不可交易 / 掉落绑定
+  const boundDropOnly = filterCompendiumEntries(model.entries, { tradeFilter: 'bound_drop' });
+  assert.deepEqual(
+    boundDropOnly.map((e) => e.id),
+    [661002, 661004],
+  );
+
+  // 套装装备 + 手套部位（slotType=11）精准定位「秦武·灭」
+  const gloveSetOnly = filterCompendiumEntries(model.entries, {
+    category: 'equip_set',
+    slotFilter: 11,
+  });
+  assert.deepEqual(
+    gloveSetOnly.map((e) => e.name),
+    ['秦武·灭'],
+  );
 });

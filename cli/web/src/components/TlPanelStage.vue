@@ -9,6 +9,7 @@ import {
   AlertTriangle,
   AppWindow,
   ArrowRightLeft,
+  BookOpen,
   Clock,
   Copy,
   Crown,
@@ -407,13 +408,13 @@ onBeforeUnmount(() => {
           </a-button>
         </a-tooltip>
 
-        <a-tooltip title="从全量游戏物品清单盲选或以自定义列表方式批量配置商会上架（支持最多 200 条）">
+        <a-tooltip title="查阅全服道具与装备图鉴（含不可交易/掉落绑定装备与套装详情），并批量配置商会上架规则（最多 200 条）">
           <a-button
             size="small"
             @click="emit('open-trade-catalog', 'catalog')"
           >
-            <PackageSearch :size="13" />
-            <span>商会上架清单</span>
+            <BookOpen :size="13" />
+            <span>道具图鉴与上架</span>
           </a-button>
         </a-tooltip>
 

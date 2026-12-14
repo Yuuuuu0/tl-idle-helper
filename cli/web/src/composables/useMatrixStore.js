@@ -2,7 +2,7 @@
  * 多账号矩阵全局状态与生命周期管理组合式函数（Composable）。
  * 统一协调账号列表、全局产能聚合、WebSocket 实时流、单秒让位计时器以及 RemoteControllerProxy。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
 import { message } from 'ant-design-vue';
 import {
   batchAccountAction,
@@ -44,7 +44,9 @@ export function useMatrixStore(options = {}) {
   const nowTick = ref(Date.now());
   const busyMap = ref({});
   const batchBusy = ref(false);
-  const catalogItems = ref([]);
+  const catalogItems = shallowRef([]);
+  const catalogEquipments = shallowRef([]);
+  const catalogEquipSets = shallowRef([]);
   const catalogSyncedAt = ref(null);
   const syncingCatalog = ref(false);
   /** 服务端状态单调版本号，用于丢弃慢速隧道上滞后到达的旧 ACCOUNTS_SNAPSHOT */
@@ -653,31 +655,48 @@ export function useMatrixStore(options = {}) {
   }
 
   /**
-   * 拉取本地已聚合的游戏物品清单并同步至内嵌商会面板。
+   * 将后端返回的目录与全服图鉴快照应用到本地响应式状态。
+   * @param {object} res 目录快照响应
+   * @param {number | null} [fallbackSyncedAt=null] 缺省同步时间戳
+   */
+  function applyItemCatalogSnapshot(res, fallbackSyncedAt = null) {
+    if (Array.isArray(res?.items)) {
+      catalogItems.value = res.items;
+      setSharedItemCatalog(res.items);
+      if (controllerProxy.panel?.section === 'trade') {
+        controllerProxy.paint();
+      }
+    }
+    if (Array.isArray(res?.equipments)) {
+      catalogEquipments.value = res.equipments;
+    }
+    if (Array.isArray(res?.equipSets)) {
+      catalogEquipSets.value = res.equipSets;
+    }
+    if (res?.lastSyncedAt != null || fallbackSyncedAt != null) {
+      catalogSyncedAt.value = res?.lastSyncedAt ?? fallbackSyncedAt;
+    }
+  }
+
+  /**
+   * 拉取本地已聚合的游戏物品清单与全服道具图鉴并同步至内嵌商会面板。
    * @param {{ silent?: boolean }} [opts] 是否静默容错
    */
   async function refreshItemCatalog(opts = {}) {
     try {
       const res = await fetchItemCatalog();
-      if (Array.isArray(res?.items)) {
-        catalogItems.value = res.items;
-        catalogSyncedAt.value = res.lastSyncedAt ?? null;
-        setSharedItemCatalog(res.items);
-        if (controllerProxy.panel?.section === 'trade') {
-          controllerProxy.paint();
-        }
-      }
+      applyItemCatalogSnapshot(res, null);
       return res;
     } catch (err) {
       if (!opts.silent) {
-        message.error(`读取游戏物品清单失败：${err.message}`);
+        message.error(`读取全服道具图鉴失败：${err.message}`);
       }
       return null;
     }
   }
 
   /**
-   * 主动从游戏前端资源与在线角色协议同步最新游戏物品清单。
+   * 主动从游戏前端资源与在线角色协议同步最新游戏物品清单与全服装备/套装图鉴。
    * @param {string} [preferredAccountId=''] 优先使用的在线账号 ID
    */
   async function handleSyncItemCatalog(preferredAccountId = '') {
@@ -686,43 +705,44 @@ export function useMatrixStore(options = {}) {
       const res = await syncItemCatalog({
         accountId: preferredAccountId || selectedAccountId.value || '',
       });
-      if (Array.isArray(res?.items)) {
-        catalogItems.value = res.items;
-        catalogSyncedAt.value = res.lastSyncedAt ?? Date.now();
-        setSharedItemCatalog(res.items);
-        if (controllerProxy.panel?.section === 'trade') {
-          controllerProxy.paint();
-        }
-      }
+      applyItemCatalogSnapshot(res, Date.now());
       const added = Number(res?.summary?.addedCount) || 0;
-      const total = Number(res?.totalCount ?? catalogItems.value.length);
+      const equipAdded = Number(res?.summary?.equipmentAddedCount) || 0;
+      const totalItems = Number(res?.totalCount ?? catalogItems.value.length);
+      const totalEquips = Number(res?.equipmentCount ?? catalogEquipments.value.length);
+      const totalSets = Number(res?.equipSetCount ?? catalogEquipSets.value.length);
       const frontendFetched = res?.summary?.frontendFetched !== false;
       const frontendError = String(res?.summary?.frontendError || '').trim();
       const onlineQueried = Boolean(res?.summary?.onlineQueried);
+      const countsDesc = `道具 ${totalItems} 项、装备 ${totalEquips} 件` + (totalSets > 0 ? `、套装 ${totalSets} 套` : '');
+      const deltaParts = [];
+      if (added > 0) deltaParts.push(`道具 +${added}`);
+      if (equipAdded > 0) deltaParts.push(`装备 +${equipAdded}`);
+      const deltaPrefix = deltaParts.length > 0 ? `新增 ${deltaParts.join('，')}，` : '';
+
       if (!frontendFetched) {
-        const addedPart = added > 0 ? `新增 ${added} 项，` : '';
         if (onlineQueried) {
           message.warning(
-            `已扫描在线角色「${res.summary.onlineAccountLabel || '在线号'}」，但前端静态库拉取失败（${frontendError || '未知错误'}）；${addedPart}当前共收录 ${total} 项`,
+            `已扫描在线角色「${res.summary.onlineAccountLabel || '在线号'}」，但前端静态库拉取失败（${frontendError || '未知错误'}）；${deltaPrefix}当前收录 ${countsDesc}`,
           );
         } else {
           message.warning(
-            `拉取游戏前端静态库失败：${frontendError || '未知错误'}（当前共收录 ${total} 项）`,
+            `拉取游戏前端静态库失败：${frontendError || '未知错误'}（当前收录 ${countsDesc}）`,
           );
         }
       } else {
         const onlineNote = onlineQueried
-          ? `（已扫描在线角色「${res.summary.onlineAccountLabel || '在线号'}」与商会商品）`
-          : '（已提取前端静态库，连接任一账号上线可同步更多服务端道具）';
+          ? `（已扫描在线角色「${res.summary.onlineAccountLabel || '在线号'}」装备模板与商会商品）`
+          : '（已提取前端静态库，连接任一账号上线可拉取全服装备与套装模板）';
         message.success(
-          added > 0
-            ? `物品清单同步完成：新增 ${added} 项，共收录 ${total} 项${onlineNote}`
-            : `物品清单已是最新，共收录 ${total} 项${onlineNote}`,
+          deltaParts.length > 0
+            ? `全服图鉴同步完成：${deltaPrefix}共收录 ${countsDesc}${onlineNote}`
+            : `全服图鉴已是最新，共收录 ${countsDesc}${onlineNote}`,
         );
       }
       return res;
     } catch (err) {
-      message.error(`拉取游戏物品清单失败：${err.message}`);
+      message.error(`拉取全服道具图鉴失败：${err.message}`);
       throw err;
     } finally {
       syncingCatalog.value = false;
@@ -775,6 +795,8 @@ export function useMatrixStore(options = {}) {
     batchBusy,
     matrixMetrics,
     catalogItems,
+    catalogEquipments,
+    catalogEquipSets,
     catalogSyncedAt,
     syncingCatalog,
     wsClient,

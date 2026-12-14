@@ -47,11 +47,57 @@ function toPositiveInt(value) {
  * 清理物品描述文案（合并多余空白并截断过长文本）。
  *
  * @param {unknown} raw 原始描述
+ * @param {number} [maxLen=120] 最大字符长度
  * @returns {string} 精简后的单行说明
  */
-function sanitizeDesc(raw) {
+function sanitizeDesc(raw, maxLen = 120) {
   if (typeof raw !== 'string') return '';
-  return raw.replace(/\s+/g, ' ').trim().slice(0, 120);
+  return raw.replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+/**
+ * 解析装备基础属性字段（JSON 字符串或键值对象）为干净的数值映射对象。
+ *
+ * @param {unknown} raw 原始 baseStats / effects 字段
+ * @returns {Record<string, number>} 过滤后的数值属性对象
+ */
+function parseStatsObject(raw) {
+  let obj = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === '{}') return {};
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return {};
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+  const result = {};
+  for (const [key, val] of Object.entries(obj)) {
+    const num = Number(val);
+    if (key && Number.isFinite(num) && num !== 0) {
+      result[key] = num;
+    }
+  }
+  return result;
+}
+
+/**
+ * 浅比较两个数值属性对象是否完全一致。
+ *
+ * @param {Record<string, number>} a 对象 A
+ * @param {Record<string, number>} b 对象 B
+ * @returns {boolean} 是否等价
+ */
+function statsEqual(a, b) {
+  const keysA = Object.keys(a || {});
+  const keysB = Object.keys(b || {});
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
 }
 
 /**
@@ -263,8 +309,81 @@ export function extractItemsFromFrontendBundle(bundleText) {
 }
 
 /**
- * 全矩阵共享的游戏物品清单管理服务。
- * 负责融合内置基准物品、游戏前端静态资源提取、在线协议主动扫描与日常挂机实时沉淀，
+ * 从游戏前端 JS bundle 中提取内嵌的装备模板或特殊装备预览卡片（如重楼戒/重楼玉），供全服图鉴兜底展示。
+ *
+ * @param {string} bundleText 游戏前端脚本源码
+ * @returns {Array<object>} 解析出的装备模板数组
+ */
+export function extractEquipmentsFromFrontendBundle(bundleText) {
+  if (typeof bundleText !== 'string' || !bundleText) return [];
+  const extracted = [];
+  const iconToSlot = {
+    ring: 7,
+    jade: 8,
+    weapon: 1,
+    armor: 2,
+    helmet: 3,
+    wrist: 4,
+    boots: 5,
+    necklace: 6,
+    amulet: 8,
+    belt: 9,
+    shoulder: 10,
+    gloves: 11,
+    hidden: 12,
+    fashion: 13,
+  };
+
+  // 1. 匹配标准 JSON 装备模板（含 type===1 或 slotType）
+  const jsonEquipRe = /\{"id":(\d+),"name":"([^"]+)"[^{}]*?\}/g;
+  let match;
+  while ((match = jsonEquipRe.exec(bundleText)) !== null) {
+    try {
+      const obj = JSON.parse(match[0]);
+      if (obj && obj.id && obj.name && (Number(obj.type) === 1 || obj.slotType != null)) {
+        extracted.push({
+          ...obj,
+          source: 'frontend',
+        });
+      }
+    } catch {
+      // 忽略非标准片段
+    }
+  }
+
+  // 2. 匹配内联特殊装备卡片（如重楼兑换卡片：{id:98011,name:"重楼戒",icon:"ring",stats:"...",skill:"..."}）
+  const cardRe =
+    /\{\s*id\s*:\s*(\d+)\s*,\s*name\s*:\s*"([^"]+)"[^{}]{0,260}\bstats\s*:\s*"([^"]+)"[^{}]{0,260}\}/g;
+  while ((match = cardRe.exec(bundleText)) !== null) {
+    const id = toPositiveInt(match[1]);
+    const name = match[2].trim();
+    const statsText = sanitizeDesc(match[3], 180);
+    const snippet = match[0];
+    if (!id || !name) continue;
+    const iconMatch = snippet.match(/\bicon\s*:\s*"([^"]+)"/);
+    const skillMatch = snippet.match(/\bskill\s*:\s*"([^"]+)"/);
+    const slotType = iconMatch ? iconToSlot[iconMatch[1].trim().toLowerCase()] || 0 : 0;
+    extracted.push({
+      id,
+      name,
+      slotType,
+      reqLevel: id === 98011 || id === 98012 ? 56 : 1,
+      qualityBase: id === 98011 || id === 98012 ? 5 : 1,
+      bindOnDrop: true,
+      bindOnEquip: true,
+      statsText,
+      skill: skillMatch ? sanitizeDesc(skillMatch[1], 200) : '',
+      desc: statsText,
+      source: 'frontend',
+    });
+  }
+
+  return extracted;
+}
+
+/**
+ * 全矩阵共享的游戏物品清单与全服道具图鉴管理服务。
+ * 负责融合内置基准物品、游戏前端静态资源提取、在线协议主动扫描与全服装备/套装模板采集，
  * 并将结果原子持久化至 data/item-catalog.json。
  */
 export class ItemCatalog extends EventEmitter {
@@ -280,12 +399,16 @@ export class ItemCatalog extends EventEmitter {
     this.filePath = filePath ? path.resolve(filePath) : null;
     this.fetchImpl = fetchImpl;
 
-    /** @type {Map<string, object>} 主存储表（key 为 `id:${id}` 或 `name:${name}`） */
+    /** @type {Map<string, object>} 可交易背包道具主存储表（key 为 `id:${id}` 或 `name:${name}`） */
     this._entries = new Map();
     /** @type {Map<number, string>} 物品 ID -> 主表 key 索引 */
     this._idIndex = new Map();
     /** @type {Map<string, Set<string>>} 物品名称 -> 主表 key 集合索引 */
     this._nameIndex = new Map();
+    /** @type {Map<number, object>} 全服装备模板表（按装备模板 ID 索引，含掉落绑定/不可交易装备） */
+    this._equipments = new Map();
+    /** @type {Map<number, object>} 全服套装定义表（按套装 ID 索引） */
+    this._equipSets = new Map();
 
     this.lastSyncedAt = null;
     this.lastSyncSummary = null;
@@ -293,6 +416,8 @@ export class ItemCatalog extends EventEmitter {
     this._saveTimer = null;
     this._syncPromise = null;
     this._sortedCache = null;
+    this._sortedEquipsCache = null;
+    this._sortedSetsCache = null;
 
     this._loadBuiltinSeeds();
     this._loadFromDisk();
@@ -326,7 +451,7 @@ export class ItemCatalog extends EventEmitter {
   }
 
   /**
-   * 从磁盘持久化文件加载历史采集到的物品清单。
+   * 从磁盘持久化文件加载历史采集到的物品清单与全服装备/套装图鉴。
    */
   _loadFromDisk() {
     if (!this.filePath || !fs.existsSync(this.filePath)) return;
@@ -338,8 +463,20 @@ export class ItemCatalog extends EventEmitter {
           this._upsertOne(item);
         }
       }
+      if (Array.isArray(raw?.equipments)) {
+        for (const eq of raw.equipments) {
+          this._upsertEquipment(eq);
+        }
+      }
+      if (Array.isArray(raw?.equipSets)) {
+        for (const eqSet of raw.equipSets) {
+          this._upsertEquipSet(eqSet);
+        }
+      }
       this._dirty = false;
       this._sortedCache = null;
+      this._sortedEquipsCache = null;
+      this._sortedSetsCache = null;
     } catch (err) {
       console.warn('[ItemCatalog] 读取本地物品清单缓存失败，将使用内置基准表:', err.message);
     }
@@ -517,6 +654,226 @@ export class ItemCatalog extends EventEmitter {
   }
 
   /**
+   * 插入或合并单条全服装备模板记录（用于全服道具图鉴展示，含不可交易/掉落绑定装备）。
+   *
+   * @param {object} raw 原始装备模板对象
+   * @returns {boolean} 是否产生了新增或实质更新
+   */
+  _upsertEquipment(raw) {
+    if (!raw || typeof raw !== 'object') return false;
+    const id = toPositiveInt(raw.id ?? raw.tmplId ?? raw.equipTmpl?.id);
+    const tmpl = raw.equipTmpl && typeof raw.equipTmpl === 'object' ? { ...raw.equipTmpl, ...raw } : raw;
+    const name = String(tmpl.name || '').trim();
+    if (!id || !name || /^装备\s*#\d+$/.test(name)) return false;
+
+    const slotType = Math.max(0, Math.floor(Number(tmpl.slotType) || 0));
+    const reqLevel = Math.max(1, Math.floor(Number(tmpl.reqLevel) || 1));
+    const qualityBase = Math.max(1, Math.floor(Number(tmpl.qualityBase) || 1));
+    const baseStats = parseStatsObject(tmpl.baseStats);
+    const bindOnDrop = Boolean(tmpl.bindOnDrop);
+    const bindOnEquip = Boolean(tmpl.bindOnEquip);
+    const suitType = Math.max(0, Math.floor(Number(tmpl.suitType) || 0));
+    const desc = sanitizeDesc(tmpl.desc ?? tmpl.descTpl ?? '', 240);
+    const statsText = sanitizeDesc(tmpl.statsText ?? '', 180);
+    const skill = sanitizeDesc(tmpl.skill ?? '', 200);
+    const source = String(tmpl.source || 'game');
+
+    const existing = this._equipments.get(id);
+    if (!existing) {
+      this._equipments.set(id, {
+        id,
+        name,
+        slotType,
+        reqLevel,
+        qualityBase,
+        baseStats,
+        statsText,
+        bindOnDrop,
+        bindOnEquip,
+        suitType,
+        desc,
+        skill,
+        source,
+      });
+      this._dirty = true;
+      this._sortedEquipsCache = null;
+      return true;
+    }
+
+    let changed = false;
+    if (name && existing.name !== name) {
+      existing.name = name;
+      changed = true;
+    }
+    if (slotType > 0 && existing.slotType !== slotType) {
+      existing.slotType = slotType;
+      changed = true;
+    }
+    if (reqLevel > 1 && existing.reqLevel !== reqLevel) {
+      existing.reqLevel = reqLevel;
+      changed = true;
+    }
+    if (qualityBase > existing.qualityBase || (source === 'game' && existing.source !== 'game' && existing.qualityBase !== qualityBase)) {
+      existing.qualityBase = qualityBase;
+      changed = true;
+    }
+    if (Object.keys(baseStats).length > 0 && !statsEqual(existing.baseStats, baseStats)) {
+      existing.baseStats = baseStats;
+      changed = true;
+    }
+    if (statsText && !existing.statsText) {
+      existing.statsText = statsText;
+      changed = true;
+    }
+    if (source === 'game' || existing.source !== 'game') {
+      if (existing.bindOnDrop !== bindOnDrop) {
+        existing.bindOnDrop = bindOnDrop;
+        changed = true;
+      }
+      if (existing.bindOnEquip !== bindOnEquip) {
+        existing.bindOnEquip = bindOnEquip;
+        changed = true;
+      }
+    }
+    if (suitType > 0 && existing.suitType !== suitType) {
+      existing.suitType = suitType;
+      changed = true;
+    }
+    if (desc && (!existing.desc || (existing.source !== 'game' && source === 'game' && existing.desc !== desc))) {
+      existing.desc = desc;
+      changed = true;
+    }
+    if (skill && existing.skill !== skill) {
+      existing.skill = skill;
+      changed = true;
+    }
+    if (existing.source !== 'game' && source === 'game') {
+      existing.source = source;
+      changed = true;
+    }
+
+    if (changed) {
+      this._dirty = true;
+      this._sortedEquipsCache = null;
+    }
+    return changed;
+  }
+
+  /**
+   * 插入或合并单条全服套装定义（如秦武套装 6610 及其分档属性与套装技能）。
+   *
+   * @param {object} raw 原始套装定义
+   * @returns {boolean} 是否产生了新增或实质更新
+   */
+  _upsertEquipSet(raw) {
+    if (!raw || typeof raw !== 'object') return false;
+    const id = toPositiveInt(raw.id);
+    const name = String(raw.name || '').trim();
+    if (!id || !name) return false;
+
+    const equipTmplIds = Array.isArray(raw.equipTmplIds)
+      ? [...new Set(raw.equipTmplIds.map((v) => toPositiveInt(v)).filter(Boolean))]
+      : [];
+    const memberGroups = Array.isArray(raw.memberGroups)
+      ? raw.memberGroups
+          .map((group) =>
+            Array.isArray(group) ? group.map((v) => toPositiveInt(v)).filter(Boolean) : [],
+          )
+          .filter((group) => group.length > 0)
+      : [];
+    const bonusTiers = Array.isArray(raw.bonusTiers)
+      ? raw.bonusTiers
+          .map((tier) => {
+            const pieces = toPositiveInt(tier?.pieces);
+            if (!pieces) return null;
+            const entry = {
+              pieces,
+              effects: parseStatsObject(tier?.effects),
+            };
+            if (tier?.skill && typeof tier.skill === 'object') {
+              entry.skill = {
+                id: toPositiveInt(tier.skill.id) || id,
+                name: String(tier.skill.name || name).trim(),
+                finalDamagePercent: Number(tier.skill.finalDamagePercent) || 0,
+              };
+            }
+            return entry;
+          })
+          .filter(Boolean)
+      : [];
+    const effects = parseStatsObject(raw.effects);
+
+    const normalized = {
+      id,
+      name,
+      equipTmplIds,
+      memberGroups,
+      bonusTiers,
+      effects,
+    };
+
+    const existing = this._equipSets.get(id);
+    if (!existing || JSON.stringify(existing) !== JSON.stringify(normalized)) {
+      this._equipSets.set(id, normalized);
+      this._dirty = true;
+      this._sortedSetsCache = null;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * 批量写入全服装备模板并触发防抖持久化。
+   *
+   * @param {Array<object>} equipments 装备模板数组
+   * @param {object} [options] 选项
+   * @param {boolean} [options.flush=false] 是否立即同步落盘
+   * @returns {number} 本次新增或实质更新的条目数
+   */
+  ingestEquipments(equipments, { flush = false } = {}) {
+    if (!Array.isArray(equipments) || equipments.length === 0) return 0;
+    let updatedCount = 0;
+    for (const eq of equipments) {
+      if (this._upsertEquipment(eq)) {
+        updatedCount += 1;
+      }
+    }
+    if (updatedCount > 0) {
+      if (flush) this.flushSync();
+      else this._scheduleSave();
+      this.emit('updated', {
+        updatedCount,
+        total: this._entries.size,
+        equipmentCount: this._equipments.size,
+      });
+    }
+    return updatedCount;
+  }
+
+  /**
+   * 批量写入全服套装定义并触发防抖持久化。
+   *
+   * @param {Array<object>} equipSets 套装定义数组
+   * @param {object} [options] 选项
+   * @param {boolean} [options.flush=false] 是否立即同步落盘
+   * @returns {number} 本次新增或实质更新的条目数
+   */
+  ingestEquipSets(equipSets, { flush = false } = {}) {
+    if (!Array.isArray(equipSets) || equipSets.length === 0) return 0;
+    let updatedCount = 0;
+    for (const eqSet of equipSets) {
+      if (this._upsertEquipSet(eqSet)) {
+        updatedCount += 1;
+      }
+    }
+    if (updatedCount > 0) {
+      if (flush) this.flushSync();
+      else this._scheduleSave();
+    }
+    return updatedCount;
+  }
+
+  /**
    * 批量写入物品列表并触发防抖持久化。
    *
    * @param {Array<object>} items 原始物品记录数组
@@ -542,7 +899,7 @@ export class ItemCatalog extends EventEmitter {
   }
 
   /**
-   * 从角色状态仓库（CharacterStore / ShopStore）中静默提取已知可交易物品模板。
+   * 从角色状态仓库（CharacterStore / ShopStore）中静默提取可交易物品、全服装备模板与套装定义。
    *
    * @param {import('./character-store.mjs').CharacterStore} characterStore 角色仓库
    * @returns {number} 新增或更新条目数
@@ -550,6 +907,7 @@ export class ItemCatalog extends EventEmitter {
   ingestFromCharacterStore(characterStore) {
     if (!characterStore) return 0;
     const candidates = [];
+    const equipCandidates = [];
 
     if (characterStore.gemInfos instanceof Map) {
       for (const gem of characterStore.gemInfos.values()) {
@@ -562,7 +920,15 @@ export class ItemCatalog extends EventEmitter {
     const shopItems = characterStore.shopStore?.items;
     if (Array.isArray(shopItems)) {
       for (const offer of shopItems) {
-        if (!offer || Number(offer.type) === 1) continue;
+        if (!offer) continue;
+        if (Number(offer.type) === 1 || offer.equipTmpl) {
+          const eqTmpl = offer.equipTmpl || offer;
+          const eqId = toPositiveInt(offer.equipTmplId ?? offer.itemId ?? eqTmpl?.id ?? offer.id);
+          if (eqId && eqTmpl?.name) {
+            equipCandidates.push({ ...eqTmpl, id: eqId, source: 'game' });
+          }
+          continue;
+        }
         const itemId = toPositiveInt(offer.itemId ?? offer.itemTmpl?.id ?? offer.id);
         const tmpl = offer.itemTmpl || offer;
         if (itemId && tmpl?.name) {
@@ -593,7 +959,31 @@ export class ItemCatalog extends EventEmitter {
       }
     }
 
-    return this.ingestItems(candidates);
+    if (characterStore.allEquipTemplates instanceof Map) {
+      for (const eqTmpl of characterStore.allEquipTemplates.values()) {
+        if (eqTmpl?.id && eqTmpl?.name) {
+          equipCandidates.push({ ...eqTmpl, source: 'game' });
+        }
+      }
+    }
+
+    for (const list of [characterStore.equipments, characterStore.warehouseEquipments]) {
+      if (!Array.isArray(list)) continue;
+      for (const eq of list) {
+        const tmpl = eq?.equipTmpl;
+        const eqId = toPositiveInt(eq?.tmplId ?? tmpl?.id);
+        if (eqId && tmpl?.name) {
+          equipCandidates.push({ ...tmpl, id: eqId, source: 'game' });
+        }
+      }
+    }
+
+    const updatedItems = this.ingestItems(candidates);
+    const updatedEquips = this.ingestEquipments(equipCandidates);
+    const updatedSets = Array.isArray(characterStore.equipSets)
+      ? this.ingestEquipSets(characterStore.equipSets)
+      : 0;
+    return updatedItems + updatedEquips + updatedSets;
   }
 
   /**
@@ -609,10 +999,37 @@ export class ItemCatalog extends EventEmitter {
     if (success === false || !data) return 0;
 
     const candidates = [];
+    const equipCandidates = [];
 
-    if (type === 'ENTER_GAME_RESPONSE' || type === 'ROLE_SYNC_RESPONSE' || type === 'INVENTORY_UPDATED') {
+    if (
+      type === 'ENTER_GAME_RESPONSE' ||
+      type === 'ROLE_SYNC_RESPONSE' ||
+      type === 'INVENTORY_UPDATED' ||
+      type === 'GET_DISPLAY_DATA_RESPONSE'
+    ) {
       if (characterStore) {
         return this.ingestFromCharacterStore(characterStore);
+      }
+    }
+
+    if (type === 'QINWU_RESPONSE' && data?.panel) {
+      if (Array.isArray(data.panel.catalog)) {
+        for (const entry of data.panel.catalog) {
+          const tmpl = entry?.equipTmpl;
+          const eqId = toPositiveInt(entry?.tmplId ?? tmpl?.id);
+          if (eqId && tmpl?.name) {
+            equipCandidates.push({
+              ...tmpl,
+              id: eqId,
+              bindOnDrop: tmpl.bindOnDrop ?? true,
+              bindOnEquip: tmpl.bindOnEquip ?? true,
+              source: 'game',
+            });
+          }
+        }
+      }
+      if (data.panel.equipSet) {
+        this.ingestEquipSets([data.panel.equipSet]);
       }
     }
 
@@ -647,9 +1064,13 @@ export class ItemCatalog extends EventEmitter {
       const poolItems = data.pool.items || data.pool.rewards || [];
       if (Array.isArray(poolItems)) {
         for (const item of poolItems) {
-          const tmpl = item?.itemTmpl || item;
-          const itemId = toPositiveInt(item?.itemId ?? tmpl?.id);
-          if (tmpl?.name && Number(tmpl?.type) !== 1 && tmpl?.slotType == null) {
+          const tmpl = item?.itemTmpl || item?.equipTmpl || item;
+          const itemId = toPositiveInt(item?.itemId ?? item?.tmplId ?? tmpl?.id);
+          if (tmpl?.name && (Number(tmpl?.type) === 1 || tmpl?.slotType != null || item?.equipTmpl)) {
+            if (itemId) {
+              equipCandidates.push({ ...tmpl, id: itemId, source: 'game' });
+            }
+          } else if (tmpl?.name) {
             candidates.push({
               ...tmpl,
               id: itemId,
@@ -684,6 +1105,14 @@ export class ItemCatalog extends EventEmitter {
         }
       }
       for (const asset of assets) {
+        if (asset?.kind === 'EQUIP') {
+          const eqTmpl = asset.equip?.equipTmpl || asset.display?.equipTmpl;
+          const eqId = toPositiveInt(asset.equip?.tmplId ?? eqTmpl?.id);
+          if (eqId && eqTmpl?.name) {
+            equipCandidates.push({ ...eqTmpl, id: eqId, source: 'market' });
+          }
+          continue;
+        }
         if (asset?.kind !== 'BAG') continue;
         const tmpl = asset.display?.itemTmpl;
         const itemId = toPositiveInt(asset.bag?.itemId ?? tmpl?.id);
@@ -724,7 +1153,9 @@ export class ItemCatalog extends EventEmitter {
       return this.ingestItems(candidates, { equipNames });
     }
 
-    return this.ingestItems(candidates);
+    const updatedItems = this.ingestItems(candidates);
+    const updatedEquips = this.ingestEquipments(equipCandidates);
+    return updatedItems + updatedEquips;
   }
 
   /**
@@ -796,11 +1227,15 @@ export class ItemCatalog extends EventEmitter {
       }
 
       const items = extractItemsFromFrontendBundle(bundleText);
+      const equips = extractEquipmentsFromFrontendBundle(bundleText);
       const updatedCount = this.ingestItems(items);
+      const updatedEquipCount = this.ingestEquipments(equips);
       return {
         fetched: true,
         extractedCount: items.length,
         updatedCount,
+        extractedEquipCount: equips.length,
+        updatedEquipCount,
       };
     } catch (err) {
       return {
@@ -951,6 +1386,7 @@ export class ItemCatalog extends EventEmitter {
 
     this._syncPromise = (async () => {
       const beforeCount = this._entries.size;
+      const beforeEquipCount = this._equipments.size;
       const sessionList = Array.isArray(sessions) ? sessions : [];
 
       // 1. 先聚合所有会话内存中已有的商店、宝石、背包、仓库与药品缓存
@@ -999,10 +1435,15 @@ export class ItemCatalog extends EventEmitter {
       this.flushSync();
 
       const addedCount = Math.max(0, this._entries.size - beforeCount);
+      const equipmentAddedCount = Math.max(0, this._equipments.size - beforeEquipCount);
       this.lastSyncSummary = {
         syncedAt: this.lastSyncedAt,
         addedCount,
         totalCount: this._entries.size,
+        equipmentAddedCount,
+        equipmentCount: this._equipments.size,
+        equipSetCount: this._equipSets.size,
+        compendiumCount: this._entries.size + this._equipments.size,
         onlineQueried: onlineResult.queried,
         onlineAccountLabel: preferredOnline?.config?.label || preferredOnline?.characterStore?.role?.nickname || '',
         frontendFetched: frontendResult.fetched,
@@ -1057,12 +1498,50 @@ export class ItemCatalog extends EventEmitter {
   }
 
   /**
-   * 构造供 REST API 返回的完整目录快照与分类统计。
+   * 获取按品质、等级与套装稳定排序后的全服装备模板列表（用于全服道具图鉴）。
    *
-   * @returns {{ items: Array<object>, categories: Array<object>, totalCount: number, lastSyncedAt: number | null }} 目录快照
+   * @returns {Array<object>} 排序后的装备模板数组
+   */
+  getEquipments() {
+    if (this._sortedEquipsCache) {
+      return this._sortedEquipsCache;
+    }
+    const sorted = Array.from(this._equipments.values()).sort((a, b) => {
+      if (a.qualityBase !== b.qualityBase) return b.qualityBase - a.qualityBase;
+      if (a.reqLevel !== b.reqLevel) return b.reqLevel - a.reqLevel;
+      const aHasSet = a.suitType > 0 ? 1 : 0;
+      const bHasSet = b.suitType > 0 ? 1 : 0;
+      if (aHasSet !== bHasSet) return bHasSet - aHasSet;
+      if (a.slotType !== b.slotType) return a.slotType - b.slotType;
+      return a.id - b.id;
+    });
+    this._sortedEquipsCache = sorted;
+    return sorted;
+  }
+
+  /**
+   * 获取稳定排序后的全服套装定义列表。
+   *
+   * @returns {Array<object>} 排序后的套装定义数组
+   */
+  getEquipSets() {
+    if (this._sortedSetsCache) {
+      return this._sortedSetsCache;
+    }
+    const sorted = Array.from(this._equipSets.values()).sort((a, b) => b.id - a.id);
+    this._sortedSetsCache = sorted;
+    return sorted;
+  }
+
+  /**
+   * 构造供 REST API 返回的完整目录与全服图鉴快照。
+   *
+   * @returns {{ items: Array<object>, equipments: Array<object>, equipSets: Array<object>, categories: Array<object>, totalCount: number, equipmentCount: number, equipSetCount: number, compendiumCount: number, lastSyncedAt: number | null }} 目录与图鉴快照
    */
   getSnapshot() {
     const items = this.getItems();
+    const equipments = this.getEquipments();
+    const equipSets = this.getEquipSets();
     const counts = {};
     for (const cat of ITEM_CATALOG_CATEGORIES) counts[cat.key] = 0;
     for (const item of items) {
@@ -1070,11 +1549,16 @@ export class ItemCatalog extends EventEmitter {
     }
     return {
       items,
+      equipments,
+      equipSets,
       categories: ITEM_CATALOG_CATEGORIES.map((c) => ({
         ...c,
         count: counts[c.key] || 0,
       })),
       totalCount: items.length,
+      equipmentCount: equipments.length,
+      equipSetCount: equipSets.length,
+      compendiumCount: items.length + equipments.length,
       lastSyncedAt: this.lastSyncedAt,
     };
   }
@@ -1092,7 +1576,7 @@ export class ItemCatalog extends EventEmitter {
   }
 
   /**
-   * 立即将当前物品清单原子写入磁盘。
+   * 立即将当前物品清单与全服装备/套装图鉴原子写入磁盘。
    */
   flushSync() {
     if (this._saveTimer) {
@@ -1107,15 +1591,13 @@ export class ItemCatalog extends EventEmitter {
       const persistedItems = Array.from(this._entries.values()).filter(
         (entry) => entry.source !== 'builtin',
       );
-      const payload = JSON.stringify(
-        {
-          version: 1,
-          lastSyncedAt: this.lastSyncedAt,
-          items: persistedItems,
-        },
-        null,
-        2,
-      );
+      const payload = JSON.stringify({
+        version: 2,
+        lastSyncedAt: this.lastSyncedAt,
+        items: persistedItems,
+        equipments: Array.from(this._equipments.values()),
+        equipSets: Array.from(this._equipSets.values()),
+      });
       const tmpPath = `${this.filePath}.${process.pid}.tmp`;
       fs.writeFileSync(tmpPath, payload, 'utf8');
       fs.renameSync(tmpPath, this.filePath);

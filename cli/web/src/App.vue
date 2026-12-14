@@ -81,6 +81,8 @@ const {
   batchBusy,
   matrixMetrics,
   catalogItems,
+  catalogEquipments,
+  catalogEquipSets,
   catalogSyncedAt,
   syncingCatalog,
   controllerProxy,
@@ -424,6 +426,8 @@ async function handleCloneSubmit(payload) {
         :account="selectedAccount"
         :controller-proxy="controllerProxy"
         :catalog-items="catalogItems"
+        :catalog-equipments="catalogEquipments"
+        :catalog-equip-sets="catalogEquipSets"
         :catalog-synced-at="catalogSyncedAt"
         :syncing-catalog="syncingCatalog"
         :on-sync-catalog="handleSyncItemCatalog"
