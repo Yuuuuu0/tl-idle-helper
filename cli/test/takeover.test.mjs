@@ -98,6 +98,25 @@ async function startTakeoverMockGameServer() {
       }
       return;
     }
+    if (url.pathname === '/api/crafting/catalog') {
+      state.assetRequests.push(req.url);
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+      });
+      if (req.method !== 'HEAD') {
+        res.end(
+          JSON.stringify({
+            cost: 50000,
+            defense_ids: [10115005],
+            jewelry_ids: [10210011],
+            previews: [{ ids: [10115005], attributes: {} }],
+          }),
+        );
+      } else {
+        res.end();
+      }
+      return;
+    }
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('not found');
   });
@@ -321,7 +340,7 @@ function runBootstrapScriptInSandbox(html, locationHref) {
   const fakeImg = new FakeElement();
   fakeImg.setAttribute('src', '/gems/v1/Gem1_1_1.png');
 
-  // 触发 LOGIN_RESPONSE token 轮换同步 + pagehide 信标
+  // 触发 LOGIN_RESPONSE token 轮换同步 + 裁缝铺图样接口重写 + pagehide 信标
   s1.emitMessage(
     JSON.stringify({
       type: 'LOGIN_RESPONSE',
@@ -329,6 +348,7 @@ function runBootstrapScriptInSandbox(html, locationHref) {
       data: { sessionToken: 'browser_rotated_tok_777' },
     }),
   );
+  sandbox.fetch('/api/crafting/catalog');
   windowListeners.get('pagehide')?.();
 
   return {
@@ -566,9 +586,30 @@ describe('弹窗接管全生命周期（HTTP 入口、HTML 注入、静态代理
         `/api/accounts/${encodeURIComponent(created.id)}/takeover/sync-token?tk=${takeoverBody.ticket}`,
       );
       assert.equal(
+        sandboxRes.fetchCalls[3].url,
+        `/api/play-assets/${expectedServerKey}/api/crafting/catalog`,
+        '裁缝铺 /api/crafting/catalog 应重写为同源区服代理，避免直连 CDN 404 或跨源 CORS 拦截',
+      );
+      assert.equal(
         sandboxRes.beaconCalls[0].url,
         `/api/accounts/${encodeURIComponent(created.id)}/takeover/unload?tk=${takeoverBody.ticket}`,
       );
+
+      // 验证裁缝铺手工图样接口通过同源区服代理与直连兜底路由均可正确返回 JSON
+      const craftProxyRes = await fetch(
+        `${url}/api/play-assets/${expectedServerKey}/api/crafting/catalog`,
+      );
+      assert.equal(craftProxyRes.status, 200);
+      const craftProxyBody = await craftProxyRes.json();
+      assert.deepEqual(craftProxyBody.defense_ids, [10115005]);
+      assert.deepEqual(craftProxyBody.jewelry_ids, [10210011]);
+
+      const craftDirectRes = await fetch(`${url}/api/crafting/catalog`, {
+        headers: { Referer: `${url}/play/${encodeURIComponent(created.id)}` },
+      });
+      assert.equal(craftDirectRes.status, 200);
+      const craftDirectBody = await craftDirectRes.json();
+      assert.equal(craftDirectBody.cost, 50000);
 
       // 验证 /takeover/sync-token 真实接口与票据鉴权
       const badSyncRes = await fetch(
