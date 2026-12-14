@@ -1196,6 +1196,147 @@ export class GameClient extends EventEmitter {
   }
 
   /**
+   * 异步平滑让位给浏览器弹窗：先等待在途动作落袋与停战确认，再真正等待主/子通道 WS 握手关闭及服务端存档排空，
+   * 避免无头连接残余写入与浏览器弹窗新会话重叠触发「角色存档已更新」。
+   *
+   * @param {string} [reason='已手动让位给浏览器端'] 让位原因文案
+   * @param {object} [options] 排空等待配置
+   * @param {number} [options.stopTimeoutMs=800] 等待停战回包上限（毫秒）
+   * @param {number} [options.closeTimeoutMs=800] 等待底层 WS 关闭握手上限（毫秒）
+   * @param {number} [options.settleMs=150] 连接关闭后留给服务端刷盘的缓冲时长（毫秒）
+   * @param {(() => Promise<void>) | null} [options.waitPendingAction=null] 可选等待上层在途写操作完成的回调
+   * @returns {Promise<void>}
+   */
+  async yieldAndDrain(
+    reason = '已手动让位给浏览器端',
+    { stopTimeoutMs = 800, closeTimeoutMs = 800, settleMs = 150, waitPendingAction = null } = {},
+  ) {
+    this._clearTimers();
+    this._manualMode = 'yielded';
+    const hadLiveSocket = Boolean(this.ws || this.channels.size > 0);
+
+    // 1. 若挂机控制器仍有在途写操作，先给其短暂窗口落袋后再关连接
+    if (this.isConnected && typeof waitPendingAction === 'function') {
+      try {
+        await waitPendingAction();
+      } catch {
+        // 等待失败不阻断让位流程
+      }
+      if (this._disposed || this._manualMode !== 'yielded') return;
+    }
+
+    // 2. 若仍处于战斗态，先发 COMBAT_STOP 并等待服务端下发 idle 态（带短超时兜底）
+    if (this.isConnected && this.battleState.stage !== 'idle') {
+      const activeWs = this.ws;
+      await new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          this.off('battleState', onBattleState);
+          activeWs?.off?.('close', finish);
+          resolve();
+        };
+        const onBattleState = (bs) => {
+          if (!bs || bs.stage === 'idle') finish();
+        };
+        const timer = setTimeout(finish, Math.max(50, Number(stopTimeoutMs) || 800));
+        timer.unref?.();
+        this.on('battleState', onBattleState);
+        activeWs?.once?.('close', finish);
+        try {
+          if (!this.send('COMBAT_STOP', {})) {
+            finish();
+          }
+        } catch {
+          finish();
+        }
+      });
+      if (this._disposed || this._manualMode !== 'yielded') return;
+    }
+
+    // 3. 收集并清空主/子通道引用，逐一关闭并等待底层 close 握手完成
+    const socketsToClose = [];
+    const channelEntries = [...this.channels.values()];
+    this.channels.clear();
+    this.battleReady = false;
+    this.messagesReadyBefore = false;
+    this.receivedRoleVersion = 0;
+    this.localRoleId = undefined;
+    for (const entry of channelEntries) {
+      if (entry.timer) clearTimeout(entry.timer);
+      if (entry.socket) socketsToClose.push(entry.socket);
+    }
+
+    const ws = this.ws;
+    const adapter = this.socketAdapter;
+    this.ws = null;
+    this.battleState = this._createEmptyBattleState();
+    if (ws) {
+      socketsToClose.push(ws);
+      adapter?._dispatch('close', { code: 1000, reason: 'manual_yield' });
+    }
+    this._setState('yielded', reason);
+
+    const closeOne = (socket) => {
+      if (!socket || socket.readyState === WebSocket.CLOSED) return Promise.resolve();
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          socket.off?.('close', finish);
+          socket.off?.('error', onError);
+          resolve();
+        };
+        const onError = () => {
+          if (socket.readyState === WebSocket.CLOSED) finish();
+        };
+        const timer = setTimeout(() => {
+          try {
+            socket.terminate?.();
+          } catch {
+            // 忽略强杀异常
+          }
+          finish();
+        }, Math.max(50, Number(closeTimeoutMs) || 800));
+        timer.unref?.();
+        socket.once('close', finish);
+        socket.on('error', onError);
+        try {
+          if (socket.readyState === WebSocket.CONNECTING) {
+            socket.terminate?.();
+          } else if (socket.readyState === WebSocket.OPEN) {
+            socket.close(1000, 'manual_yield');
+          }
+        } catch {
+          try {
+            socket.terminate?.();
+          } catch {
+            // 忽略强杀异常
+          }
+          finish();
+        }
+      });
+    };
+
+    if (socketsToClose.length > 0) {
+      await Promise.all(socketsToClose.map(closeOne));
+    }
+
+    // 4. 若原本存在活动连接，短暂缓冲确保游戏服务端完成旧会话落盘清理
+    const finalSettle = Math.max(0, Number(settleMs) || 0);
+    if (hadLiveSocket && finalSettle > 0 && !this._disposed && this._manualMode === 'yielded') {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, finalSettle);
+        timer.unref?.();
+      });
+    }
+  }
+
+  /**
    * 供 Bridge.battle() 读取当前战斗快照。
    *
    * @returns {{ stage: string, player: object | null, party: Array<object>, vm: null }} 战斗状态

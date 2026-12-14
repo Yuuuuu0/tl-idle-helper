@@ -1006,4 +1006,109 @@ describe('弹窗接管全生命周期（HTTP 入口、HTML 注入、静态代理
       await gameMock.close();
     }
   });
+
+  it('防存档冲突：自动化忙碌返回 409、停战与在途动作彻底排空断连、pageshow keepalive 取消宽限期防误抢号', async () => {
+    const gameMock = await startTakeoverMockGameServer();
+    const dataDir = path.join(tempRoot, 'takeover-drain-guard');
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: {
+        reconnectBaseMs: 50,
+        reconnectMaxMs: 120,
+        heartbeatIntervalMs: 0,
+        watchdogIntervalMs: 0,
+        autoResumeSettleMs: 30,
+        takeoverGraceMs: 200,
+        takeoverDrainTimeoutMs: 600,
+        takeoverDrainSettleMs: 40,
+      },
+    });
+    const server = new ControlServer({
+      accountManager: manager,
+      webDistDir: path.join(tempRoot, 'missing-dist'),
+      snapshotIntervalMs: 5000,
+      panelTickIntervalMs: 5000,
+    });
+    const { url } = await server.listen({ host: '127.0.0.1', port: 0 });
+
+    try {
+      const created = manager.createAccount({
+        label: '防冲突测试号',
+        serverUrl: gameMock.serverUrl,
+        authType: 'session',
+        username: 'drain_hero',
+        sessionToken: 'session_drain_tok_1',
+        autoConnect: true,
+        autopilotEnabled: true,
+      });
+      const session = manager.getSession(created.id);
+      session.connect();
+      await waitFor(() => session.connectionState === 'online', 4000, '等待防冲突测试号上线');
+      await waitFor(() => gameMock.state.activeSockets.size >= 1, 2000, '等待无头主通道建立');
+
+      // 1. 自动化任务忙碌时拒绝接管（409），防止写操作与弹窗撞车
+      session.setItemTransferBusy(true);
+      const busyRes = await fetch(`${url}/api/accounts/${created.id}/takeover`, { method: 'POST' });
+      assert.equal(busyRes.status, 409);
+      session.setItemTransferBusy(false);
+
+      // 2. 模拟无头端有在途写动作（bridge.waiter）与战斗中状态：startTakeover 应等在途动作与停战、WS 彻底关闭后再返回
+      let waiterClearedAt = 0;
+      session.gameClient.battleState.stage = 'fighting';
+      session.bridge.waiter = { type: 'SYNTHESIZE_COTTON', key: 'mock-waiter' };
+      setTimeout(() => {
+        waiterClearedAt = Date.now();
+        session.bridge.waiter = null;
+      }, 60);
+
+      const startAt = Date.now();
+      const takeoverRes = await fetch(`${url}/api/accounts/${created.id}/takeover`, {
+        method: 'POST',
+      });
+      assert.equal(takeoverRes.status, 200);
+      const takeoverBody = await takeoverRes.json();
+      assert.ok(waiterClearedAt > 0 && Date.now() >= waiterClearedAt, '应等待在途写动作落袋后再完成接管');
+      assert.ok(Date.now() - startAt >= 90, '应包含在途动作排空与断连缓冲窗口');
+      assert.ok(gameMock.state.receivedCombatStops >= 1, '应先停战再关连接');
+      assert.equal(
+        gameMock.state.activeSockets.size,
+        0,
+        'startTakeover 返回前无头端全部 WS 必须已在服务端彻底关闭，避免双会话并发冲突',
+      );
+
+      // 3. 触发 pagehide unload 宽限期后，通过 /takeover/keepalive（pageshow BFCache 恢复）立即取消宽限期防误抢号
+      const unloadRes = await fetch(
+        `${url}/api/accounts/${created.id}/takeover/unload?tk=${takeoverBody.ticket}`,
+        { method: 'POST', body: 'pagehide' },
+      );
+      assert.equal(unloadRes.status, 200);
+
+      const keepaliveRes = await fetch(
+        `${url}/api/accounts/${created.id}/takeover/keepalive?tk=${takeoverBody.ticket}`,
+        { method: 'POST' },
+      );
+      assert.equal(keepaliveRes.status, 200);
+
+      // 等待超过 takeoverGraceMs(200ms)，确认无头端不会被误唤醒抢号
+      await new Promise((r) => setTimeout(r, 320));
+      assert.equal(session.takeoverActive, true);
+      assert.equal(session.connectionState, 'yielded');
+      assert.equal(gameMock.state.activeSockets.size, 0);
+
+      // 4. 校验引导脚本注册了 pageshow 监听并在 persisted/after-pagehide 时调用 keepalive
+      const playHtml = await (await fetch(`${url}${takeoverBody.playUrl.split('#')[0]}`)).text();
+      assert.ok(
+        playHtml.includes('/takeover/keepalive?tk='),
+        '弹窗引导脚本应包含 pageshow keepalive 逻辑以防 BFCache 恢复后被后台误抢号',
+      );
+
+      // 5. 关闭接管后正常恢复在线
+      await fetch(`${url}/api/accounts/${created.id}/takeover/close`, { method: 'POST' });
+      await waitFor(() => session.connectionState === 'online', 4000, '关闭接管后恢复在线');
+    } finally {
+      await server.close();
+      manager.shutdown();
+      await gameMock.close();
+    }
+  });
 });

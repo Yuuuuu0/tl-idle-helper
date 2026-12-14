@@ -171,7 +171,15 @@ export class AccountSession extends EventEmitter {
     this.takeoverGraceMs =
       clientOptions.takeoverGraceMs !== undefined
         ? Math.max(0, Number(clientOptions.takeoverGraceMs) || 0)
-        : 4000;
+        : 8000;
+    this.takeoverDrainTimeoutMs =
+      clientOptions.takeoverDrainTimeoutMs !== undefined
+        ? Math.max(50, Number(clientOptions.takeoverDrainTimeoutMs) || 800)
+        : 800;
+    this.takeoverDrainSettleMs =
+      clientOptions.takeoverDrainSettleMs !== undefined
+        ? Math.max(0, Number(clientOptions.takeoverDrainSettleMs) || 0)
+        : 150;
     this.staleSaveReconnectCooldownMs =
       clientOptions.staleSaveReconnectCooldownMs !== undefined
         ? Math.max(0, Number(clientOptions.staleSaveReconnectCooldownMs) || 0)
@@ -290,6 +298,11 @@ export class AccountSession extends EventEmitter {
 
     this.gameClient.on('online', () => {
       if (this._disposed) return;
+      if (this.takeoverActive) {
+        // 弹窗接管期间兜底拦截任何竞态重连，杜绝后台无头端与弹窗并发抢号
+        this.gameClient.yield(TAKEOVER_CONNECTION_ERROR);
+        return;
+      }
       this._clearYieldTimer();
       this.yieldedAt = null;
       this.yieldResumeAt = null;
@@ -464,6 +477,7 @@ export class AccountSession extends EventEmitter {
   _shouldAutoResumeAutopilot() {
     if (
       this._disposed ||
+      this.takeoverActive ||
       this.yuanbaoTransferBusy ||
       this.itemTransferBusy ||
       this.gemSynthBusy ||
@@ -501,6 +515,7 @@ export class AccountSession extends EventEmitter {
   async _tryAutoResume(logText) {
     if (
       this._disposed ||
+      this.takeoverActive ||
       this.yuanbaoTransferBusy ||
       this.itemTransferBusy ||
       this.gemSynthBusy ||
@@ -552,7 +567,15 @@ export class AccountSession extends EventEmitter {
    * 2. 若处于 reconnecting 态却丢失重连定时器与活动 socket，主动拉起一次重连。
    */
   _runHealthCheck() {
-    if (this._disposed || this.yuanbaoTransferBusy || this.itemTransferBusy || this.gemSynthBusy) return;
+    if (
+      this._disposed ||
+      this.takeoverActive ||
+      this.yuanbaoTransferBusy ||
+      this.itemTransferBusy ||
+      this.gemSynthBusy
+    ) {
+      return;
+    }
 
     if (
       this.connectionState === 'reconnecting' &&
@@ -631,6 +654,7 @@ export class AccountSession extends EventEmitter {
       this.controller.reloading = false;
     }
     if (
+      this.takeoverActive ||
       this.connectionState === 'yielded' ||
       this.connectionState === 'disconnected' ||
       this.connectionState === 'auth_failed'
@@ -920,6 +944,46 @@ export class AccountSession extends EventEmitter {
           this._abortTakeoverRefresh = null;
         }
         clearTimeout(timer);
+        const done = () => {
+          if (err) reject(err);
+          else resolve(token);
+        };
+        if (err || ws.readyState === WebSocket.CLOSED) {
+          try {
+            if (ws.readyState === WebSocket.CONNECTING) {
+              ws.terminate();
+            } else if (ws.readyState === WebSocket.OPEN) {
+              ws.close(1000, 'token_ready');
+            }
+          } catch {
+            try {
+              ws.terminate();
+            } catch {
+              // 忽略关闭异常
+            }
+          }
+          done();
+          return;
+        }
+        // 成功换取 token 后等待临时登录 socket 真正完成 close 握手，避免与弹窗直连重叠
+        let closeDone = false;
+        const finishClose = () => {
+          if (closeDone) return;
+          closeDone = true;
+          clearTimeout(closeTimer);
+          ws.off?.('close', finishClose);
+          done();
+        };
+        const closeTimer = setTimeout(() => {
+          try {
+            ws.terminate();
+          } catch {
+            // 忽略强杀异常
+          }
+          finishClose();
+        }, 300);
+        closeTimer.unref?.();
+        ws.once('close', finishClose);
         try {
           if (ws.readyState === WebSocket.CONNECTING) {
             ws.terminate();
@@ -932,9 +996,8 @@ export class AccountSession extends EventEmitter {
           } catch {
             // 忽略关闭异常
           }
+          finishClose();
         }
-        if (err) reject(err);
-        else resolve(token);
       };
 
       const abortNow = () => {
@@ -1023,7 +1086,31 @@ export class AccountSession extends EventEmitter {
   }
 
   /**
-   * 启动弹窗接管会话：校验并准备最新免登 sessionToken、停战并断开无头客户端、挂起定时接回，生成或复用 32 位 hex 票据。
+   * 短暂等待无头脚本桥接器中正在等待回包的在途写动作完成（避免切断写请求引发存档版本号不一致）。
+   *
+   * @param {number} [timeoutMs=this.takeoverDrainTimeoutMs] 最大等待毫秒数
+   * @returns {Promise<void>}
+   */
+  async _waitPendingBridgeAction(timeoutMs = this.takeoverDrainTimeoutMs) {
+    const limit = Math.max(0, Number(timeoutMs) || 0);
+    if (limit <= 0 || !this.bridge?.waiter || !this.gameClient?.isConnected) return;
+    const deadline = Date.now() + limit;
+    while (
+      !this._disposed &&
+      this.takeoverActive &&
+      this.gameClient?.isConnected &&
+      this.bridge?.waiter &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 25);
+        timer.unref?.();
+      });
+    }
+  }
+
+  /**
+   * 启动弹窗接管会话：校验互斥状态、停战并排空无头连接、准备最新免登 sessionToken，生成或复用 32 位 hex 票据。
    *
    * @returns {Promise<{ ticket: string }>} 当前接管票据
    */
@@ -1031,6 +1118,11 @@ export class AccountSession extends EventEmitter {
     if (this._disposed) {
       const err = new Error('账号会话已销毁，无法启动弹窗接管');
       err.statusCode = 400;
+      throw err;
+    }
+    if (this.yuanbaoTransferBusy || this.itemTransferBusy || this.gemSynthBusy) {
+      const err = new Error('当前账号正在执行批量自动化操作，请等待完成后再弹窗接管');
+      err.statusCode = 409;
       throw err;
     }
     if (this.config.authType === 'session' && !this.config.sessionToken) {
@@ -1044,7 +1136,7 @@ export class AccountSession extends EventEmitter {
       throw err;
     }
 
-    // 若已有并发 startTakeover 正在换取免登 token，直接复用同一在途 Promise 防止返回未刷新的旧 token
+    // 若已有并发 startTakeover 正在排空连接或换取免登 token，直接复用同一在途 Promise
     if (this._takeoverRefreshPromise) {
       await this._takeoverRefreshPromise;
       if (this._disposed) {
@@ -1085,18 +1177,41 @@ export class AccountSession extends EventEmitter {
     const myEpoch = ++this._takeoverEpoch;
     const myTicket = this._takeoverTicket;
 
-    if (!alreadyActive || this.gameClient.ws || this.gameClient.connectionState !== 'yielded') {
-      this.gameClient.yield(TAKEOVER_CONNECTION_ERROR);
-    }
+    const needDrain =
+      !alreadyActive ||
+      Boolean(this.gameClient.ws) ||
+      this.gameClient.channels.size > 0 ||
+      this.gameClient.connectionState !== 'yielded';
+    const needPasswordRefresh =
+      !alreadyActive && this.config.authType === 'password' && Boolean(this.config.password);
 
-    // 账密模式在首次进入接管时预换取最新 sessionToken，使本地浏览器可直接向游戏服发起免登 WS 直连（零服务器中转）
-    if (!alreadyActive && this.config.authType === 'password' && this.config.password) {
-      const refreshTask = this._refreshSessionTokenByPassword();
-      this._takeoverRefreshPromise = refreshTask;
+    if (needDrain || needPasswordRefresh) {
+      const prepareTask = (async () => {
+        if (needDrain) {
+          await this.gameClient.yieldAndDrain(TAKEOVER_CONNECTION_ERROR, {
+            stopTimeoutMs: this.takeoverDrainTimeoutMs,
+            closeTimeoutMs: this.takeoverDrainTimeoutMs,
+            settleMs: this.takeoverDrainSettleMs,
+            waitPendingAction: () => this._waitPendingBridgeAction(this.takeoverDrainTimeoutMs),
+          });
+        }
+        if (
+          this._disposed ||
+          !this.takeoverActive ||
+          this._takeoverEpoch !== myEpoch ||
+          this._takeoverTicket !== myTicket
+        ) {
+          return;
+        }
+        if (needPasswordRefresh) {
+          await this._refreshSessionTokenByPassword();
+        }
+      })();
+      this._takeoverRefreshPromise = prepareTask;
       try {
-        await refreshTask;
+        await prepareTask;
       } catch (err) {
-        if (this._takeoverRefreshPromise === refreshTask) {
+        if (this._takeoverRefreshPromise === prepareTask) {
           this._takeoverRefreshPromise = null;
         }
         // 仅当本次接管未被外部并发取消/替换/销毁时才执行回滚
@@ -1115,7 +1230,7 @@ export class AccountSession extends EventEmitter {
         }
         throw err;
       }
-      if (this._takeoverRefreshPromise === refreshTask) {
+      if (this._takeoverRefreshPromise === prepareTask) {
         this._takeoverRefreshPromise = null;
       }
       if (this._disposed) {
@@ -1226,7 +1341,11 @@ export class AccountSession extends EventEmitter {
    */
   syncTakeoverToken(newToken) {
     const token = typeof newToken === 'string' ? newToken.trim() : '';
-    if (this._disposed || !token) return;
+    if (this._disposed) return;
+    if (this.takeoverActive) {
+      this._clearTakeoverGraceTimer();
+    }
+    if (!token) return;
     if (this.config.sessionToken !== token) {
       this.config.sessionToken = token;
       this.gameClient.updateCredentials({
