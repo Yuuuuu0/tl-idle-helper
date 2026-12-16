@@ -42,10 +42,18 @@ const COMPRESSIBLE_MIME_RE =
  * 根据静态资源路径划分浏览器缓存级别与服务端回源校验周期。
  *
  * @param {string} subpath 不含前导斜杠的资源相对路径
- * @returns {{ tier: 'immutable' | 'media' | 'mutable', immutable: boolean, browserCacheControl: string, revalidateMs: number }} 缓存策略
+ * @returns {{ tier: 'api' | 'immutable' | 'media' | 'mutable', immutable: boolean, browserCacheControl: string, revalidateMs: number }} 缓存策略
  */
 export function classifyAssetCachePolicy(subpath) {
   const cleanPath = String(subpath || '').replace(/^\/+/, '');
+  if (cleanPath === 'api' || cleanPath.startsWith('api/')) {
+    return {
+      tier: 'api',
+      immutable: false,
+      browserCacheControl: 'no-store, no-cache, must-revalidate',
+      revalidateMs: 0,
+    };
+  }
   if (VITE_HASHED_ASSET_RE.test(cleanPath) || CONTENT_HASHED_ASSET_RE.test(cleanPath)) {
     return {
       tier: 'immutable',
@@ -319,6 +327,15 @@ export class GameAssetCache {
             !rawStat.isFile()
           ) {
             throw new Error('invalid_cache_entry');
+          }
+          let cachedPathname = '';
+          try {
+            cachedPathname = new URL(parsed.cacheKey).pathname;
+          } catch {
+            throw new Error('invalid_cache_url');
+          }
+          if (classifyAssetCachePolicy(cachedPathname).tier === 'api') {
+            throw new Error('uncacheable_api_entry');
           }
 
           let gzipStat = null;
@@ -693,15 +710,18 @@ export class GameAssetCache {
     const canPersist =
       upstreamRes.status === 200 &&
       !isHtmlPayload &&
+      policy.tier !== 'api' &&
       rawBuf.length > 0 &&
       !isUncacheableCacheControl(upstreamCacheControl);
 
     const browserCacheControl =
-      upstreamRes.status === 200 && !isHtmlPayload
-        ? policy.immutable && !isUncacheableCacheControl(upstreamCacheControl)
-          ? policy.browserCacheControl
-          : upstreamCacheControl || policy.browserCacheControl
-        : upstreamCacheControl;
+      policy.tier === 'api'
+        ? policy.browserCacheControl
+        : upstreamRes.status === 200 && !isHtmlPayload
+          ? policy.immutable && !isUncacheableCacheControl(upstreamCacheControl)
+            ? policy.browserCacheControl
+            : upstreamCacheControl || policy.browserCacheControl
+          : upstreamCacheControl;
 
     if (!canPersist) {
       if (staleEntry) {
@@ -842,9 +862,16 @@ export class GameAssetCache {
 
     const cacheKey = targetUrl.toString();
     const now = this.nowFn();
-    const existing = this._entries.get(cacheKey);
+    const policy = classifyAssetCachePolicy(subpath);
+    let existing = this._entries.get(cacheKey);
+    if (existing && policy.tier === 'api') {
+      await this._removeEntry(cacheKey);
+      existing = undefined;
+    }
     const isFresh =
-      existing && (existing.immutable || now - existing.validatedAt <= existing.revalidateMs);
+      existing &&
+      (existing.immutable ||
+        (existing.revalidateMs > 0 && now - existing.validatedAt <= existing.revalidateMs));
 
     if (isFresh) {
       this._touchEntry(existing, now);
@@ -883,8 +910,14 @@ export class GameAssetCache {
         if (val) headers[key] = val;
       }
       const contentType = String(headers['content-type'] || '').toLowerCase();
-      if (headRes.status === 200 && !contentType.includes('text/html') && !headers['cache-control']) {
-        headers['cache-control'] = classifyAssetCachePolicy(subpath).browserCacheControl;
+      if (policy.tier === 'api') {
+        headers['cache-control'] = policy.browserCacheControl;
+      } else if (
+        headRes.status === 200 &&
+        !contentType.includes('text/html') &&
+        !headers['cache-control']
+      ) {
+        headers['cache-control'] = policy.browserCacheControl;
       }
       res.writeHead(headRes.status, headers);
       res.end();

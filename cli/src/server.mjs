@@ -9,6 +9,7 @@ import {
   DEFAULT_ASSET_CACHE_MAX_BYTES,
   GameAssetCache,
   clientAcceptsGzip,
+  isCompressibleAsset,
 } from './asset-cache.mjs';
 import { buildBrowserVendorBundle } from './runtime-loader.mjs';
 import { ScriptUpdater } from './script-updater.mjs';
@@ -24,9 +25,14 @@ const CHROME_USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const TAKEOVER_PASSWORD_PROXY_TOKEN = '__CLI_PASSWORD_PROXY__';
 const UPSTREAM_FETCH_TIMEOUT_MS = 15000;
-const PLAY_HTML_CACHE_TTL_MS = 60000;
+const PLAY_HTML_CACHE_TTL_MS = 15000;
 const MAX_PENDING_PROXY_MESSAGES = 256;
 const DEFAULT_GAME_SERVER_URL = 'https://tl2.jayczee.top:11212';
+/** CLI 管理端自有 `/api/*` 保留路由前缀（排除后其余同源 `/api/*` 请求在弹窗接管下均归属上游游戏服务端接口） */
+const CLI_RESERVED_API_PREFIX_RE =
+  /^\/api\/(?:accounts|script|item-catalog|matrix|ws|play-assets|play-api|play-proxy|play-ws)(?:\/|\?|#|$)/;
+/** 弹窗接管游戏 HTTP 接口代理允许透传的请求方法集合 */
+const GAME_API_ALLOWED_METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
 
 const GAME_ASSET_PREFIXES = [
   '/appearance/',
@@ -149,6 +155,32 @@ function sendJsonCompressed(req, res, statusCode, payload) {
     'Content-Length': String(bodyBuf.length),
   });
   res.end(bodyBuf);
+}
+
+/**
+ * 读取原始二进制请求体（带大小上限保护，供上游游戏 HTTP 接口透明转发使用）。
+ *
+ * @param {http.IncomingMessage} req HTTP 请求对象
+ * @returns {Promise<Buffer>} 完整请求体字节缓冲
+ */
+function readRawRequestBody(req) {
+  return new Promise((resolve, reject) => {
+    let total = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > MAX_BODY_BYTES) {
+        const err = new Error('请求体超过允许大小上限');
+        err.statusCode = 413;
+        reject(err);
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0)));
+    req.on('error', (err) => reject(err));
+  });
 }
 
 /**
@@ -415,7 +447,8 @@ function extractStaticCdnOrigin(rawHtml, fallbackOrigin) {
  * @param {string} params.username 登录用户名
  * @param {string} params.sessionToken 会话令牌或密码代理占位符
  * @param {string} params.label 账号备注名
- * @param {string} [params.proxyOrigin] 同源区服代理前缀（如 /api/play-assets/:serverKey，用于透传无 CORS 头的游戏 HTTP 接口）
+ * @param {string} [params.proxyOrigin] 同源区服静态资源代理前缀（如 /api/play-assets/:serverKey）
+ * @param {string} [params.apiProxyOrigin] 同源区服游戏动态 API 实时无缓存代理前缀（如 /api/play-api/:serverKey）
  * @param {string} [params.assetOrigin] 静态资源直连源站（优先官方 CDN）
  * @param {string} [params.directWsBaseUrl] 游戏服 WebSocket 直连地址（如 wss://tl2.jayczee.top:11212/ws）
  * @returns {string} `<script>` HTML 标签文本
@@ -427,6 +460,7 @@ function buildTakeoverBootstrapScript({
   sessionToken,
   label,
   proxyOrigin = '',
+  apiProxyOrigin = '',
   assetOrigin = '',
   directWsBaseUrl = '',
 }) {
@@ -440,11 +474,12 @@ function buildTakeoverBootstrapScript({
   const credsPayload = { username: username || '' };
   const tabMetaPayload = { title: titleText };
   const cleanProxyOrigin = String(proxyOrigin || '').replace(/\/+$/, '');
+  const cleanApiProxyOrigin = String(apiProxyOrigin || cleanProxyOrigin).replace(/\/+$/, '');
   const cleanAssetOrigin = String(assetOrigin || '').replace(/\/+$/, '');
   const cleanDirectWs =
     effectiveToken !== TAKEOVER_PASSWORD_PROXY_TOKEN ? String(directWsBaseUrl || '').trim() : '';
 
-  return `<script data-tl-takeover-bootstrap="1">(function(){var titleText=${safeJsonForInlineScript(titleText)};var accountIdEnc=${safeJsonForInlineScript(encodedId)};var ticketVal=${safeJsonForInlineScript(ticket)};var initTokenVal=${safeJsonForInlineScript(effectiveToken)};var proxyOriginVal=${safeJsonForInlineScript(cleanProxyOrigin)};var assetOriginVal=${safeJsonForInlineScript(cleanAssetOrigin)};var directWsVal=${safeJsonForInlineScript(cleanDirectWs)};try{sessionStorage.setItem('game_session',${safeJsonForInlineScript(JSON.stringify(sessionPayload))});if(typeof sessionStorage.removeItem==='function'){sessionStorage.removeItem('account_logout_notice');}if(typeof localStorage.removeItem==='function'){localStorage.removeItem('tlbb-static-cache-enabled');}localStorage.setItem('game_creds',${safeJsonForInlineScript(JSON.stringify(credsPayload))});localStorage.setItem('tlbb_custom_tab_meta',${safeJsonForInlineScript(JSON.stringify(tabMetaPayload))});document.title=titleText;if(!window.location.hash||window.location.hash.indexOf('#/login')!==-1||window.location.search){if(window.history&&typeof window.history.replaceState==='function'){window.history.replaceState(null,titleText,window.location.pathname+'#/');}else{window.location.hash='#/';}}}catch(e){}var assetPrefixRe=/^\\/(?:appearance|gems|skill-hits|fonts|battlefield|models|audio|assets|src)\\//;var gameApiPrefixRe=/^\\/api\\/crafting(?:\\/|$)/;function rewriteAssetUrl(raw){if(typeof raw!=='string'||!assetOriginVal)return raw;if(assetPrefixRe.test(raw)||raw==='/art-manifest.json'||raw==='/favicon.png'||raw==='/favicon.ico'){return assetOriginVal+raw;}return raw;}function rewriteFetchUrl(raw){if(typeof raw!=='string')return raw;if(proxyOriginVal&&gameApiPrefixRe.test(raw)){return proxyOriginVal+raw;}return rewriteAssetUrl(raw);}if(assetOriginVal||proxyOriginVal){if(typeof window.fetch==='function'){var nativeFetch=window.fetch;window.fetch=function(input,init){var nextInput=typeof input==='string'?rewriteFetchUrl(input):input;return arguments.length>1?nativeFetch.call(this,nextInput,init):nativeFetch.call(this,nextInput);};}if(typeof XMLHttpRequest!=='undefined'&&XMLHttpRequest.prototype&&typeof XMLHttpRequest.prototype.open==='function'){var nativeXhrOpen=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var args=Array.prototype.slice.call(arguments);if(typeof u==='string')args[1]=rewriteFetchUrl(u);return nativeXhrOpen.apply(this,args);};}}if(assetOriginVal){if(typeof Element!=='undefined'&&Element.prototype&&typeof Element.prototype.setAttribute==='function'){var nativeSetAttr=Element.prototype.setAttribute;Element.prototype.setAttribute=function(name,val){var nextVal=(name==='src'||name==='href')&&typeof val==='string'?rewriteAssetUrl(val):val;return nativeSetAttr.call(this,name,nextVal);};}function hookUrlProp(Ctor,prop){if(!Ctor||!Ctor.prototype)return;var desc=Object.getOwnPropertyDescriptor(Ctor.prototype,prop);if(desc&&typeof desc.set==='function'){try{Object.defineProperty(Ctor.prototype,prop,{configurable:true,enumerable:desc.enumerable,get:desc.get,set:function(v){return desc.set.call(this,typeof v==='string'?rewriteAssetUrl(v):v);}});}catch(e){}}}if(typeof HTMLImageElement!=='undefined')hookUrlProp(HTMLImageElement,'src');if(typeof HTMLMediaElement!=='undefined')hookUrlProp(HTMLMediaElement,'src');if(typeof HTMLScriptElement!=='undefined')hookUrlProp(HTMLScriptElement,'src');if(typeof HTMLSourceElement!=='undefined')hookUrlProp(HTMLSourceElement,'src');if(typeof HTMLLinkElement!=='undefined')hookUrlProp(HTMLLinkElement,'href');}if(typeof window.addEventListener==='function'){var hadPageHide=false;window.addEventListener('pagehide',function(){hadPageHide=true;try{if(typeof navigator!=='undefined'&&typeof navigator.sendBeacon==='function'){navigator.sendBeacon('/api/accounts/'+accountIdEnc+'/takeover/unload?tk='+encodeURIComponent(ticketVal),'pagehide');}}catch(e){}});window.addEventListener('pageshow',function(ev){if(!(hadPageHide||(ev&&ev.persisted)))return;hadPageHide=false;try{if(typeof window.fetch==='function'){window.fetch('/api/accounts/'+accountIdEnc+'/takeover/keepalive?tk='+encodeURIComponent(ticketVal),{method:'POST',keepalive:true}).catch(function(){});}}catch(e){}});}var NativeWebSocket=window.WebSocket;if(typeof NativeWebSocket!=='function')return;function rewriteWsUrl(rawUrl){try{var parsed=new URL(String(rawUrl),window.location.href);if(parsed.pathname==='/ws'){if(directWsVal){var directTarget=new URL(directWsVal);parsed.searchParams.forEach(function(val,key){if(key!=='tk'&&key!=='ticket')directTarget.searchParams.append(key,val);});return{url:directTarget.toString(),isGameWs:true};}var proto=window.location.protocol==='https:'?'wss:':'ws:';var proxyTarget=new URL(proto+'//'+window.location.host+'/api/play-ws/'+accountIdEnc);parsed.searchParams.forEach(function(val,key){if(key!=='tk'&&key!=='ticket')proxyTarget.searchParams.append(key,val);});proxyTarget.searchParams.set('tk',ticketVal);return{url:proxyTarget.toString(),isGameWs:true};}}catch(e){}return{url:rawUrl,isGameWs:false};}function ProxyWebSocket(url,protocols){var resolved=rewriteWsUrl(url);var rewritten=resolved.url;var sock=arguments.length>1?new NativeWebSocket(rewritten,protocols):new NativeWebSocket(rewritten);if(directWsVal&&resolved.isGameWs&&String(rewritten).indexOf('lane=')===-1&&typeof sock.addEventListener==='function'){var onLoginMsg=function(ev){if(!ev||typeof ev.data!=='string')return;if(ev.data.indexOf('LOGIN_RESPONSE')===-1&&ev.data.indexOf('ENTER_GAME_RESPONSE')===-1)return;try{var pkt=JSON.parse(ev.data);if(pkt&&pkt.type==='LOGIN_RESPONSE'){if(pkt.success){sock.removeEventListener('message',onLoginMsg);var nextTok=pkt.data&&typeof pkt.data.sessionToken==='string'?pkt.data.sessionToken.trim():'';if(nextTok&&nextTok!==initTokenVal&&typeof window.fetch==='function'){initTokenVal=nextTok;window.fetch('/api/accounts/'+accountIdEnc+'/takeover/sync-token?tk='+encodeURIComponent(ticketVal),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionToken:nextTok})}).catch(function(){});}}}else if(pkt&&pkt.type==='ENTER_GAME_RESPONSE'){sock.removeEventListener('message',onLoginMsg);}}catch(e){}};sock.addEventListener('message',onLoginMsg);}return sock;}ProxyWebSocket.prototype=NativeWebSocket.prototype;ProxyWebSocket.CONNECTING=NativeWebSocket.CONNECTING;ProxyWebSocket.OPEN=NativeWebSocket.OPEN;ProxyWebSocket.CLOSING=NativeWebSocket.CLOSING;ProxyWebSocket.CLOSED=NativeWebSocket.CLOSED;try{Object.setPrototypeOf(ProxyWebSocket,NativeWebSocket);}catch(e){}window.WebSocket=ProxyWebSocket;})();</script>`;
+  return `<script data-tl-takeover-bootstrap="1">(function(){var titleText=${safeJsonForInlineScript(titleText)};var accountIdEnc=${safeJsonForInlineScript(encodedId)};var ticketVal=${safeJsonForInlineScript(ticket)};var initTokenVal=${safeJsonForInlineScript(effectiveToken)};var apiProxyOriginVal=${safeJsonForInlineScript(cleanApiProxyOrigin)};var assetOriginVal=${safeJsonForInlineScript(cleanAssetOrigin)};var directWsVal=${safeJsonForInlineScript(cleanDirectWs)};try{sessionStorage.setItem('game_session',${safeJsonForInlineScript(JSON.stringify(sessionPayload))});if(typeof sessionStorage.removeItem==='function'){sessionStorage.removeItem('account_logout_notice');}if(typeof localStorage.removeItem==='function'){localStorage.removeItem('tlbb-static-cache-enabled');}localStorage.setItem('game_creds',${safeJsonForInlineScript(JSON.stringify(credsPayload))});localStorage.setItem('tlbb_custom_tab_meta',${safeJsonForInlineScript(JSON.stringify(tabMetaPayload))});document.title=titleText;if(!window.location.hash||window.location.hash.indexOf('#/login')!==-1||window.location.search){if(window.history&&typeof window.history.replaceState==='function'){window.history.replaceState(null,titleText,window.location.pathname+'#/');}else{window.location.hash='#/';}}}catch(e){}var assetPrefixRe=/^\\/(?:appearance|gems|skill-hits|fonts|battlefield|models|audio|assets|src)\\//;var assetExactRe=/^\\/(?:art-manifest\\.json|favicon\\.png|favicon\\.ico)(?:\\?|#|$)/;var cliApiPrefixRe=/^\\/api\\/(?:accounts|script|item-catalog|matrix|ws|play-assets|play-api|play-proxy|play-ws)(?:\\/|\\?|#|$)/;function getSameOriginPath(raw){if(typeof raw!=='string'||!raw)return null;if(raw.charAt(0)==='/'&&raw.charAt(1)!=='/')return raw;if(raw.indexOf('://')!==-1){try{var curOrigin=window.location.origin||(window.location.protocol+'//'+window.location.host);var u=new URL(raw,window.location.href);if(u.origin===curOrigin)return u.pathname+u.search+u.hash;}catch(e){}}return null;}function rewriteAssetUrl(raw){if(typeof raw!=='string'||!assetOriginVal)return raw;var samePath=getSameOriginPath(raw);if(!samePath)return raw;if(assetPrefixRe.test(samePath)||assetExactRe.test(samePath)){return assetOriginVal+samePath;}return raw;}function resolveRequestTarget(raw){if(typeof raw!=='string')return{url:raw,isGameApi:false};var samePath=getSameOriginPath(raw);if(samePath&&apiProxyOriginVal&&samePath.indexOf('/api/')===0&&!cliApiPrefixRe.test(samePath)){return{url:apiProxyOriginVal+samePath,isGameApi:true};}return{url:rewriteAssetUrl(raw),isGameApi:false};}function rebuildRequest(reqObj,nextUrl,overrideInit){if(typeof Request==='undefined')return nextUrl;var absUrl=nextUrl.charAt(0)==='/'?new URL(nextUrl,window.location.href).toString():nextUrl;var rInit={method:reqObj.method,headers:reqObj.headers,credentials:reqObj.credentials,cache:reqObj.cache,redirect:reqObj.redirect,referrer:reqObj.referrer,referrerPolicy:reqObj.referrerPolicy,integrity:reqObj.integrity,keepalive:reqObj.keepalive,signal:reqObj.signal};if(reqObj.mode&&reqObj.mode!=='navigate'){var isSameDest=getSameOriginPath(absUrl)!==null;if(isSameDest||reqObj.mode!=='same-origin')rInit.mode=reqObj.mode;}var m=String(reqObj.method||'GET').toUpperCase();if(m!=='GET'&&m!=='HEAD'&&reqObj.body!=null&&!(overrideInit&&'body' in overrideInit)){rInit.body=reqObj.body;rInit.duplex='half';}return new Request(absUrl,rInit);}if(assetOriginVal||apiProxyOriginVal){if(typeof window.fetch==='function'){var nativeFetch=window.fetch;window.fetch=function(input,init){var rawUrl=null;var isReqObj=false;if(typeof input==='string'){rawUrl=input;}else if(input&&typeof input==='object'){if(typeof Request!=='undefined'&&input instanceof Request){rawUrl=input.url;isReqObj=true;}else if((typeof URL!=='undefined'&&input instanceof URL)||(typeof input.href==='string'&&typeof input.pathname==='string')){rawUrl=input.href;}else if(typeof input.url==='string'&&typeof input.clone==='function'){rawUrl=input.url;isReqObj=true;}}if(rawUrl===null){return arguments.length>1?nativeFetch.call(this,input,init):nativeFetch.call(this,input);}var resolved=resolveRequestTarget(rawUrl);var nextInput=input;if(resolved.url!==rawUrl){nextInput=isReqObj?rebuildRequest(input,resolved.url,init):resolved.url;}if(resolved.isGameApi&&(!init||!init.cache)){var nextInit=init?Object.assign({},init,{cache:'no-store'}):{cache:'no-store'};return nativeFetch.call(this,nextInput,nextInit);}return arguments.length>1?nativeFetch.call(this,nextInput,init):nativeFetch.call(this,nextInput);};}if(typeof XMLHttpRequest!=='undefined'&&XMLHttpRequest.prototype&&typeof XMLHttpRequest.prototype.open==='function'){var nativeXhrOpen=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var args=Array.prototype.slice.call(arguments);if(typeof u==='string'){args[1]=resolveRequestTarget(u).url;}else if(u&&typeof u==='object'&&typeof u.href==='string'){args[1]=resolveRequestTarget(u.href).url;}return nativeXhrOpen.apply(this,args);};}}if(assetOriginVal){if(typeof Element!=='undefined'&&Element.prototype&&typeof Element.prototype.setAttribute==='function'){var nativeSetAttr=Element.prototype.setAttribute;Element.prototype.setAttribute=function(name,val){var nextVal=(name==='src'||name==='href')&&typeof val==='string'?rewriteAssetUrl(val):val;return nativeSetAttr.call(this,name,nextVal);};}function hookUrlProp(Ctor,prop){if(!Ctor||!Ctor.prototype)return;var desc=Object.getOwnPropertyDescriptor(Ctor.prototype,prop);if(desc&&typeof desc.set==='function'){try{Object.defineProperty(Ctor.prototype,prop,{configurable:true,enumerable:desc.enumerable,get:desc.get,set:function(v){return desc.set.call(this,typeof v==='string'?rewriteAssetUrl(v):v);}});}catch(e){}}}if(typeof HTMLImageElement!=='undefined')hookUrlProp(HTMLImageElement,'src');if(typeof HTMLMediaElement!=='undefined')hookUrlProp(HTMLMediaElement,'src');if(typeof HTMLScriptElement!=='undefined')hookUrlProp(HTMLScriptElement,'src');if(typeof HTMLSourceElement!=='undefined')hookUrlProp(HTMLSourceElement,'src');if(typeof HTMLLinkElement!=='undefined')hookUrlProp(HTMLLinkElement,'href');}if(typeof window.addEventListener==='function'){var hadPageHide=false;window.addEventListener('pagehide',function(){hadPageHide=true;try{if(typeof navigator!=='undefined'&&typeof navigator.sendBeacon==='function'){navigator.sendBeacon('/api/accounts/'+accountIdEnc+'/takeover/unload?tk='+encodeURIComponent(ticketVal),'pagehide');}}catch(e){}});window.addEventListener('pageshow',function(ev){if(!(hadPageHide||(ev&&ev.persisted)))return;hadPageHide=false;try{if(typeof window.fetch==='function'){window.fetch('/api/accounts/'+accountIdEnc+'/takeover/keepalive?tk='+encodeURIComponent(ticketVal),{method:'POST',keepalive:true}).catch(function(){});}}catch(e){}});}var NativeWebSocket=window.WebSocket;if(typeof NativeWebSocket!=='function')return;function rewriteWsUrl(rawUrl){try{var parsed=new URL(String(rawUrl),window.location.href);if(parsed.pathname==='/ws'){if(directWsVal){var directTarget=new URL(directWsVal);parsed.searchParams.forEach(function(val,key){if(key!=='tk'&&key!=='ticket')directTarget.searchParams.append(key,val);});return{url:directTarget.toString(),isGameWs:true};}var proto=window.location.protocol==='https:'?'wss:':'ws:';var proxyTarget=new URL(proto+'//'+window.location.host+'/api/play-ws/'+accountIdEnc);parsed.searchParams.forEach(function(val,key){if(key!=='tk'&&key!=='ticket')proxyTarget.searchParams.append(key,val);});proxyTarget.searchParams.set('tk',ticketVal);return{url:proxyTarget.toString(),isGameWs:true};}}catch(e){}return{url:rawUrl,isGameWs:false};}function ProxyWebSocket(url,protocols){var resolved=rewriteWsUrl(url);var rewritten=resolved.url;var sock=arguments.length>1?new NativeWebSocket(rewritten,protocols):new NativeWebSocket(rewritten);if(directWsVal&&resolved.isGameWs&&String(rewritten).indexOf('lane=')===-1&&typeof sock.addEventListener==='function'){var onLoginMsg=function(ev){if(!ev||typeof ev.data!=='string')return;if(ev.data.indexOf('LOGIN_RESPONSE')===-1&&ev.data.indexOf('ENTER_GAME_RESPONSE')===-1)return;try{var pkt=JSON.parse(ev.data);if(pkt&&pkt.type==='LOGIN_RESPONSE'){if(pkt.success){sock.removeEventListener('message',onLoginMsg);var nextTok=pkt.data&&typeof pkt.data.sessionToken==='string'?pkt.data.sessionToken.trim():'';if(nextTok&&nextTok!==initTokenVal&&typeof window.fetch==='function'){initTokenVal=nextTok;window.fetch('/api/accounts/'+accountIdEnc+'/takeover/sync-token?tk='+encodeURIComponent(ticketVal),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({sessionToken:nextTok})}).catch(function(){});}}}else if(pkt&&pkt.type==='ENTER_GAME_RESPONSE'){sock.removeEventListener('message',onLoginMsg);}}catch(e){}};sock.addEventListener('message',onLoginMsg);}return sock;}ProxyWebSocket.prototype=NativeWebSocket.prototype;ProxyWebSocket.CONNECTING=NativeWebSocket.CONNECTING;ProxyWebSocket.OPEN=NativeWebSocket.OPEN;ProxyWebSocket.CLOSING=NativeWebSocket.CLOSING;ProxyWebSocket.CLOSED=NativeWebSocket.CLOSED;try{Object.setPrototypeOf(ProxyWebSocket,NativeWebSocket);}catch(e){}window.WebSocket=ProxyWebSocket;})();</script>`;
 }
 
 /**
@@ -461,6 +496,7 @@ function rewritePlayHtml(rawHtml, params) {
     /\/+$/,
     '',
   );
+  const apiProxyOrigin = String(params.apiProxyOrigin || proxyOrigin).replace(/\/+$/, '');
   const assetOrigin = String(params.assetOrigin || serverOrigin).replace(/\/+$/, '');
   const sameOriginProxyAssets = `${proxyOrigin}/assets/`;
   let rewritten = String(rawHtml || '')
@@ -483,6 +519,7 @@ function rewritePlayHtml(rawHtml, params) {
     buildTakeoverBootstrapScript({
       ...params,
       proxyOrigin,
+      apiProxyOrigin,
       assetOrigin,
     });
   const headMatch = /<head(?:\s[^>]*)?>/i.exec(rewritten);
@@ -1232,7 +1269,12 @@ export class ControlServer {
     session.markTakeoverPageLoaded();
 
     let upstreamHtml;
-    const cachedPlayHtml = this._playHtmlCache.get(upstreamUrl);
+    const reqCacheControl = String(req.headers?.['cache-control'] || '');
+    const reqPragma = String(req.headers?.pragma || '');
+    const forceRefreshHtml =
+      /\b(?:no-cache|no-store|max-age=0)\b/i.test(reqCacheControl) ||
+      /\bno-cache\b/i.test(reqPragma);
+    const cachedPlayHtml = !forceRefreshHtml ? this._playHtmlCache.get(upstreamUrl) : null;
     if (cachedPlayHtml && Date.now() - cachedPlayHtml.at < PLAY_HTML_CACHE_TTL_MS) {
       upstreamHtml = cachedPlayHtml.html;
     } else {
@@ -1267,7 +1309,7 @@ export class ControlServer {
 
     const serverOrigin = serverParsed.origin;
     const encodedId = encodeURIComponent(accountId);
-    const { proxyOrigin } = this._registerServerAssetOrigin(serverOrigin);
+    const { proxyOrigin, apiProxyOrigin } = this._registerServerAssetOrigin(serverOrigin);
     // 仅官方 CDN 提供 CORS 响应头可供浏览器直连；游戏服源站不带 CORS，crossorigin 模块脚本与 fetch 直连会被拦截，故无 CDN 时回退跨账号共享同源缓存代理
     const cdnOrigin = extractStaticCdnOrigin(upstreamHtml, '');
     let assetOrigin;
@@ -1292,6 +1334,7 @@ export class ControlServer {
       label: session.config.label,
       serverOrigin,
       proxyOrigin,
+      apiProxyOrigin,
       assetOrigin,
       directWsBaseUrl,
     });
@@ -1307,10 +1350,10 @@ export class ControlServer {
   }
 
   /**
-   * 登记区服源站并返回跨账号共享的同源静态资源前缀 `/api/play-assets/:serverKey`。
+   * 登记区服源站并返回跨账号共享的同源静态资源前缀 `/api/play-assets/:serverKey` 与动态游戏 API 前缀 `/api/play-api/:serverKey`。
    *
    * @param {string} serverUrl 区服地址
-   * @returns {{ key: string, origin: string, proxyOrigin: string }} 登记结果
+   * @returns {{ key: string, origin: string, proxyOrigin: string, apiProxyOrigin: string }} 登记结果
    */
   _registerServerAssetOrigin(serverUrl) {
     const origin = new URL(serverUrl).origin;
@@ -1320,6 +1363,7 @@ export class ControlServer {
       key,
       origin,
       proxyOrigin: `/api/play-assets/${key}`,
+      apiProxyOrigin: `/api/play-api/${key}`,
     };
   }
 
@@ -1362,7 +1406,39 @@ export class ControlServer {
   }
 
   /**
-   * 根据请求 Referer 或当前活跃账号解析回源游戏静态资源的区服地址。
+   * 判断 HTTP 请求的 Referer 是否来自当前服务同源的弹窗接管页面或接管代理上下文。
+   *
+   * @param {http.IncomingMessage} req HTTP 请求
+   * @returns {boolean} 是否属于同源弹窗接管上下文发出的请求
+   */
+  _isTakeoverContextReferer(req) {
+    const referer = typeof req.headers?.referer === 'string' ? req.headers.referer.trim() : '';
+    if (!referer) return false;
+    try {
+      const forwardedHostRaw = req.headers?.['x-forwarded-host'];
+      const expectedHost = String(
+        (typeof forwardedHostRaw === 'string' && forwardedHostRaw.split(',')[0].trim()) ||
+          req.headers?.host ||
+          '127.0.0.1',
+      )
+        .trim()
+        .toLowerCase();
+      const refUrl = new URL(referer, `http://${expectedHost}`);
+      if (referer.includes('://') && refUrl.host.toLowerCase() !== expectedHost) {
+        return false;
+      }
+      return (
+        /^\/play\/[^/?#]+/.test(refUrl.pathname) ||
+        /^\/api\/play-(?:assets|api)\/[0-9a-f]{16}(?:\/|$)/.test(refUrl.pathname) ||
+        /^\/api\/play-proxy\/[^/?#]+\//.test(refUrl.pathname)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 根据请求 Referer 或当前活跃账号解析回源游戏静态资源或接口的区服地址。
    *
    * @param {http.IncomingMessage} req HTTP 请求
    * @returns {string} 区服基础 URL
@@ -1372,7 +1448,9 @@ export class ControlServer {
     if (referer) {
       try {
         const refUrl = new URL(referer, 'http://127.0.0.1');
-        const sharedAssetMatch = refUrl.pathname.match(/^\/api\/play-assets\/([0-9a-f]{16})(?:\/|$)/);
+        const sharedAssetMatch = refUrl.pathname.match(
+          /^\/api\/play-(?:assets|api)\/([0-9a-f]{16})(?:\/|$)/,
+        );
         if (sharedAssetMatch) {
           const resolvedOrigin = this._resolveServerOriginByAssetKey(sharedAssetMatch[1]);
           if (resolvedOrigin) return resolvedOrigin;
@@ -1461,6 +1539,161 @@ export class ControlServer {
       res,
       sendError: sendJson,
     });
+  }
+
+  /**
+   * 向上游游戏区服实时无缓存透明转发游戏动态 HTTP 接口（彻底隔离静态资源缓存，杜绝游戏更新后新前端读到旧 JSON 结构）。
+   *
+   * @param {string} serverUrl 目标游戏区服地址
+   * @param {string} subpath 不含前导斜杠的接口相对路径（如 api/crafting/catalog）
+   * @param {string} rawSearch 原始查询串
+   * @param {string} method HTTP 方法
+   * @param {http.IncomingMessage} req HTTP 请求
+   * @param {http.ServerResponse} res HTTP 响应
+   * @returns {Promise<void>}
+   */
+  async _proxyUpstreamGameApi(serverUrl, subpath, rawSearch, method, req, res) {
+    if (!GAME_API_ALLOWED_METHODS.has(method)) {
+      sendJson(res, 405, { error: '游戏接口代理不支持该请求方法' });
+      return;
+    }
+
+    let decodedSubpath;
+    try {
+      decodedSubpath = decodeURIComponent(subpath);
+    } catch {
+      sendJson(res, 400, { error: '游戏接口路径编码无效' });
+      return;
+    }
+    if (
+      !decodedSubpath ||
+      decodedSubpath.includes('\0') ||
+      decodedSubpath.includes('\\') ||
+      decodedSubpath.startsWith('/') ||
+      decodedSubpath.includes('://') ||
+      decodedSubpath.split('/').some((seg) => seg === '..')
+    ) {
+      sendJson(res, 400, { error: '游戏接口路径不合法' });
+      return;
+    }
+
+    let serverOrigin;
+    let targetUrl;
+    try {
+      const serverParsed = new URL(serverUrl);
+      serverOrigin = serverParsed.origin;
+      targetUrl = new URL(`/${subpath}${rawSearch || ''}`, serverOrigin);
+    } catch {
+      sendJson(res, 400, { error: '上游区服游戏接口地址无效' });
+      return;
+    }
+    if (targetUrl.origin !== serverOrigin) {
+      sendJson(res, 400, { error: '禁止跨源代理游戏接口' });
+      return;
+    }
+    if (targetUrl.pathname !== '/api' && !targetUrl.pathname.startsWith('/api/')) {
+      sendJson(res, 400, { error: '游戏接口代理仅允许访问 /api/* 路径' });
+      return;
+    }
+
+    // 仅透传安全的内容协商与负载描述头，严禁透传 Cookie 或 Authorization（防止反向代理 Basic Auth 凭证或本地票据外泄）
+    const upstreamHeaders = {
+      'User-Agent': CHROME_USER_AGENT,
+    };
+    for (const headerName of ['accept', 'content-type', 'x-requested-with']) {
+      const val = req.headers?.[headerName];
+      if (typeof val === 'string' && val.trim()) {
+        upstreamHeaders[headerName] = val;
+      }
+    }
+
+    let reqBodyBuf = null;
+    if (method !== 'GET' && method !== 'HEAD') {
+      reqBodyBuf = await readRawRequestBody(req);
+    }
+
+    let upstreamRes;
+    let rawBuf;
+    try {
+      upstreamRes = await fetch(targetUrl, {
+        method,
+        redirect: 'manual',
+        headers: upstreamHeaders,
+        body: reqBodyBuf && reqBodyBuf.length > 0 ? reqBodyBuf : undefined,
+        signal: AbortSignal.timeout(UPSTREAM_FETCH_TIMEOUT_MS),
+      });
+      rawBuf = method === 'HEAD' ? Buffer.alloc(0) : Buffer.from(await upstreamRes.arrayBuffer());
+    } catch (err) {
+      sendJson(res, 502, { error: `代理上游游戏接口失败：${err?.message || '网络异常'}` });
+      return;
+    }
+
+    const upstreamContentType = upstreamRes.headers.get('content-type');
+    const responseHeaders = {
+      'Cache-Control': 'no-store, no-cache, must-revalidate',
+      Pragma: 'no-cache',
+      'X-TL-Api-Proxy': 'DIRECT',
+    };
+    const locationHeader = upstreamRes.headers.get('location');
+    if (locationHeader && upstreamRes.status >= 300 && upstreamRes.status < 400) {
+      responseHeaders.Location = locationHeader;
+    }
+
+    if (upstreamRes.status === 204 || upstreamRes.status === 304) {
+      if (upstreamContentType) responseHeaders['Content-Type'] = upstreamContentType;
+      res.writeHead(upstreamRes.status, responseHeaders);
+      res.end();
+      return;
+    }
+
+    const contentType = upstreamContentType || 'application/json; charset=utf-8';
+    responseHeaders['Content-Type'] = contentType;
+
+    if (method === 'HEAD') {
+      const upstreamLen = upstreamRes.headers.get('content-length');
+      if (upstreamLen) responseHeaders['Content-Length'] = upstreamLen;
+      res.writeHead(upstreamRes.status, responseHeaders);
+      res.end();
+      return;
+    }
+
+    if (
+      rawBuf.length >= 1024 &&
+      isCompressibleAsset(decodedSubpath, contentType) &&
+      clientAcceptsGzip(req.headers)
+    ) {
+      const gzipped = zlib.gzipSync(rawBuf, { level: zlib.constants.Z_BEST_SPEED });
+      responseHeaders['Content-Encoding'] = 'gzip';
+      responseHeaders['Content-Length'] = String(gzipped.length);
+      responseHeaders.Vary = 'Accept-Encoding';
+      res.writeHead(upstreamRes.status, responseHeaders);
+      res.end(gzipped);
+      return;
+    }
+
+    responseHeaders['Content-Length'] = String(rawBuf.length);
+    res.writeHead(upstreamRes.status, responseHeaders);
+    res.end(rawBuf);
+  }
+
+  /**
+   * 代理目标区服动态游戏 HTTP 接口 `/api/play-api/:serverKey/*`（实时无缓存透传，支持全 HTTP 方法）。
+   *
+   * @param {string} assetKey 16 位区服标识
+   * @param {string} subpath 接口相对路径
+   * @param {string} rawSearch 原始查询串
+   * @param {string} method HTTP 方法
+   * @param {http.IncomingMessage} req HTTP 请求
+   * @param {http.ServerResponse} res HTTP 响应
+   * @returns {Promise<void>}
+   */
+  async _handleSharedPlayApiProxy(assetKey, subpath, rawSearch, method, req, res) {
+    const serverOrigin = this._resolveServerOriginByAssetKey(assetKey);
+    if (!serverOrigin) {
+      sendJson(res, 404, { error: '未知的区服标识' });
+      return;
+    }
+    await this._proxyUpstreamGameApi(serverOrigin, subpath, rawSearch, method, req, res);
   }
 
   /**
@@ -1586,6 +1819,19 @@ export class ControlServer {
       );
       return;
     }
+    // ALL /api/play-api/:serverKey/*（弹窗接管动态游戏 HTTP 接口实时无缓存透传代理）
+    const sharedApiMatch = pathname.match(/^\/api\/play-api\/([^/]+)\/(.+)$/);
+    if (sharedApiMatch) {
+      await this._handleSharedPlayApiProxy(
+        sharedApiMatch[1],
+        sharedApiMatch[2],
+        rawSearch,
+        method,
+        req,
+        res,
+      );
+      return;
+    }
     // GET/HEAD /api/play-proxy/:id/*（兼容按账号透明代理目标区服静态资源）
     const playProxyMatch = pathname.match(/^\/api\/play-proxy\/([^/]+)\/(.+)$/);
     if (playProxyMatch) {
@@ -1599,10 +1845,13 @@ export class ControlServer {
       await this._handlePlayAssetProxy(proxyAccountId, playProxyMatch[2], rawSearch, method, req, res);
       return;
     }
-    // GET/HEAD /api/crafting/*（同源透传游戏裁缝铺手工图样等只读接口，避免弹窗接管 404 与跨域拦截）
-    if ((method === 'GET' || method === 'HEAD') && pathname.startsWith('/api/crafting/')) {
+    // 弹窗接管上下文下所有非 CLI 保留前缀的同源 /api/* 请求（如 /api/crafting/* 及未来新增游戏 HTTP 接口）统一实时无缓存透传
+    if (
+      !CLI_RESERVED_API_PREFIX_RE.test(pathname) &&
+      (pathname.startsWith('/api/crafting/') || this._isTakeoverContextReferer(req))
+    ) {
       const serverUrl = this._resolveGameServerUrlForAsset(req);
-      await this._proxyUpstreamGameAsset(serverUrl, pathname.slice(1), rawSearch, method, req, res);
+      await this._proxyUpstreamGameApi(serverUrl, pathname.slice(1), rawSearch, method, req, res);
       return;
     }
 

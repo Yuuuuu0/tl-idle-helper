@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -173,6 +174,10 @@ describe('弹窗接管静态资源双层缓存（跨账号共享路由、1GB 磁
     );
     assert.equal(classifyAssetCachePolicy('gems/v1/Gem1_1_1.png').tier, 'media');
     assert.equal(classifyAssetCachePolicy('appearance/v1/mounts.json').tier, 'mutable');
+    const apiPolicy = classifyAssetCachePolicy('api/crafting/catalog');
+    assert.equal(apiPolicy.tier, 'api');
+    assert.equal(apiPolicy.revalidateMs, 0);
+    assert.match(apiPolicy.browserCacheControl, /\bno-store\b/);
   });
 
   it('无官方 CDN 时多账号共享同一 /api/play-assets/:key 路径，支持 >512KB 大包磁盘落盘、Gzip 预压缩、304、Singleflight、回源续期及进程重启恢复', async () => {
@@ -518,5 +523,94 @@ describe('弹窗接管静态资源双层缓存（跨账号共享路由、1GB 磁
     const missB = await invoke('https://game.example.com/appearance/v1/bbbbbbbbbbbb0002.webp');
     assert.equal(missB.headers['x-tl-asset-cache'], 'MISS');
     assert.equal(upstreamHits, 4);
+  });
+
+  it('启动扫描与运行期均自动清理历史落盘的 api/* 缓存条目，且 GET/HEAD api/* 严禁落盘并下发 no-store', async () => {
+    const cacheDir = path.join(tempRoot, 'legacy-api-cleanup');
+    const legacyApiKey = 'https://game.example.com/api/crafting/catalog';
+    const hash = crypto.createHash('sha256').update(legacyApiKey).digest('hex');
+    const shardDir = path.join(cacheDir, hash.slice(0, 2));
+    fs.mkdirSync(shardDir, { recursive: true });
+
+    // 模拟旧版本遗留在磁盘上的 api/crafting/catalog 缓存文件（带 1 小时 max-age 与旧 JSON）
+    const rawPath = path.join(shardDir, `${hash}.bin`);
+    const metaPath = path.join(shardDir, `${hash}.json`);
+    const oldBody = Buffer.from(JSON.stringify({ cost: 50000, legacy: true }), 'utf8');
+    fs.writeFileSync(rawPath, oldBody);
+    fs.writeFileSync(
+      metaPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        cacheKey: legacyApiKey,
+        hash,
+        contentType: 'application/json',
+        cacheControl: 'public, max-age=3600, stale-while-revalidate=86400',
+        etag: 'W/"legacy"',
+        upstreamEtag: '"legacy"',
+        lastModified: '',
+        immutable: false,
+        revalidateMs: 600000,
+        rawSize: oldBody.length,
+        gzipSize: 0,
+        hasGzip: false,
+        cachedAt: 1_700_000_000_000,
+        validatedAt: 1_700_000_000_000,
+        lastAccessedAt: 1_700_000_000_000,
+      }),
+    );
+
+    let upstreamCalls = 0;
+    const cache = new GameAssetCache({
+      cacheDir,
+      maxBytes: 1024 * 1024,
+      fetchImpl: async (_url, init) => {
+        upstreamCalls += 1;
+        // 即使上游意外返回 304 或不带 Cache-Control，也绝不能复活旧磁盘文件
+        assert.equal(init?.headers?.['If-None-Match'], undefined);
+        return new Response(
+          init?.method === 'HEAD' ? null : JSON.stringify({ cost: 50000, v: 2 }),
+          {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          },
+        );
+      },
+    });
+
+    await cache.init();
+    assert.equal(cache.getStats().entries, 0, '启动扫描时应自动识别并剔除历史遗留的 api/* 缓存项');
+    assert.equal(fs.existsSync(rawPath), false, '历史遗留 api/* .bin 文件应从磁盘删除');
+    assert.equal(fs.existsSync(metaPath), false, '历史遗留 api/* .json 元数据文件应从磁盘删除');
+
+    for (const method of ['HEAD', 'GET']) {
+      let status = 0;
+      let headers = {};
+      const chunks = [];
+      await cache.serve({
+        targetUrl: new URL(legacyApiKey),
+        subpath: 'api/crafting/catalog',
+        method,
+        req: { headers: {} },
+        res: {
+          writeHead(code, hdrs) {
+            status = code;
+            headers = hdrs;
+          },
+          end(body) {
+            if (body) chunks.push(Buffer.from(body));
+          },
+        },
+        sendError: (_res, code) => {
+          status = code;
+        },
+      });
+      assert.equal(status, 200);
+      assert.match(headers['cache-control'] || '', /\bno-store\b/);
+      assert.equal(cache.getStats().entries, 0, `${method} api/* 请求不得写入磁盘缓存`);
+      if (method === 'GET') {
+        assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString('utf8')), { cost: 50000, v: 2 });
+      }
+    }
+    assert.equal(upstreamCalls, 2);
   });
 });

@@ -49,6 +49,7 @@ async function startTakeoverMockGameServer() {
     receivedLogins: [],
     receivedCombatStops: 0,
     loginSeq: 0,
+    craftingCatalogVersion: 1,
     activeSockets: new Set(),
   };
 
@@ -104,17 +105,58 @@ async function startTakeoverMockGameServer() {
         'Content-Type': 'application/json',
       });
       if (req.method !== 'HEAD') {
-        res.end(
-          JSON.stringify({
-            cost: 50000,
-            defense_ids: [10115005],
-            jewelry_ids: [10210011],
-            previews: [{ ids: [10115005], attributes: {} }],
-          }),
-        );
+        const payload =
+          state.craftingCatalogVersion >= 2
+            ? {
+                cost: 50000,
+                defense_ids: [10115005, 10210011],
+                jewelry_ids: [10210011],
+                core_choices: { defense: ['hp'], jewelry: ['atk'] },
+                core_attributes: { hp: '血上限' },
+                attribute_counts: [4, 5, 6, 7],
+                previews: [{ ids: [10115005], attributes: {} }],
+              }
+            : {
+                cost: 50000,
+                defense_ids: [10115005],
+                jewelry_ids: [10210011],
+                previews: [{ ids: [10115005], attributes: {} }],
+              };
+        res.end(JSON.stringify(payload));
       } else {
         res.end();
       }
+      return;
+    }
+    if (url.pathname === '/api/future-workshop/simulate') {
+      state.assetRequests.push(`${req.method} ${req.url}`);
+      if (url.searchParams.get('status') === '204') {
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      const chunks = [];
+      req.on('data', (chunk) => chunks.push(chunk));
+      req.on('end', () => {
+        const rawBody = Buffer.concat(chunks).toString('utf8');
+        let parsedBody = null;
+        try {
+          parsedBody = rawBody ? JSON.parse(rawBody) : null;
+        } catch {
+          parsedBody = rawBody;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            method: req.method,
+            query: url.search,
+            echo: parsedBody,
+            receivedAuth: req.headers.authorization || null,
+            receivedCookie: req.headers.cookie || null,
+          }),
+        );
+      });
       return;
     }
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -230,10 +272,17 @@ function runBootstrapScriptInSandbox(html, locationHref) {
   const localStore = new Map([['tlbb-static-cache-enabled', 'true']]);
   const wsCalls = [];
   const fetchCalls = [];
+  const xhrCalls = [];
   const beaconCalls = [];
   const windowListeners = new Map();
   const replaceStateCalls = [];
   const parsedLoc = new URL(locationHref);
+
+  class FakeXMLHttpRequest {
+    open(method, targetUrl, asyncFlag = true) {
+      xhrCalls.push({ method, url: String(targetUrl), asyncFlag });
+    }
+  }
 
   class FakeElement {
     constructor() {
@@ -270,6 +319,8 @@ function runBootstrapScriptInSandbox(html, locationHref) {
 
   const sandbox = {
     URL,
+    Request,
+    XMLHttpRequest: FakeXMLHttpRequest,
     JSON,
     Object,
     String,
@@ -284,7 +335,11 @@ function runBootstrapScriptInSandbox(html, locationHref) {
       },
     },
     fetch: async (input, init) => {
-      fetchCalls.push({ url: String(input), init });
+      const recordedUrl =
+        typeof input === 'object' && input !== null && 'url' in input
+          ? String(input.url)
+          : String(input);
+      fetchCalls.push({ url: recordedUrl, input, init });
       return { ok: true };
     },
     addEventListener: (type, fn) => {
@@ -348,7 +403,27 @@ function runBootstrapScriptInSandbox(html, locationHref) {
       data: { sessionToken: 'browser_rotated_tok_777' },
     }),
   );
-  sandbox.fetch('/api/crafting/catalog');
+  sandbox.fetch('/api/crafting/catalog', { cache: undefined });
+  sandbox.fetch('/api/future-workshop/simulate?lv=80');
+  sandbox.fetch(new URL('/api/future-forge/preview', sandbox.location.href));
+  sandbox.fetch('/api/item-catalog');
+  sandbox.fetch(
+    new Request(new URL('/api/future-req/create', sandbox.location.href), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 7 }),
+    }),
+  );
+  sandbox.fetch(
+    new Request(new URL('/appearance/v1/ui/button-Normal.png', sandbox.location.href), {
+      mode: 'same-origin',
+    }),
+  );
+  sandbox.fetch('https://external.example.org/api/crafting/catalog');
+  const xhr1 = new sandbox.XMLHttpRequest();
+  xhr1.open('GET', '/api/crafting/catalog');
+  const xhr2 = new sandbox.XMLHttpRequest();
+  xhr2.open('POST', new URL('/api/future-xhr/run', sandbox.location.href));
   windowListeners.get('pagehide')?.();
 
   return {
@@ -356,6 +431,7 @@ function runBootstrapScriptInSandbox(html, locationHref) {
     localStore,
     wsCalls,
     fetchCalls,
+    xhrCalls,
     beaconCalls,
     fakeImgSrc: fakeImg.attrs.get('src'),
     replaceStateCalls,
@@ -587,29 +663,219 @@ describe('弹窗接管全生命周期（HTTP 入口、HTML 注入、静态代理
       );
       assert.equal(
         sandboxRes.fetchCalls[3].url,
-        `/api/play-assets/${expectedServerKey}/api/crafting/catalog`,
-        '裁缝铺 /api/crafting/catalog 应重写为同源区服代理，避免直连 CDN 404 或跨源 CORS 拦截',
+        `/api/play-api/${expectedServerKey}/api/crafting/catalog`,
+        '裁缝铺 /api/crafting/catalog 应重写为专用无缓存游戏 API 代理，立即避开旧静态缓存路径',
       );
+      assert.equal(
+        sandboxRes.fetchCalls[3].init?.cache,
+        'no-store',
+        '游戏动态 API fetch 请求应自动附带 cache: no-store 防止浏览器缓存旧版结构',
+      );
+      assert.equal(
+        sandboxRes.fetchCalls[4].url,
+        `/api/play-api/${expectedServerKey}/api/future-workshop/simulate?lv=80`,
+        '未来游戏更新新增的任意非 CLI /api/* 接口应自动重写至游戏服 API 代理，无需逐个维护白名单',
+      );
+      assert.equal(sandboxRes.fetchCalls[4].init?.cache, 'no-store');
+      assert.equal(
+        sandboxRes.fetchCalls[5].url,
+        `/api/play-api/${expectedServerKey}/api/future-forge/preview`,
+        '传入 URL 对象或同源完整 URL 的游戏 /api/* 请求也应准确重写',
+      );
+      assert.equal(
+        sandboxRes.fetchCalls[6].url,
+        '/api/item-catalog',
+        'CLI 自有管理端保留 /api/* 路由不得被误重写',
+      );
+      assert.equal(
+        sandboxRes.fetchCalls[7].url,
+        `${ parsedPlayOrigin() }/api/play-api/${expectedServerKey}/api/future-req/create`,
+        '传入带 POST body 的 Request 实例时应安全重建且重写至 /api/play-api',
+      );
+      assert.equal(sandboxRes.fetchCalls[7].input.method, 'POST');
+      assert.equal(sandboxRes.fetchCalls[7].init?.cache, 'no-store');
+      assert.equal(
+        sandboxRes.fetchCalls[8].url,
+        'https://tlbb-cdn.example.com/appearance/v1/ui/button-Normal.png',
+        '静态资源 Request 实例重写至跨源 CDN 时不应保留导致失败的 same-origin mode',
+      );
+      assert.notEqual(sandboxRes.fetchCalls[8].input.mode, 'same-origin');
+      assert.equal(
+        sandboxRes.fetchCalls[9].url,
+        'https://external.example.org/api/crafting/catalog',
+        '跨源外部 /api/* 请求绝不得被重写或污染 cache 选项',
+      );
+      assert.equal(sandboxRes.fetchCalls[9].init, undefined);
+      assert.equal(
+        sandboxRes.xhrCalls[0].url,
+        `/api/play-api/${expectedServerKey}/api/crafting/catalog`,
+      );
+      assert.equal(
+        sandboxRes.xhrCalls[1].url,
+        `/api/play-api/${expectedServerKey}/api/future-xhr/run`,
+      );
+      function parsedPlayOrigin() {
+        return `http://127.0.0.1:${port}`;
+      }
       assert.equal(
         sandboxRes.beaconCalls[0].url,
         `/api/accounts/${encodeURIComponent(created.id)}/takeover/unload?tk=${takeoverBody.ticket}`,
       );
 
-      // 验证裁缝铺手工图样接口通过同源区服代理与直连兜底路由均可正确返回 JSON
-      const craftProxyRes = await fetch(
+      // 验证裁缝铺手工图样接口实时无缓存透传，且游戏热更新增字段（v1 -> v2）后立即生效无脏缓存
+      const craftProxyResV1 = await fetch(
+        `${url}/api/play-api/${expectedServerKey}/api/crafting/catalog`,
+      );
+      assert.equal(craftProxyResV1.status, 200);
+      assert.match(
+        craftProxyResV1.headers.get('cache-control') || '',
+        /\bno-store\b/,
+        '游戏动态 API 响应必须禁止浏览器与中间层缓存',
+      );
+      const craftProxyBodyV1 = await craftProxyResV1.json();
+      assert.deepEqual(craftProxyBodyV1.defense_ids, [10115005]);
+      assert.equal(craftProxyBodyV1.core_choices, undefined);
+
+      // 同时预热一次旧静态代理路径 /api/play-assets/:key/api/crafting/catalog，验证其也不会落盘锁死旧版
+      const legacyCraftV1 = await fetch(
         `${url}/api/play-assets/${expectedServerKey}/api/crafting/catalog`,
       );
-      assert.equal(craftProxyRes.status, 200);
-      const craftProxyBody = await craftProxyRes.json();
-      assert.deepEqual(craftProxyBody.defense_ids, [10115005]);
-      assert.deepEqual(craftProxyBody.jewelry_ids, [10210011]);
+      assert.equal(legacyCraftV1.status, 200);
+      assert.match(legacyCraftV1.headers.get('cache-control') || '', /\bno-store\b/);
+
+      // 模拟上游游戏更新：/api/crafting/catalog 新增 core_choices / core_attributes / attribute_counts 字段
+      gameMock.state.craftingCatalogVersion = 2;
+
+      const craftProxyResV2 = await fetch(
+        `${url}/api/play-api/${expectedServerKey}/api/crafting/catalog`,
+      );
+      assert.equal(craftProxyResV2.status, 200);
+      const craftProxyBodyV2 = await craftProxyResV2.json();
+      assert.deepEqual(craftProxyBodyV2.defense_ids, [10115005, 10210011]);
+      assert.deepEqual(craftProxyBodyV2.attribute_counts, [4, 5, 6, 7]);
+      assert.ok(craftProxyBodyV2.core_choices && craftProxyBodyV2.core_attributes);
+
+      const legacyCraftV2 = await fetch(
+        `${url}/api/play-assets/${expectedServerKey}/api/crafting/catalog`,
+      );
+      assert.equal(legacyCraftV2.status, 200);
+      const legacyCraftBodyV2 = await legacyCraftV2.json();
+      assert.deepEqual(legacyCraftBodyV2.attribute_counts, [4, 5, 6, 7]);
 
       const craftDirectRes = await fetch(`${url}/api/crafting/catalog`, {
         headers: { Referer: `${url}/play/${encodeURIComponent(created.id)}` },
       });
       assert.equal(craftDirectRes.status, 200);
+      assert.match(craftDirectRes.headers.get('cache-control') || '', /\bno-store\b/);
       const craftDirectBody = await craftDirectRes.json();
       assert.equal(craftDirectBody.cost, 50000);
+      assert.deepEqual(craftDirectBody.attribute_counts, [4, 5, 6, 7]);
+
+      // 验证未来新增的未知游戏 POST API、敏感请求头隔离、204 无响应体、安全边界与 Referer 同源兜底
+      const futurePostRes = await fetch(
+        `${url}/api/play-api/${expectedServerKey}/api/future-workshop/simulate?lv=80`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: 'Basic dXNlcjpwYXNz',
+            Cookie: 'tl_tk_secret=should_not_leak',
+          },
+          body: JSON.stringify({ blueprintId: 10115005 }),
+        },
+      );
+      assert.equal(futurePostRes.status, 200);
+      const futurePostBody = await futurePostRes.json();
+      assert.equal(futurePostBody.method, 'POST');
+      assert.equal(futurePostBody.query, '?lv=80');
+      assert.deepEqual(futurePostBody.echo, { blueprintId: 10115005 });
+      assert.equal(
+        futurePostBody.receivedAuth,
+        null,
+        '严禁向上游游戏服泄露反向代理 Basic Auth 等 Authorization 头',
+      );
+      assert.equal(
+        futurePostBody.receivedCookie,
+        null,
+        '严禁向上游游戏服泄露本地接管 Cookie',
+      );
+
+      const headApiRes = await fetch(
+        `${url}/api/play-api/${expectedServerKey}/api/crafting/catalog`,
+        { method: 'HEAD' },
+      );
+      assert.equal(headApiRes.status, 200);
+      assert.match(headApiRes.headers.get('cache-control') || '', /\bno-store\b/);
+
+      const noContentApiRes = await fetch(
+        `${url}/api/play-api/${expectedServerKey}/api/future-workshop/simulate?status=204`,
+        { method: 'DELETE' },
+      );
+      assert.equal(noContentApiRes.status, 204);
+      assert.equal(
+        noContentApiRes.headers.get('content-length'),
+        null,
+        '204 响应不得附带 Content-Length 头以符合 RFC 9110',
+      );
+
+      const badApiTraversalRes = await fetch(
+        `${url}/api/play-api/${expectedServerKey}/api/..%2Fsecret`,
+      );
+      assert.equal(badApiTraversalRes.status, 400, '路径穿越必须拦截返回 400');
+
+      const nonApiNamespaceRes = await fetch(
+        `${url}/api/play-api/${expectedServerKey}/login`,
+      );
+      assert.equal(nonApiNamespaceRes.status, 400, '/api/play-api 仅允许转发上游 /api/* 路径');
+
+      const badApiMethodRes = await fetch(
+        `${url}/api/play-api/${expectedServerKey}/api/crafting/catalog`,
+        { method: 'OPTIONS' },
+      );
+      assert.equal(badApiMethodRes.status, 405, '非白名单 HTTP 方法应返回 405');
+
+      const futureFallbackRes = await fetch(`${url}/api/future-workshop/simulate?from=worker`, {
+        headers: { Referer: `${url}/play/${encodeURIComponent(created.id)}` },
+      });
+      assert.equal(futureFallbackRes.status, 200);
+      const futureFallbackBody = await futureFallbackRes.json();
+      assert.equal(futureFallbackBody.query, '?from=worker');
+
+      const crossOriginRefererRes = await fetch(`${url}/api/future-workshop/simulate?from=evil`, {
+        headers: { Referer: `https://evil.example.org/play/${encodeURIComponent(created.id)}` },
+      });
+      assert.equal(
+        crossOriginRefererRes.status,
+        404,
+        '跨源伪造的 /play/:id Referer 不得命中同源游戏 API 兜底代理',
+      );
+
+      const forgedApiKeyRes = await fetch(
+        `${url}/api/play-api/0123456789abcdef/api/crafting/catalog`,
+      );
+      assert.equal(forgedApiKeyRes.status, 404, '伪造未知 serverKey 必须返回 404 防 SSRF');
+
+      const unknownAdminApiRes = await fetch(`${url}/api/unknown-non-takeover-endpoint`);
+      assert.equal(unknownAdminApiRes.status, 404, '非弹窗接管上下文的未知接口应保持 404');
+
+      // 验证用户按 F5 / 强刷（携带 Cache-Control: no-cache）时穿透 _playHtmlCache 强制回源拉取最新游戏首页 HTML
+      const htmlReqBeforeRefresh = gameMock.state.htmlRequests.length;
+      const cachedPlayAgain = await fetch(`${url}${playHttpPath}`);
+      assert.equal(cachedPlayAgain.status, 200);
+      assert.equal(
+        gameMock.state.htmlRequests.length,
+        htmlReqBeforeRefresh,
+        '普通短间隔访问应命中内存 HTML 缓存',
+      );
+      const forcedPlayRefresh = await fetch(`${url}${playHttpPath}`, {
+        headers: { 'Cache-Control': 'no-cache' },
+      });
+      assert.equal(forcedPlayRefresh.status, 200);
+      assert.equal(
+        gameMock.state.htmlRequests.length,
+        htmlReqBeforeRefresh + 1,
+        '携带 Cache-Control: no-cache 的刷新请求应穿透缓存实时拉取最新上游 HTML',
+      );
 
       // 验证 /takeover/sync-token 真实接口与票据鉴权
       const badSyncRes = await fetch(
