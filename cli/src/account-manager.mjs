@@ -10,6 +10,7 @@ import {
 } from './gem-synth.mjs';
 import { ItemCatalog } from './item-catalog.mjs';
 import { buildItemTransferPreview, executeItemTransfer } from './item-transfer.mjs';
+import { RecycleService } from './recycle-service.mjs';
 import { atomicWriteFileSync } from './storage.mjs';
 import { executeYuanbaoTransfer } from './yuanbao-transfer.mjs';
 
@@ -149,6 +150,12 @@ export class AccountManager extends EventEmitter {
 
     fs.mkdirSync(this.accountsRootDir, { recursive: true });
     this._loadPersistedAccounts();
+    this.recycle = new RecycleService({
+      dataDir: this.dataDir,
+      getSession: (id) => this.getSession(id),
+      getCatalogItems: () => this.itemCatalog.getItems(),
+      onAccountDone: (record) => this.emit('recycleProgress', record),
+    });
   }
 
   /**
@@ -1053,6 +1060,7 @@ export class AccountManager extends EventEmitter {
    */
   shutdown() {
     this._shuttingDown = true;
+    this.recycle.stop();
     for (const timer of this._autoConnectTimers) {
       clearTimeout(timer);
     }

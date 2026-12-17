@@ -196,6 +196,7 @@ export class AccountSession extends EventEmitter {
     this.yuanbaoTransferBusy = false;
     this.itemTransferBusy = false;
     this.gemSynthBusy = false;
+    this.recycleBusy = false;
     this._takeoverTicket = '';
     this._takeoverEpoch = 0;
     this._takeoverRefreshPromise = null;
@@ -357,6 +358,7 @@ export class AccountSession extends EventEmitter {
         this.yuanbaoTransferBusy ||
         this.itemTransferBusy ||
         this.gemSynthBusy ||
+      this.recycleBusy ||
         this.takeoverActive
       ) {
         return;
@@ -481,6 +483,7 @@ export class AccountSession extends EventEmitter {
       this.yuanbaoTransferBusy ||
       this.itemTransferBusy ||
       this.gemSynthBusy ||
+      this.recycleBusy ||
       !this.config.autopilotEnabled
     ) {
       return false;
@@ -519,6 +522,7 @@ export class AccountSession extends EventEmitter {
       this.yuanbaoTransferBusy ||
       this.itemTransferBusy ||
       this.gemSynthBusy ||
+      this.recycleBusy ||
       this.connectionState !== 'online'
     ) {
       return;
@@ -572,7 +576,8 @@ export class AccountSession extends EventEmitter {
       this.takeoverActive ||
       this.yuanbaoTransferBusy ||
       this.itemTransferBusy ||
-      this.gemSynthBusy
+      this.gemSynthBusy ||
+      this.recycleBusy
     ) {
       return;
     }
@@ -744,6 +749,15 @@ export class AccountSession extends EventEmitter {
    */
   setGemSynthBusy(flag) {
     this.gemSynthBusy = Boolean(flag);
+  }
+
+  /**
+   * 标记当前账号是否正在执行物品回收（期间屏蔽保活看门狗误判与自动恢复抢指令）。
+   *
+   * @param {boolean} flag 是否忙碌
+   */
+  setRecycleBusy(flag) {
+    this.recycleBusy = Boolean(flag);
   }
 
   /**
@@ -1120,7 +1134,7 @@ export class AccountSession extends EventEmitter {
       err.statusCode = 400;
       throw err;
     }
-    if (this.yuanbaoTransferBusy || this.itemTransferBusy || this.gemSynthBusy) {
+    if (this.yuanbaoTransferBusy || this.itemTransferBusy || this.gemSynthBusy || this.recycleBusy) {
       const err = new Error('当前账号正在执行批量自动化操作，请等待完成后再弹窗接管');
       err.statusCode = 409;
       throw err;

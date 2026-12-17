@@ -23,10 +23,10 @@ const DEFAULT_STEP_DELAY_MS = 60;
 const DEFAULT_MAX_STEPS = 200;
 
 /** 不可贸然切城打断的副本、试炼与活动地图 ID 集合（与上游 FARM_MAP_EXCLUDED_IDS 对齐，不含秦皇地宫 20054/20055 挂机图） */
-const RESTRICTED_MAP_IDS = new Set([20050, 20051, 20052, 20060, 20061, 20070, 20100, 20101, 20102]);
+export const RESTRICTED_MAP_IDS = new Set([20050, 20051, 20052, 20060, 20061, 20070, 20100, 20101, 20102]);
 
 /** 秦皇地宫二层（需通过组队协议 QINHUANG_COMMAND 进入，不能直接 ENTER_MAP，恢复托管后由脚本自动重进） */
-const PARTY_ONLY_MAP_ID = 20055;
+export const PARTY_ONLY_MAP_ID = 20055;
 
 /**
  * 全量可合成宝石系列目录（排除双属性冥晶石）。
@@ -376,7 +376,7 @@ function resolveGemTownInfo(store) {
  * @param {import('./account-session.mjs').AccountSession} session 账号会话
  * @returns {boolean} 是否就绪
  */
-function isSessionOnlineWithRole(session) {
+export function isSessionOnlineWithRole(session) {
   return Boolean(
     session &&
       !session._disposed &&
@@ -393,7 +393,7 @@ function isSessionOnlineWithRole(session) {
  * @param {number} [timeoutMs=600] 最大等待毫秒
  * @returns {Promise<void>}
  */
-async function waitControllerNotBusy(session, timeoutMs = DEFAULT_BUSY_WAIT_TIMEOUT_MS) {
+export async function waitControllerNotBusy(session, timeoutMs = DEFAULT_BUSY_WAIT_TIMEOUT_MS) {
   const deadline = Date.now() + timeoutMs;
   while (session.controller?.busy && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -407,7 +407,7 @@ async function waitControllerNotBusy(session, timeoutMs = DEFAULT_BUSY_WAIT_TIME
  * @param {number} [timeoutMs=2500] 最大等待毫秒
  * @returns {Promise<void>}
  */
-function stopBattleAndWaitIdle(session, timeoutMs = DEFAULT_BATTLE_STOP_TIMEOUT_MS) {
+export function stopBattleAndWaitIdle(session, timeoutMs = DEFAULT_BATTLE_STOP_TIMEOUT_MS) {
   if (!isSessionOnlineWithRole(session)) return Promise.resolve();
   if (session.gameClient.getBattleState().stage === 'idle') return Promise.resolve();
 
@@ -451,7 +451,7 @@ function stopBattleAndWaitIdle(session, timeoutMs = DEFAULT_BATTLE_STOP_TIMEOUT_
  * @param {{ rejectOnFail?: boolean }} [options] 选项
  * @returns {Promise<object>} 响应协议包
  */
-function sendGameCommand(
+export function sendGameCommand(
   session,
   sendType,
   payload,
@@ -1053,7 +1053,9 @@ export function buildGemSynthPreview(session, configOverrides = null) {
     accountId: session.config.id,
     label: session.config.label,
     onlineReady: isSessionOnlineWithRole(session),
-    busy: Boolean(session.gemSynthBusy || session.yuanbaoTransferBusy || session.itemTransferBusy),
+    busy: Boolean(
+      session.gemSynthBusy || session.yuanbaoTransferBusy || session.itemTransferBusy || session.recycleBusy,
+    ),
     inRestrictedMap,
     inGemTown: townInfo.currentInGemTown,
     role: role
@@ -1133,6 +1135,9 @@ export async function executeSmartGemSynth({
   }
   if (session.itemTransferBusy) {
     throw createHttpError(409, '目标账号正在执行物品归集，请稍后再试');
+  }
+  if (session.recycleBusy) {
+    throw createHttpError(409, '目标账号正在执行物品回收，请稍后再试');
   }
 
   const store = session.characterStore;

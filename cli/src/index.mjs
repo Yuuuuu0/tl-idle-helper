@@ -122,6 +122,7 @@ export async function main() {
   }
 
   const accountManager = new AccountManager({ dataDir: options.dataDir, scriptPath });
+  accountManager.recycle.start();
   const server = new ControlServer({
     accountManager,
     scriptPath,

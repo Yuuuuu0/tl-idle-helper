@@ -757,6 +757,16 @@ export class ControlServer {
     this.accountManager.on('accountsChanged', this._onAccountsChanged);
     this.accountManager.on('accountPanelUpdate', this._onAccountPanelUpdate);
     this.accountManager.on('accountStaticUpdate', this._onAccountStaticUpdate);
+    this._onRecycleProgress = (record) => {
+      this._scheduleSnapshotBroadcast();
+      this._schedulePanelTick(record.accountId);
+      for (const client of this.clients) {
+        if (client.ws.readyState === 1) {
+          this._sendTagged(client.ws, { type: 'RECYCLE_PROGRESS', record });
+        }
+      }
+    };
+    this.accountManager.on('recycleProgress', this._onRecycleProgress);
   }
 
   /**
@@ -2006,6 +2016,47 @@ export class ControlServer {
       return;
     }
 
+    // GET /api/matrix/recycle（物品回收模板、可回收物品池与最近执行记录）
+    if (method === 'GET' && pathname === '/api/matrix/recycle') {
+      sendJsonCompressed(req, res, 200, this.accountManager.recycle.getView());
+      return;
+    }
+
+    // PUT /api/matrix/recycle/templates（新增或更新回收模板）
+    if (method === 'PUT' && pathname === '/api/matrix/recycle/templates') {
+      const body = await readJsonBody(req);
+      const template = this.accountManager.recycle.saveTemplate(body || {});
+      sendJson(res, 200, { template, templates: this.accountManager.recycle.state.templates });
+      return;
+    }
+
+    // DELETE /api/matrix/recycle/templates/:id（删除回收模板）
+    const recycleTplMatch = pathname.match(/^\/api\/matrix\/recycle\/templates\/([^/]+)$/);
+    if (method === 'DELETE' && recycleTplMatch) {
+      this.accountManager.recycle.deleteTemplate(decodeURIComponent(recycleTplMatch[1]));
+      sendJson(res, 200, { templates: this.accountManager.recycle.state.templates });
+      return;
+    }
+
+    // POST /api/matrix/recycle/run（按模板立即执行或预览回收）
+    if (method === 'POST' && pathname === '/api/matrix/recycle/run') {
+      const body = await readJsonBody(req);
+      const result = await this.accountManager.recycle.run({
+        templateId: String(body?.templateId || ''),
+        accountIds: Array.isArray(body?.accountIds) ? body.accountIds : undefined,
+        dryRun: Boolean(body?.dryRun),
+      });
+      sendJson(res, 200, { ...result, view: this.accountManager.recycle.getView() });
+      return;
+    }
+
+    // DELETE /api/matrix/recycle/history（清空回收执行记录）
+    if (method === 'DELETE' && pathname === '/api/matrix/recycle/history') {
+      this.accountManager.recycle.clearHistory();
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
     // GET /api/matrix/export?includeCredentials=1
     if (method === 'GET' && pathname === '/api/matrix/export') {
       const raw = searchParams.get('includeCredentials');
@@ -2432,6 +2483,7 @@ export class ControlServer {
     this.accountManager.off('accountsChanged', this._onAccountsChanged);
     this.accountManager.off('accountPanelUpdate', this._onAccountPanelUpdate);
     this.accountManager.off('accountStaticUpdate', this._onAccountStaticUpdate);
+    this.accountManager.off('recycleProgress', this._onRecycleProgress);
 
     for (const client of [...this.clients]) {
       try {

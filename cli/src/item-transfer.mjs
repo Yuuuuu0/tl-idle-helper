@@ -743,7 +743,7 @@ function buildSourceAccountPreview(session) {
   const onlineReady = isSessionOnlineWithRole(session);
   const takeoverActive = Boolean(session.takeoverActive);
   const busy = Boolean(
-    session.yuanbaoTransferBusy || session.itemTransferBusy || session.gemSynthBusy,
+    session.yuanbaoTransferBusy || session.itemTransferBusy || session.gemSynthBusy || session.recycleBusy,
   );
   const roleSummary = buildRoleSummary(session.characterStore?.role);
 
@@ -1047,7 +1047,8 @@ export function buildItemTransferPreview({
     busy: Boolean(
       mainSession.yuanbaoTransferBusy ||
         mainSession.itemTransferBusy ||
-        mainSession.gemSynthBusy,
+        mainSession.gemSynthBusy ||
+        mainSession.recycleBusy,
     ),
     role: buildRoleSummary(mainSession.characterStore?.role),
     inventoryUsage: computeInventoryUsage(mainSession.characterStore),
@@ -1703,6 +1704,9 @@ export async function executeItemTransfer({
   if (mainSession.gemSynthBusy) {
     throw createHttpError(409, '接收物品的目标账号正在执行合宝石，请稍后再试');
   }
+  if (mainSession.recycleBusy) {
+    throw createHttpError(409, '接收物品的目标账号正在执行物品回收，请稍后再试');
+  }
   if (mainSession.yuanbaoTransferBusy || mainSession.itemTransferBusy) {
     throw createHttpError(409, '接收物品的目标账号正在执行商会归集，请稍后再试');
   }
@@ -1810,6 +1814,8 @@ export async function executeItemTransfer({
       skipReason = '账号未在线';
     } else if (altSession.gemSynthBusy) {
       skipReason = '账号正在执行合宝石';
+    } else if (altSession.recycleBusy) {
+      skipReason = '账号正在执行物品回收';
     } else if (altSession.yuanbaoTransferBusy || altSession.itemTransferBusy) {
       skipReason = '账号忙碌中';
     }
