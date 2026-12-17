@@ -19,6 +19,8 @@ import {
   Segmented,
   Select,
   Switch,
+  Table,
+  Tabs,
   Tag,
   Tooltip,
 } from 'ant-design-vue';
@@ -47,6 +49,8 @@ for (const plugin of [
   Dropdown,
   Menu,
   Tag,
+  Tabs,
+  Table,
 ]) {
   app.use(plugin);
 }

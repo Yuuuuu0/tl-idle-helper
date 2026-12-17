@@ -24,6 +24,7 @@ import GemSynthModal from './components/GemSynthModal.vue';
 import TradeCatalogModal from './components/TradeCatalogModal.vue';
 import YuanbaoTransferModal from './components/YuanbaoTransferModal.vue';
 import ItemTransferModal from './components/ItemTransferModal.vue';
+import RecycleTemplateModal from './components/RecycleTemplateModal.vue';
 
 /** Ant Design Vue 暗黑鎏金主题配置（显式指定亮金实心底深色文字与深底选中亮金文字，确保高对比度） */
 const antdTheme = {
@@ -84,6 +85,7 @@ const {
   catalogEquipments,
   catalogEquipSets,
   catalogSyncedAt,
+  lastRecycleRecord,
   syncingCatalog,
   controllerProxy,
   onScriptUpdated,
@@ -115,6 +117,7 @@ const transferModalOpen = ref(false);
 const transferModalCurrency = ref('yuanbao');
 const itemTransferModalOpen = ref(false);
 const gemSynthModalOpen = ref(false);
+const recycleModalOpen = ref(false);
 const tradeCatalogModalOpen = ref(false);
 const tradeCatalogInitialTab = ref('catalog');
 
@@ -328,6 +331,7 @@ async function handleCloneSubmit(payload) {
         @open-create="openCreateModal"
         @open-clone="openCloneModal()"
         @open-backup="backupModalOpen = true"
+        @open-recycle="recycleModalOpen = true"
         @open-script-update="openScriptUpdateModal"
         @quick-filter="sidebarFilter = $event"
       />
@@ -412,6 +416,12 @@ async function handleCloneSubmit(payload) {
         :accounts="accounts"
         :preview-fetcher="fetchTransferItemsPreview"
         :executor="handleTransferItems"
+      />
+
+      <RecycleTemplateModal
+        v-model:open="recycleModalOpen"
+        :accounts="accounts"
+        :last-record="lastRecycleRecord"
       />
 
       <GemSynthModal

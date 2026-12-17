@@ -14,6 +14,7 @@ import {
   Layers,
   Loader2,
   Plus,
+  Recycle,
   RefreshCw,
   Sparkles,
   Wifi,
@@ -53,7 +54,14 @@ const props = defineProps({
   },
 });
 
-const emit = defineEmits(['open-create', 'open-clone', 'open-backup', 'open-script-update', 'quick-filter']);
+const emit = defineEmits([
+  'open-create',
+  'open-clone',
+  'open-backup',
+  'open-recycle',
+  'open-script-update',
+  'quick-filter',
+]);
 
 const wsMeta = computed(() => {
   if (props.wsStatus === 'connected') {
@@ -247,6 +255,12 @@ const scriptUpdateTooltip = computed(() => {
           >
             {{ scriptUpdateBadgeText }}
           </span>
+        </a-button>
+      </a-tooltip>
+      <a-tooltip title="按模板定时让各账号前往洛阳顾惜物自动回收道具">
+        <a-button @click="emit('open-recycle')">
+          <Recycle :size="14" />
+          <span>物品回收</span>
         </a-button>
       </a-tooltip>
       <a-tooltip title="导出全矩阵编队与策略备份，或从备份文件批量恢复">

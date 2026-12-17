@@ -38,6 +38,8 @@ const SELECTED_STORAGE_KEY = 'tl-matrix:selected-account-id';
  */
 export function useMatrixStore(options = {}) {
   const accounts = ref([]);
+  /** 最近一条物品回收执行进度（WS 推送，供回收弹窗实时刷新） */
+  const lastRecycleRecord = ref(null);
   const loadingAccounts = ref(false);
   const selectedAccountId = ref(null);
   const wsStatus = ref('connecting');
@@ -215,6 +217,8 @@ export function useMatrixStore(options = {}) {
         }
       } else if (msg.type === 'ITEM_CATALOG_UPDATED') {
         void refreshItemCatalog({ silent: true });
+      } else if (msg.type === 'RECYCLE_PROGRESS' && msg.record) {
+        lastRecycleRecord.value = msg.record;
       }
     },
   });
@@ -799,6 +803,7 @@ export function useMatrixStore(options = {}) {
     catalogEquipSets,
     catalogSyncedAt,
     syncingCatalog,
+    lastRecycleRecord,
     wsClient,
     controllerProxy,
     onScriptUpdated,

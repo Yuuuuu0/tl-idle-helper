@@ -546,6 +546,7 @@ test('MatrixHeader.vue 编译通过且新版本徽标与动态 Tooltip 状态准
     'Layers',
     'Loader2',
     'Plus',
+    'Recycle',
     'RefreshCw',
     'Sparkles',
     'Wifi',

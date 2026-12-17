@@ -414,3 +414,54 @@ export function clearGemSynthHistory(id) {
     method: 'DELETE',
   });
 }
+
+/**
+ * 获取物品回收模板、可回收物品池与最近执行记录。
+ * @returns {Promise<{ templates: Array<object>, pool: Array<object>, history: Array<object>, runningAccountIds: string[] }>}
+ */
+export function fetchRecycleView() {
+  return request('/api/matrix/recycle');
+}
+
+/**
+ * 新增或更新物品回收模板（无 id 时新建）。
+ * @param {object} template 回收模板
+ * @returns {Promise<{ template: object, templates: Array<object> }>}
+ */
+export function saveRecycleTemplate(template) {
+  return request('/api/matrix/recycle/templates', {
+    method: 'PUT',
+    body: JSON.stringify(template || {}),
+  });
+}
+
+/**
+ * 删除物品回收模板。
+ * @param {string} id 模板 ID
+ * @returns {Promise<{ templates: Array<object> }>}
+ */
+export function deleteRecycleTemplate(id) {
+  return request(`/api/matrix/recycle/templates/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+/**
+ * 按模板立即执行或预览物品回收。
+ * @param {{ templateId: string, accountIds?: string[], dryRun?: boolean }} payload 执行参数
+ * @returns {Promise<{ results: Array<object>, view: object }>}
+ */
+export function runRecycleTemplate(payload) {
+  return request('/api/matrix/recycle/run', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+  });
+}
+
+/**
+ * 清空物品回收执行记录。
+ * @returns {Promise<{ ok: boolean }>}
+ */
+export function clearRecycleHistory() {
+  return request('/api/matrix/recycle/history', { method: 'DELETE' });
+}
