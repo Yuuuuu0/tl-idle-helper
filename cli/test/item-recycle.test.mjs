@@ -116,6 +116,18 @@ describe('planRecycleItems', () => {
     assert.equal(planRecycleItems(rows, { items: [{ group: 'item4000' }] }).items.length, 0);
   });
 
+  it('开启万灵石全部回收时回收所有等级万灵石，关闭时不回收', () => {
+    const rows = [
+      row('bagL1', 'item5273', 3, { category: '材料', name: '万灵石1级' }),
+      row('bagL5', 'item5277', 2, { category: '材料', name: '万灵石5级' }),
+    ];
+    assert.deepEqual(planRecycleItems(rows, {}).items, [
+      { key: 'bagL1', count: 3 },
+      { key: 'bagL5', count: 2 },
+    ]);
+    assert.equal(planRecycleItems(rows, { allLingshi: false }).items.length, 0);
+  });
+
   it('模板规范化默认每日上限收满 1000 并过滤非法时间', () => {
     const tpl = normalizeRecycleTemplate({ items: [{ group: 'item4000' }], times: ['25:00', '08:05'] });
     assert.equal(tpl.items[0].limit, 1000);
@@ -227,6 +239,29 @@ describe('RecycleService', () => {
     const reloaded = new RecycleService({ dataDir, getSession: () => null });
     assert.equal(reloaded.state.templates.length, 1);
     assert.equal(reloaded.state.history.length, 2);
+  });
+
+  it('物品池按菜单分类：宝石带系列与等级，排除双属性冥晶石与无关道具', () => {
+    const svc = new RecycleService({
+      dataDir: fs.mkdtempSync(path.join(tempRoot, 's3-')),
+      getSession: () => null,
+      getCatalogItems: () => [
+        { id: 4072, name: '猫眼石(4级)', category: 'gem' },
+        { id: 50921301, name: '红冥晶石(9级·1级)', category: 'gem' },
+        { id: 20307101, name: '流云发型图', category: 'material' },
+        { id: 5273, name: '万灵石1级', category: 'material' },
+      ],
+    });
+    const pool = new Map(svc.getPool().map((p) => [p.group, p]));
+    assert.equal(pool.get('item4072').kind, 'gem');
+    assert.equal(pool.get('item4072').family, '猫眼石');
+    assert.equal(pool.get('item4072').level, 4);
+    assert.equal(pool.has('item50921301'), false);
+    assert.equal(pool.has('item20307101'), false);
+    assert.equal(pool.get('item5273').kind, 'lingshi');
+    assert.equal(pool.get('item5008').kind, 'cotton');
+    assert.equal(pool.get('item5050').kind, 'material');
+    assert.equal(pool.get('item5050').confirmed, true);
   });
 
   it('北京时间换算', () => {

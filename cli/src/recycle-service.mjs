@@ -4,7 +4,12 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { executeItemRecycle, normalizeRecycleTemplate } from './item-recycle.mjs';
+import {
+  SEED_RECYCLE_ITEMS,
+  classifyRecycleItem,
+  executeItemRecycle,
+  normalizeRecycleTemplate,
+} from './item-recycle.mjs';
 import { atomicWriteFileSync } from './storage.mjs';
 
 const STATE_VERSION = 1;
@@ -13,7 +18,8 @@ const DEFAULT_TICK_MS = 30 * 1000;
 /** 定时点错过后（如服务重启）允许补跑的时间窗口 */
 const CATCH_UP_WINDOW_MS = 60 * 60 * 1000;
 const BEIJING_OFFSET_MS = 8 * 60 * 60 * 1000;
-const CATALOG_CATEGORY_LABELS = { gem: '宝石', material: '材料' };
+/** 全服物品清单中可能可回收的非宝石物品名称特征（排除发型图、染发剂等无关道具） */
+const CATALOG_MATERIAL_RE = /棉布|秘银|万灵石|精华|根骨丹|金刚锉|强化露|神符|符$/;
 
 /**
  * 构造带 HTTP 状态码的业务错误。
@@ -102,30 +108,30 @@ export class RecycleService {
   }
 
   /**
-   * 合并已实际见过的可回收物品与全服物品清单中的宝石/材料，生成模板可选物品池。
+   * 合并实测种子、运行期见过的可回收物品与全服物品清单中的宝石/相关材料，生成带菜单分类的模板可选物品池。
    *
-   * @returns {Array<{ group: string, name: string, category: string, level: number, unit: number | null, reward: string, icon: string, confirmed: boolean }>}
+   * @returns {Array<{ group: string, id: number, name: string, category: string, kind: string, family?: string, level?: number, unit: number | null, reward: string, confirmed: boolean }>}
    */
   getPool() {
     const pool = new Map();
+    const put = (entry) => {
+      const cls = classifyRecycleItem(entry.name, entry.category);
+      if (cls.kind === 'gem' && !(cls.level > 0)) return;
+      pool.set(entry.group, { ...pool.get(entry.group), ...entry, ...cls, id: Number(entry.group.slice(4)) });
+    };
     for (const item of this.getCatalogItems() || []) {
-      const category = CATALOG_CATEGORY_LABELS[item?.category];
-      if (!category || item.id == null) continue;
-      pool.set(`item${item.id}`, {
-        group: `item${item.id}`,
-        name: item.name,
-        category,
-        level: Number(item.gemLevel) || 0,
-        unit: null,
-        reward: '',
-        icon: item.icon || '',
-        confirmed: false,
-      });
+      if (item?.id == null || !item.name) continue;
+      const isGem = item.category === 'gem';
+      if (!isGem && !CATALOG_MATERIAL_RE.test(item.name)) continue;
+      put({ group: `item${item.id}`, name: item.name, category: isGem ? '宝石' : '材料', unit: null, reward: '', confirmed: false });
+    }
+    for (const [id, name, category, , unit] of SEED_RECYCLE_ITEMS) {
+      put({ group: `item${id}`, name, category, unit, reward: '赠送元宝', confirmed: true });
     }
     for (const known of Object.values(this.state.known)) {
-      pool.set(known.group, { ...pool.get(known.group), ...known, confirmed: true });
+      put({ ...known, confirmed: true });
     }
-    return [...pool.values()];
+    return [...pool.values()].sort((a, b) => a.id - b.id);
   }
 
   /**

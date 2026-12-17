@@ -22,6 +22,33 @@ export const RECYCLE_DAILY_GROUP_CAP = 1000;
 /** 模板默认每日执行时间点（北京时间） */
 export const DEFAULT_RECYCLE_TIMES = ['23:30'];
 
+/**
+ * 已在回收面板实测确认的可回收物品种子：[物品ID, 名称, 分类, 宝石等级, 基础单价×10]。
+ * 运行期每次回收会以面板最新数据覆盖。
+ */
+export const SEED_RECYCLE_ITEMS = [[4000,"猫眼石(1级)","宝石",1,10],[4001,"虎眼石(1级)","宝石",1,10],[4002,"黄晶石(1级)","宝石",1,10],[4003,"蓝晶石(1级)","宝石",1,10],[4004,"红晶石(1级)","宝石",1,10],[4005,"绿晶石(1级)","宝石",1,10],[4006,"纯净黄晶石(1级)","宝石",1,20],[4008,"纯净红晶石(1级)","宝石",1,20],[4010,"紫玉(1级)","宝石",1,10],[4011,"变石(1级)","宝石",1,10],[4012,"石榴石(1级)","宝石",1,10],[4013,"尖晶石(1级)","宝石",1,10],[4014,"黄玉(1级)","宝石",1,10],[4015,"皓石(1级)","宝石",1,10],[4016,"月光石(1级)","宝石",1,10],[4017,"碧玺(1级)","宝石",1,10],[4018,"纯净黄玉(1级)","宝石",1,20],[4019,"纯净皓石(1级)","宝石",1,20],[4020,"纯净月光石(1级)","宝石",1,20],[4021,"纯净碧玺(1级)","宝石",1,20],[4022,"血精石(1级)","宝石",1,10],[4023,"祖母绿(1级)","宝石",1,10],[4024,"猫眼石(2级)","宝石",2,30],[4025,"虎眼石(2级)","宝石",2,30],[4026,"黄晶石(2级)","宝石",2,30],[4028,"红晶石(2级)","宝石",2,30],[4029,"绿晶石(2级)","宝石",2,30],[4034,"紫玉(2级)","宝石",2,30],[4035,"变石(2级)","宝石",2,30],[4036,"石榴石(2级)","宝石",2,30],[4037,"尖晶石(2级)","宝石",2,30],[4038,"黄玉(2级)","宝石",2,30],[4039,"皓石(2级)","宝石",2,30],[4041,"碧玺(2级)","宝石",2,30],[4046,"血精石(2级)","宝石",2,30],[4048,"猫眼石(3级)","宝石",3,100],[4052,"红晶石(3级)","宝石",3,100],[4059,"变石(3级)","宝石",3,100],[4062,"黄玉(3级)","宝石",3,100],[4063,"皓石(3级)","宝石",3,100],[4065,"碧玺(3级)","宝石",3,100],[4073,"虎眼石(4级)","宝石",4,350],[4075,"蓝晶石(4级)","宝石",4,350],[4085,"尖晶石(4级)","宝石",4,350],[4086,"黄玉(4级)","宝石",4,350],[5007,"棉布碎片","材料",0,1],[5008,"1级棉布","材料",0,5],[5009,"2级棉布","材料",0,20],[5010,"3级棉布","材料",0,80],[5011,"4级棉布","材料",0,300],[5012,"5级棉布","材料",0,1000],[5016,"秘银碎片","材料",0,1],[5017,"1级秘银","材料",0,5],[5018,"2级秘银","材料",0,20],[5019,"3级秘银","材料",0,80],[5020,"4级秘银","材料",0,300],[5021,"5级秘银","材料",0,1000],[5022,"6级秘银","材料",0,3500],[5025,"低级根骨丹","材料",0,60],[5026,"中级根骨丹","材料",0,100],[5027,"高级根骨丹","材料",0,400],[5038,"新莽神符1级","材料",0,30],[5050,"低级强化精华","材料",0,30],[5051,"高级强化精华","材料",0,80],[5052,"低级宝石镶嵌符","材料",0,30],[5053,"高级宝石镶嵌符","材料",0,120],[5058,"低级宝石合成符","材料",0,50],[5059,"高级宝石合成符","材料",0,100],[5069,"高级宝石摘除符","材料",0,80],[5277,"万灵石5级","材料",0,50],[98901,"神兵符","材料",0,50],[30008048,"金刚锉","材料",0,1000]];
+
+const GEM_NAME_RE = /^(.+?)\((\d)级\)$/;
+
+/**
+ * 按名称将可回收物品归入菜单分类。
+ *
+ * @param {string} name 物品名称
+ * @param {string} [category] 回收面板分类（宝石/材料/装备）
+ * @returns {{ kind: 'gem' | 'cotton' | 'mithril' | 'lingshi' | 'material', family?: string, level?: number }} 分类结果
+ */
+export function classifyRecycleItem(name, category = '') {
+  const text = String(name || '');
+  const gem = text.match(GEM_NAME_RE);
+  if (category === '宝石' || gem) {
+    return gem ? { kind: 'gem', family: gem[1], level: Number(gem[2]) } : { kind: 'gem', family: text, level: 0 };
+  }
+  if (text.includes('万灵石')) return { kind: 'lingshi' };
+  if (text.includes('棉布')) return { kind: 'cotton' };
+  if (text.includes('秘银')) return { kind: 'mithril' };
+  return { kind: 'material' };
+}
+
 const DEFAULT_COMMAND_TIMEOUT_MS = 10000;
 const COMMIT_RETRY_LIMIT = 2;
 const COMMIT_RETRY_DELAY_MS = 1500;
@@ -48,7 +75,7 @@ function clampInt(value, min, max, fallback) {
  * 规范化回收模板：补全默认值、去重并剔除非法字段。
  *
  * @param {object} raw 前端提交或磁盘读取的模板
- * @returns {{ id: string, name: string, enabled: boolean, accountIds: string[], times: string[], items: Array<object>, equip: object, createdAt: number, updatedAt: number }}
+ * @returns {{ id: string, name: string, enabled: boolean, accountIds: string[], times: string[], items: Array<object>, allLingshi: boolean, equip: object, createdAt: number, updatedAt: number }}
  */
 export function normalizeRecycleTemplate(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {};
@@ -95,6 +122,7 @@ export function normalizeRecycleTemplate(raw = {}) {
     accountIds,
     times: times.length > 0 ? times : [...DEFAULT_RECYCLE_TIMES],
     items,
+    allLingshi: src.allLingshi !== false,
     equip: {
       enabled: Boolean(equipSrc.enabled),
       minStars,
@@ -122,6 +150,7 @@ function matchBind(row, bind) {
 /**
  * 根据模板与回收面板行计算本次回收清单（纯函数）。
  * 每个物品分组：可收数量 = min(今日剩余额度, 持有总数 - 保留数, 符合绑定范围的数量)，优先回收绑定物品。
+ * 开启 allLingshi 时，所有等级的万灵石按「不保留、收满、不限绑定」回收。
  *
  * @param {Array<object>} rows RECYCLE list 返回的 panel.rows
  * @param {object} template 规范化后的回收模板
@@ -150,7 +179,11 @@ export function planRecycleItems(rows, template) {
       bind = tpl.equip.bind;
       starOk = (r) => Number(r.stars) >= tpl.equip.minStars && Number(r.stars) <= tpl.equip.maxStars;
     } else {
-      const rule = ruleByGroup.get(group);
+      const lingshiRule =
+        tpl.allLingshi && classifyRecycleItem(groupRows[0].name, groupRows[0].category).kind === 'lingshi'
+          ? { bind: 'all', keep: 0, limit: RECYCLE_DAILY_GROUP_CAP }
+          : null;
+      const rule = ruleByGroup.get(group) || lingshiRule;
       if (!rule) continue;
       ({ bind, keep, limit } = rule);
     }
