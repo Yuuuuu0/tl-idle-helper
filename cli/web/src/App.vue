@@ -331,7 +331,6 @@ async function handleCloneSubmit(payload) {
         @open-create="openCreateModal"
         @open-clone="openCloneModal()"
         @open-backup="backupModalOpen = true"
-        @open-recycle="recycleModalOpen = true"
         @open-script-update="openScriptUpdateModal"
         @quick-filter="sidebarFilter = $event"
       />
@@ -369,6 +368,7 @@ async function handleCloneSubmit(payload) {
           @open-create="openCreateModal"
           @open-clone="openCloneModal"
           @open-gem-synth="openGemSynthModal"
+          @open-recycle="recycleModalOpen = true"
           @open-trade-catalog="openTradeCatalogModal"
           @export-account="handleExportSingleAccount"
           @import-account-file="handleImportSingleAccountFile"
@@ -422,6 +422,7 @@ async function handleCloneSubmit(payload) {
         v-model:open="recycleModalOpen"
         :accounts="accounts"
         :last-record="lastRecycleRecord"
+        :focus-account-id="selectedAccount?.id || ''"
       />
 
       <GemSynthModal

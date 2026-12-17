@@ -1,8 +1,8 @@
 <script setup>
 /**
  * 物品回收模板弹窗。
- * 管理洛阳「顾惜物」回收模板：选择生效账号、每日执行时间点、按物品设置保留数量/每日上限/绑定范围、
- * 星级装备回收范围，并支持预览收益、立即执行与查看执行记录。
+ * 管理洛阳「顾惜物」回收模板：以卡片勾选生效账号，以分类菜单（常用材料 / 棉布秘银 / 宝石矩阵）点选回收物品，
+ * 按物品设置保留数量/每日上限/绑定范围，万灵石可一键全等级回收，并支持预览收益、立即执行与查看执行记录。
  */
 import { computed, ref, watch } from 'vue';
 import { message } from 'ant-design-vue';
@@ -11,12 +11,14 @@ import {
   CheckCircle2,
   Clock3,
   Eye,
+  Gem,
   History,
   Loader2,
   Play,
   Plus,
   Recycle,
   Save,
+  Search,
   Shield,
   Trash2,
   Users,
@@ -34,6 +36,7 @@ const props = defineProps({
   open: { type: Boolean, default: false },
   accounts: { type: Array, default: () => [] },
   lastRecord: { type: Object, default: null },
+  focusAccountId: { type: String, default: '' },
 });
 
 const emit = defineEmits(['update:open']);
@@ -61,7 +64,11 @@ const view = ref({ templates: [], pool: [], history: [], runningAccountIds: [] }
 const selectedId = ref(null);
 const draft = ref(null);
 const dirty = ref(false);
-const addGroups = ref([]);
+const showFabric = ref(false);
+const showGems = ref(false);
+const menuSection = ref('material');
+const materialKeyword = ref('');
+const GEM_LEVELS = [1, 2, 3, 4, 5, 6, 7, 8, 9];
 const runResults = ref([]);
 
 /** 新建空白模板草稿 */
@@ -73,6 +80,7 @@ function createBlankDraft() {
     accountIds: [],
     times: ['23:30'],
     items: [],
+    allLingshi: true,
     equip: { enabled: false, minStars: 1, maxStars: 5, bind: 'all' },
   };
 }
@@ -83,7 +91,10 @@ async function loadView() {
   try {
     view.value = await fetchRecycleView();
     if (!draft.value || (!dirty.value && draft.value.id)) {
-      const target = view.value.templates.find((t) => t.id === selectedId.value) || view.value.templates[0];
+      const target =
+        view.value.templates.find((t) => t.id === selectedId.value) ||
+        view.value.templates.find((t) => t.accountIds.includes(props.focusAccountId)) ||
+        view.value.templates[0];
       selectTemplate(target || null);
     }
   } catch (err) {
@@ -98,7 +109,6 @@ function selectTemplate(template) {
   selectedId.value = template?.id || null;
   draft.value = template ? JSON.parse(JSON.stringify(template)) : null;
   dirty.value = false;
-  addGroups.value = [];
   runResults.value = [];
 }
 
@@ -114,6 +124,8 @@ watch(
   (open) => {
     if (open) {
       activeTab.value = 'templates';
+      selectedId.value = null;
+      draft.value = null;
       void loadView();
     }
   },
@@ -152,33 +164,85 @@ const ownerByAccount = computed(() => {
   return map;
 });
 
-const accountOptions = computed(() =>
-  props.accounts.map((acc) => {
-    const owner = ownerByAccount.value.get(acc.id);
-    const nick = acc.role?.nickname ? ` · ${acc.role.nickname}` : '';
-    return {
-      value: acc.id,
-      label: `${acc.label}${nick}${owner ? `（已属于「${owner}」）` : ''}`,
-      disabled: Boolean(owner),
-    };
-  }),
-);
-
-const existingGroups = computed(() => new Set((draft.value?.items || []).map((it) => it.group)));
-
-const poolOptions = computed(() => {
-  const groups = { 宝石: [], 材料: [] };
-  for (const item of view.value.pool) {
-    if (existingGroups.value.has(item.group)) continue;
-    const price = item.confirmed && item.unit ? ` · 单价 ${item.unit / 10}` : '';
-    (groups[item.category] || groups.材料).push({
-      value: item.group,
-      label: `${item.name}${price}${item.confirmed ? '' : ' · 未确认'}`,
-    });
+/** 生效账号卡片：按大号/小号分组，已属于其他模板的账号不可选 */
+const accountGroups = computed(() => {
+  const groups = [
+    { key: 'main', label: '大号', items: [] },
+    { key: 'alt', label: '小号', items: [] },
+  ];
+  for (const acc of props.accounts) {
+    const target = acc.roleTag === 'main' ? groups[0] : groups[1];
+    target.items.push({ ...acc, owner: ownerByAccount.value.get(acc.id) || '' });
   }
-  return Object.entries(groups)
-    .filter(([, options]) => options.length > 0)
-    .map(([label, options]) => ({ label, options }));
+  return groups.filter((g) => g.items.length > 0);
+});
+
+function toggleAccount(acc) {
+  if (acc.owner) return;
+  const ids = draft.value.accountIds;
+  draft.value.accountIds = ids.includes(acc.id) ? ids.filter((id) => id !== acc.id) : [...ids, acc.id];
+}
+
+/** 勾选或清空某一分组内全部可选账号 */
+function toggleAccountGroup(group) {
+  const free = group.items.filter((a) => !a.owner).map((a) => a.id);
+  const allOn = free.every((id) => draft.value.accountIds.includes(id));
+  draft.value.accountIds = allOn
+    ? draft.value.accountIds.filter((id) => !free.includes(id))
+    : [...new Set([...draft.value.accountIds, ...free])];
+}
+
+const selectedGroups = computed(() => new Set((draft.value?.items || []).map((it) => it.group)));
+
+const sectionOptions = computed(() => {
+  const withCount = (label, key) => {
+    const n = selectedCountBySection.value[key];
+    return n ? `${label} · ${n}` : label;
+  };
+  return [
+    { label: withCount('常用材料', 'material'), value: 'material' },
+    ...(showFabric.value ? [{ label: withCount('棉布秘银', 'fabric'), value: 'fabric' }] : []),
+    ...(showGems.value ? [{ label: withCount('宝石', 'gem'), value: 'gem' }] : []),
+  ];
+});
+
+watch(showFabric, (on) => {
+  menuSection.value = on ? 'fabric' : menuSection.value === 'fabric' ? 'material' : menuSection.value;
+});
+watch(showGems, (on) => {
+  menuSection.value = on ? 'gem' : menuSection.value === 'gem' ? 'material' : menuSection.value;
+});
+
+const materialItems = computed(() => {
+  const keyword = materialKeyword.value.trim();
+  return view.value.pool.filter((p) => p.kind === 'material' && (!keyword || p.name.includes(keyword)));
+});
+
+const fabricRows = computed(() => [
+  { label: '棉布', items: view.value.pool.filter((p) => p.kind === 'cotton') },
+  { label: '秘银', items: view.value.pool.filter((p) => p.kind === 'mithril') },
+]);
+
+/** 宝石矩阵：行为宝石系列，列为 1-9 级 */
+const gemMatrix = computed(() => {
+  const rows = new Map();
+  for (const item of view.value.pool) {
+    if (item.kind !== 'gem') continue;
+    if (!rows.has(item.family)) rows.set(item.family, { family: item.family, cells: {} });
+    rows.get(item.family).cells[item.level] = item;
+  }
+  return [...rows.values()];
+});
+
+const selectedCountBySection = computed(() => {
+  const count = { material: 0, fabric: 0, gem: 0 };
+  for (const group of selectedGroups.value) {
+    const kind = poolMap.value.get(group)?.kind;
+    if (kind === 'gem') count.gem += 1;
+    else if (kind === 'cotton' || kind === 'mithril') count.fabric += 1;
+    else count.material += 1;
+  }
+  return count;
 });
 
 /** 构造一条物品规则 */
@@ -194,25 +258,41 @@ function buildRule(group) {
   };
 }
 
-function addSelectedItems() {
-  if (!draft.value || addGroups.value.length === 0) return;
-  draft.value.items.push(...addGroups.value.map(buildRule));
-  addGroups.value = [];
+/** 点选/取消单个物品 */
+function toggleItem(group) {
+  if (selectedGroups.value.has(group)) {
+    removeRule(group);
+  } else {
+    draft.value.items.push(buildRule(group));
+  }
 }
 
-/** 一键添加指定等级的全部宝石或全部材料 */
-function quickAdd(filter) {
-  if (!draft.value) return;
-  const matched = view.value.pool.filter(
-    (item) =>
-      !existingGroups.value.has(item.group) &&
-      (filter === 'material' ? item.category === '材料' && item.confirmed : item.category === '宝石' && item.level === filter),
-  );
-  if (matched.length === 0) {
-    message.info('没有可添加的物品');
-    return;
+/** 批量切换一组物品：全部已选则全部取消，否则补齐未选 */
+function toggleMany(items) {
+  const groups = items.filter(Boolean).map((it) => it.group);
+  if (groups.length === 0) return;
+  if (groups.every((g) => selectedGroups.value.has(g))) {
+    draft.value.items = draft.value.items.filter((it) => !groups.includes(it.group));
+  } else {
+    draft.value.items.push(...groups.filter((g) => !selectedGroups.value.has(g)).map(buildRule));
   }
-  draft.value.items.push(...matched.map((item) => buildRule(item.group)));
+}
+
+function isAllSelected(items) {
+  const list = items.filter(Boolean);
+  return list.length > 0 && list.every((it) => selectedGroups.value.has(it.group));
+}
+
+function gemColumn(level) {
+  return gemMatrix.value.map((row) => row.cells[level]);
+}
+
+function clearItems() {
+  draft.value.items = [];
+}
+
+function priceText(item) {
+  return item?.confirmed && item.unit ? `${item.unit / 10}` : '';
 }
 
 function removeRule(group) {
@@ -422,17 +502,33 @@ function handleClose() {
               <a-tag v-if="dirty" color="gold" class="rc-dirty">未保存</a-tag>
             </div>
 
-            <div class="rc-grid">
+            <div class="rc-grid rc-grid--stack">
               <div class="rc-field">
                 <label><Users :size="12" />生效账号</label>
-                <a-select
-                  v-model:value="draft.accountIds"
-                  mode="multiple"
-                  :options="accountOptions"
-                  placeholder="选择执行该模板的账号（一个账号只能属于一个模板）"
-                  option-filter-prop="label"
-                  :max-tag-count="6"
-                />
+                <div class="rc-accounts">
+                  <div v-for="group in accountGroups" :key="group.key" class="rc-acc-group">
+                    <button type="button" class="rc-acc-group-label" @click="toggleAccountGroup(group)">
+                      {{ group.label }}
+                    </button>
+                    <div class="rc-acc-list">
+                      <a-tooltip
+                        v-for="acc in group.items"
+                        :key="acc.id"
+                        :title="acc.owner ? `已属于模板「${acc.owner}」` : acc.role?.nickname || acc.username"
+                      >
+                        <a-checkable-tag
+                          :checked="draft.accountIds.includes(acc.id)"
+                          class="rc-acc"
+                          :class="{ owned: acc.owner, live: acc.connectionState === 'online' }"
+                          @change="toggleAccount(acc)"
+                        >
+                          <i />{{ acc.label }}
+                        </a-checkable-tag>
+                      </a-tooltip>
+                    </div>
+                  </div>
+                  <span v-if="accountGroups.length === 0" class="rc-block-hint">暂无账号</span>
+                </div>
               </div>
               <div class="rc-field">
                 <label><CalendarClock :size="12" />每日执行时间（北京时间）</label>
@@ -447,27 +543,119 @@ function handleClose() {
 
             <div class="rc-block">
               <div class="rc-block-head">
-                <span class="rc-block-title">物品规则</span>
+                <span class="rc-block-title">回收物品</span>
                 <span class="rc-block-hint">绑定与未绑定合计计算额度；「背包保留」为保留在背包的总数</span>
               </div>
-              <div class="rc-add">
-                <a-select
-                  v-model:value="addGroups"
-                  mode="multiple"
-                  :options="poolOptions"
-                  option-filter-prop="label"
-                  placeholder="搜索并选择要回收的宝石或材料"
-                  class="rc-add-select"
-                  :max-tag-count="4"
-                />
-                <a-button :disabled="addGroups.length === 0" @click="addSelectedItems">
-                  <Plus :size="13" /><span>添加</span>
-                </a-button>
+              <div class="rc-menu">
+                <div class="rc-menu-bar">
+                  <a-segmented v-model:value="menuSection" :options="sectionOptions" size="small" />
+                  <span class="rc-spacer" />
+                  <label class="rc-toggle"><a-switch v-model:checked="showFabric" size="small" />显示棉布秘银</label>
+                  <label class="rc-toggle"><a-switch v-model:checked="showGems" size="small" />显示宝石</label>
+                  <span class="rc-divider" />
+                  <label class="rc-toggle rc-toggle--gold">
+                    <a-switch v-model:checked="draft.allLingshi" size="small" />万灵石全部回收
+                  </label>
+                </div>
+
+                <!-- 常用材料 -->
+                <div v-if="menuSection === 'material'" class="rc-menu-body">
+                  <a-input v-model:value="materialKeyword" size="small" allow-clear placeholder="筛选材料名称" class="rc-filter">
+                    <template #prefix><Search :size="12" /></template>
+                  </a-input>
+                  <div class="rc-chip-grid">
+                    <a-checkable-tag
+                      v-for="item in materialItems"
+                      :key="item.group"
+                      :checked="selectedGroups.has(item.group)"
+                      class="rc-pick"
+                      :class="{ unconfirmed: !item.confirmed }"
+                      @change="toggleItem(item.group)"
+                    >
+                      <span class="rc-pick-name">{{ item.name }}</span>
+                      <span class="rc-pick-price tabular-nums">{{ priceText(item) || '未确认' }}</span>
+                    </a-checkable-tag>
+                  </div>
+                </div>
+
+                <!-- 棉布秘银 -->
+                <div v-else-if="menuSection === 'fabric'" class="rc-menu-body">
+                  <div v-for="row in fabricRows" :key="row.label" class="rc-fabric-row">
+                    <button type="button" class="rc-row-label" @click="toggleMany(row.items)">
+                      <span :class="{ on: isAllSelected(row.items) }">{{ row.label }}</span>
+                    </button>
+                    <div class="rc-chip-grid">
+                      <a-checkable-tag
+                        v-for="item in row.items"
+                        :key="item.group"
+                        :checked="selectedGroups.has(item.group)"
+                        class="rc-pick rc-pick--compact"
+                        :class="{ unconfirmed: !item.confirmed }"
+                        @change="toggleItem(item.group)"
+                      >
+                        <span class="rc-pick-name">{{ item.name.replace(row.label, '') || row.label }}</span>
+                        <span class="rc-pick-price tabular-nums">{{ priceText(item) }}</span>
+                      </a-checkable-tag>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 宝石矩阵 -->
+                <div v-else class="rc-menu-body">
+                  <div class="rc-gem-scroll">
+                    <table class="rc-gem-matrix">
+                      <thead>
+                        <tr>
+                          <th class="rc-gem-corner"><Gem :size="12" /></th>
+                          <th v-for="lv in GEM_LEVELS" :key="lv">
+                            <button
+                              type="button"
+                              class="rc-col-btn tabular-nums"
+                              :class="{ on: isAllSelected(gemColumn(lv)) }"
+                              @click="toggleMany(gemColumn(lv))"
+                            >
+                              {{ lv }}级
+                            </button>
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr v-for="row in gemMatrix" :key="row.family">
+                          <th>
+                            <button
+                              type="button"
+                              class="rc-row-btn"
+                              :class="{ on: isAllSelected(Object.values(row.cells)) }"
+                              @click="toggleMany(Object.values(row.cells))"
+                            >
+                              {{ row.family }}
+                            </button>
+                          </th>
+                          <td v-for="lv in GEM_LEVELS" :key="lv">
+                            <button
+                              v-if="row.cells[lv]"
+                              type="button"
+                              class="rc-cell tabular-nums"
+                              :class="{ on: selectedGroups.has(row.cells[lv].group) }"
+                              :title="`${row.cells[lv].name}${priceText(row.cells[lv]) ? ` · 单价 ${priceText(row.cells[lv])}` : ''}`"
+                              @click="toggleItem(row.cells[lv].group)"
+                            >
+                              {{ priceText(row.cells[lv]) || '·' }}
+                            </button>
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                  <span class="rc-block-hint">点击级别列头或系列名可整列/整行选择；格内数字为基础单价</span>
+                </div>
               </div>
-              <div class="rc-quick">
-                <span>快捷添加</span>
-                <a-button v-for="lv in [1, 2, 3, 4]" :key="lv" size="small" @click="quickAdd(lv)">全部 {{ lv }} 级宝石</a-button>
-                <a-button size="small" @click="quickAdd('material')">全部已确认材料</a-button>
+
+              <div class="rc-selected-head">
+                <span class="rc-block-title">已选物品 {{ draft.items.length }}</span>
+                <span v-if="draft.allLingshi" class="rc-block-hint">+ 万灵石全部等级</span>
+                <span class="rc-spacer" />
+                <a-button size="small" type="text" :disabled="draft.items.length === 0" @click="clearItems">清空</a-button>
               </div>
               <a-table
                 :columns="itemColumns"
@@ -862,17 +1050,6 @@ function handleClose() {
   color: var(--text-muted);
 }
 
-.rc-add {
-  display: flex;
-  gap: 8px;
-}
-
-.rc-add-select {
-  flex: 1;
-  min-width: 0;
-}
-
-.rc-add :deep(.ant-btn),
 .rc-actions :deep(.ant-btn),
 .rc-history-bar :deep(.ant-btn) {
   display: inline-flex;
@@ -880,13 +1057,310 @@ function handleClose() {
   gap: 5px;
 }
 
-.rc-quick {
+.rc-grid--stack {
+  grid-template-columns: 1fr;
+}
+
+.rc-accounts {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.015);
+}
+
+.rc-acc-group {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.rc-acc-group-label {
+  flex-shrink: 0;
+  width: 40px;
+  padding: 2px 0;
+  border: none;
+  background: none;
+  cursor: pointer;
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  color: var(--text-muted);
+  text-align: left;
+  transition: color 0.2s;
+}
+
+.rc-acc-group-label:hover {
+  color: var(--gold-bright);
+}
+
+.rc-acc-list {
+  display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  font-size: 11px;
+}
+
+.rc-acc {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default);
+  font-size: 12px;
+}
+
+.rc-acc i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--slate-muted);
+}
+
+.rc-acc.live i {
+  background: var(--jade);
+}
+
+.rc-acc.ant-tag-checkable-checked {
+  border-color: var(--gold);
+}
+
+.rc-acc.owned {
+  opacity: 0.35;
+  cursor: not-allowed;
+  text-decoration: line-through;
+}
+
+.rc-menu {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.rc-menu-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.rc-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.rc-toggle--gold {
+  color: var(--gold-bright);
+}
+
+.rc-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--border-default);
+}
+
+.rc-menu-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  min-height: 132px;
+  animation: rc-fade 0.35s var(--ease-out-expo);
+}
+
+@keyframes rc-fade {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+.rc-filter {
+  max-width: 220px;
+}
+
+.rc-chip-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 6px;
+}
+
+.rc-pick {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin: 0;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+  font-size: 12px;
+  transition:
+    border-color 0.2s,
+    background 0.2s,
+    transform 0.2s var(--ease-out-expo);
+}
+
+.rc-pick:hover {
+  transform: translateY(-1px);
+}
+
+.rc-pick.ant-tag-checkable-checked {
+  border-color: var(--gold);
+  background: var(--gold-soft);
+  color: var(--gold-bright);
+}
+
+.rc-pick.unconfirmed .rc-pick-price {
   color: var(--text-muted);
+  font-style: italic;
+}
+
+.rc-pick-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rc-pick-price {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--gold-dim);
+}
+
+.rc-pick--compact {
+  justify-content: center;
+  flex-direction: column;
+  gap: 0;
+  padding: 4px 6px;
+}
+
+.rc-fabric-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.rc-fabric-row .rc-chip-grid {
+  flex: 1;
+  grid-template-columns: repeat(9, minmax(0, 1fr));
+}
+
+.rc-row-label,
+.rc-row-btn,
+.rc-col-btn {
+  border: none;
+  background: none;
+  cursor: pointer;
+  color: var(--text-secondary);
+  font-size: 12px;
+  transition: color 0.2s;
+}
+
+.rc-row-label {
+  width: 40px;
+  flex-shrink: 0;
+  text-align: left;
+  letter-spacing: 0.1em;
+}
+
+.rc-row-label:hover,
+.rc-row-btn:hover,
+.rc-col-btn:hover,
+.rc-row-label .on,
+.rc-row-btn.on,
+.rc-col-btn.on {
+  color: var(--gold-bright);
+}
+
+.rc-gem-scroll {
+  max-height: 300px;
+  overflow: auto;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+}
+
+.rc-gem-matrix {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.rc-gem-matrix thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 6px 2px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.rc-gem-matrix tbody th {
+  position: sticky;
+  left: 0;
+  padding: 0 8px;
+  text-align: left;
+  white-space: nowrap;
+  background: var(--bg-elevated);
+}
+
+.rc-gem-matrix td {
+  padding: 2px;
+  text-align: center;
+}
+
+.rc-gem-matrix tbody tr:hover th,
+.rc-gem-matrix tbody tr:hover td {
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.rc-gem-corner {
+  color: var(--gold-dim);
+}
+
+.rc-cell {
+  width: 100%;
+  min-width: 44px;
+  height: 24px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-card);
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  transition:
+    background 0.15s,
+    border-color 0.15s,
+    color 0.15s;
+}
+
+.rc-cell:hover {
+  border-color: var(--border-gold-soft);
+  color: var(--text-primary);
+}
+
+.rc-cell.on {
+  border-color: var(--gold);
+  background: linear-gradient(180deg, rgba(242, 211, 138, 0.32), rgba(226, 189, 107, 0.16));
+  color: var(--gold-bright);
+  font-weight: 700;
+}
+
+.rc-selected-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .rc-table :deep(.ant-table) {

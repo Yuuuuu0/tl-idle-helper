@@ -24,6 +24,7 @@ import {
   Play,
   Plus,
   Power,
+  Recycle,
   RefreshCw,
   RotateCcw,
   Server,
@@ -75,6 +76,7 @@ const emit = defineEmits([
   'open-create',
   'open-clone',
   'open-gem-synth',
+  'open-recycle',
   'open-trade-catalog',
   'export-account',
   'import-account-file',
@@ -405,6 +407,13 @@ onBeforeUnmount(() => {
           >
             <Gem :size="13" />
             <span>一键合宝石</span>
+          </a-button>
+        </a-tooltip>
+
+        <a-tooltip title="按回收模板让各账号每日定时前往洛阳顾惜物自动回收道具">
+          <a-button size="small" @click="emit('open-recycle')">
+            <Recycle :size="13" />
+            <span>物品回收</span>
           </a-button>
         </a-tooltip>
 
