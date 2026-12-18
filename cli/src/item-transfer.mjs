@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
+import { waitControllerNotBusy } from './gem-synth.mjs';
 import { inferItemCategory } from './item-catalog.mjs';
 
 const MAX_OPEN_LISTINGS = 25;
-const DEFAULT_COMMAND_TIMEOUT_MS = 10000;
+const DEFAULT_COMMAND_TIMEOUT_MS = 30000;
 const DEFAULT_BATTLE_STOP_TIMEOUT_MS = 2500;
-const DEFAULT_BUSY_WAIT_TIMEOUT_MS = 600;
+const DEFAULT_BUSY_WAIT_TIMEOUT_MS = 2500;
 const DEFAULT_BAG_CAPACITY = 72;
+const READ_ONLY_MARKET_ACTIONS = new Set(['inventory', 'mine', 'list', 'offers', 'legacyRecords']);
 
 /** 物品归集固定 7 大分类顺序与中文名称 */
 export const ITEM_TRANSFER_CATEGORIES = [
@@ -1106,20 +1108,6 @@ export function buildItemTransferPreview({
 }
 
 /**
- * 等待 Controller 当前进行中的单步动作结束，避免与归集协议指令并发交错。
- *
- * @param {import('./account-session.mjs').AccountSession} session 账号会话
- * @param {number} [timeoutMs=600] 最大等待毫秒
- * @returns {Promise<void>}
- */
-async function waitControllerNotBusy(session, timeoutMs = DEFAULT_BUSY_WAIT_TIMEOUT_MS) {
-  const deadline = Date.now() + timeoutMs;
-  while (session.controller?.busy && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
-}
-
-/**
  * 若账号正处于战斗中，发送 COMBAT_STOP 并等待其回到 idle 状态（超时不抛错）。
  *
  * @param {import('./account-session.mjs').AccountSession} session 账号会话
@@ -1254,19 +1242,18 @@ async function reconnectSessionForFreshArchive(
 }
 
 /**
- * 发送 MARKET_COMMAND 指令并按 requestId 精确等待对应的 MARKET_RESPONSE 回包。
+ * 执行单次 MARKET_COMMAND 发送并等待匹配 acceptedRequestIds 的 MARKET_RESPONSE 或 ERROR 回包。
  *
  * @param {import('./account-session.mjs').AccountSession} session 目标账号会话
- * @param {object} payload 商会指令负载（无需手动传 requestId）
- * @param {number} [timeoutMs=10000] 超时毫秒
+ * @param {object} outgoing 携带 requestId 的商会指令负载
+ * @param {Set<string>} acceptedRequestIds 可接受的 requestId 集合（支持只读重试兼容首包迟到响应）
+ * @param {number} timeoutMs 单次等待超时毫秒
  * @returns {Promise<object>} 成功的 MARKET_RESPONSE 协议包
  */
-function sendMarketCommand(session, payload, timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS) {
+function sendMarketCommandAttempt(session, outgoing, acceptedRequestIds, timeoutMs) {
   if (!isSessionOnlineWithRole(session)) {
     return Promise.reject(new Error('账号未在线，无法发送商会指令'));
   }
-  const requestId = payload.requestId || crypto.randomUUID();
-  const outgoing = { ...payload, requestId };
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -1276,10 +1263,19 @@ function sendMarketCommand(session, payload, timeoutMs = DEFAULT_COMMAND_TIMEOUT
       session.gameClient.off('stateChange', onStateChange);
     };
     const onPacket = (packet) => {
-      if (settled || !packet || packet.type !== 'MARKET_RESPONSE') return;
+      if (settled || !packet) return;
+      if (packet.type === 'ERROR') {
+        const errReqId = packet.requestId ?? packet.data?.requestId;
+        if (errReqId == null || !acceptedRequestIds.has(String(errReqId))) return;
+        settled = true;
+        cleanup();
+        reject(new Error(packet.message || `商会指令(${outgoing.action})执行失败`));
+        return;
+      }
+      if (packet.type !== 'MARKET_RESPONSE') return;
       const respReqId = packet.data?.requestId ?? packet.requestId;
       if (respReqId != null) {
-        if (respReqId !== requestId) return;
+        if (!acceptedRequestIds.has(String(respReqId))) return;
       } else if (packet.data?.action != null && packet.data.action !== outgoing.action) {
         return;
       }
@@ -1301,7 +1297,9 @@ function sendMarketCommand(session, payload, timeoutMs = DEFAULT_COMMAND_TIMEOUT
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new Error(`商会指令(${outgoing.action})响应超时`));
+      const timeoutErr = new Error(`商会指令(${outgoing.action})响应超时`);
+      timeoutErr.code = 'MARKET_TIMEOUT';
+      reject(timeoutErr);
     }, timeoutMs);
     timer.unref?.();
 
@@ -1317,13 +1315,55 @@ function sendMarketCommand(session, payload, timeoutMs = DEFAULT_COMMAND_TIMEOUT
 }
 
 /**
- * 发送 ROLE_SYNC 并等待 ROLE_SYNC_RESPONSE，获取服务端权威的角色全量快照（含背包与装备）。
+ * 发送 MARKET_COMMAND 指令并按 requestId 精确等待对应的 MARKET_RESPONSE 回包；
+ * 对纯只读幂等查询（如 inventory / mine）支持单次超时自动重试并兼容首包迟到响应。
  *
  * @param {import('./account-session.mjs').AccountSession} session 目标账号会话
- * @param {number} [timeoutMs=10000] 超时毫秒
+ * @param {object} payload 商会指令负载（无需手动传 requestId）
+ * @param {number} [timeoutMs=30000] 单次尝试超时毫秒
+ * @returns {Promise<object>} 成功的 MARKET_RESPONSE 协议包
+ */
+async function sendMarketCommand(session, payload, timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS) {
+  const firstRequestId = String(payload.requestId || crypto.randomUUID());
+  const acceptedRequestIds = new Set([firstRequestId]);
+  try {
+    return await sendMarketCommandAttempt(
+      session,
+      { ...payload, requestId: firstRequestId },
+      acceptedRequestIds,
+      timeoutMs,
+    );
+  } catch (err) {
+    if (
+      err?.code !== 'MARKET_TIMEOUT' ||
+      !READ_ONLY_MARKET_ACTIONS.has(payload?.action) ||
+      !isSessionOnlineWithRole(session)
+    ) {
+      throw err;
+    }
+    session.controller?.log?.(
+      `商会查询(${payload.action})响应较慢，正在自动重试…`,
+      'warning',
+    );
+    const retryRequestId = crypto.randomUUID();
+    acceptedRequestIds.add(retryRequestId);
+    return await sendMarketCommandAttempt(
+      session,
+      { ...payload, requestId: retryRequestId },
+      acceptedRequestIds,
+      timeoutMs,
+    );
+  }
+}
+
+/**
+ * 执行单次 ROLE_SYNC 发送并等待 ROLE_SYNC_RESPONSE 或无 ID ERROR 回包。
+ *
+ * @param {import('./account-session.mjs').AccountSession} session 目标账号会话
+ * @param {number} timeoutMs 单次超时毫秒
  * @returns {Promise<object>} 快照数据（ROLE_SYNC_RESPONSE.data）
  */
-function requestRoleSnapshot(session, timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS) {
+function requestRoleSnapshotAttempt(session, timeoutMs) {
   if (!isSessionOnlineWithRole(session)) {
     return Promise.reject(new Error('账号未在线，无法读取背包实况'));
   }
@@ -1344,7 +1384,15 @@ function requestRoleSnapshot(session, timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS) {
       else resolve(data);
     };
     const onPacket = (packet) => {
-      if (!packet || packet.type !== 'ROLE_SYNC_RESPONSE') return;
+      if (!packet) return;
+      if (packet.type === 'ERROR') {
+        const errReqId = packet.requestId ?? packet.data?.requestId;
+        if (errReqId == null) {
+          finish(new Error(packet.message || '读取背包实况失败'));
+        }
+        return;
+      }
+      if (packet.type !== 'ROLE_SYNC_RESPONSE') return;
       const data = packet.data;
       if (!packet.success) {
         finish(new Error(packet.message || '读取背包实况失败'));
@@ -1357,7 +1405,11 @@ function requestRoleSnapshot(session, timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS) {
     const onStateChange = ({ connectionState }) => {
       if (connectionState !== 'online') finish(new Error('账号连接已断开'));
     };
-    const timer = setTimeout(() => finish(new Error('读取背包实况超时')), timeoutMs);
+    const timer = setTimeout(() => {
+      const timeoutErr = new Error('读取背包实况超时');
+      timeoutErr.code = 'ROLE_SYNC_TIMEOUT';
+      finish(timeoutErr);
+    }, timeoutMs);
     timer.unref?.();
 
     session.gameClient.on('packet', onPacket);
@@ -1366,6 +1418,26 @@ function requestRoleSnapshot(session, timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS) {
       finish(new Error('发送背包实况查询失败（连接不可用）'));
     }
   });
+}
+
+/**
+ * 发送 ROLE_SYNC 并等待 ROLE_SYNC_RESPONSE，获取服务端权威的角色全量快照（含背包与装备）；
+ * 单次超时且连接仍在线时自动重试一次。
+ *
+ * @param {import('./account-session.mjs').AccountSession} session 目标账号会话
+ * @param {number} [timeoutMs=30000] 单次尝试超时毫秒
+ * @returns {Promise<object>} 快照数据（ROLE_SYNC_RESPONSE.data）
+ */
+async function requestRoleSnapshot(session, timeoutMs = DEFAULT_COMMAND_TIMEOUT_MS) {
+  try {
+    return await requestRoleSnapshotAttempt(session, timeoutMs);
+  } catch (err) {
+    if (err?.code !== 'ROLE_SYNC_TIMEOUT' || !isSessionOnlineWithRole(session)) {
+      throw err;
+    }
+    session.controller?.log?.('读取背包实况响应较慢，正在自动重试…', 'warning');
+    return await requestRoleSnapshotAttempt(session, timeoutMs);
+  }
 }
 
 /**
@@ -1687,6 +1759,7 @@ export async function executeItemTransfer({
   items,
   commandTimeoutMs = DEFAULT_COMMAND_TIMEOUT_MS,
   battleStopTimeoutMs = DEFAULT_BATTLE_STOP_TIMEOUT_MS,
+  busyWaitTimeoutMs = DEFAULT_BUSY_WAIT_TIMEOUT_MS,
 }) {
   // 1. 校验目标接收账号
   if (!mainAccountId || typeof mainAccountId !== 'string' || !mainAccountId.trim()) {
@@ -1883,7 +1956,7 @@ export async function executeItemTransfer({
   try {
     await Promise.all(
       participants.map(async (session) => {
-        await waitControllerNotBusy(session);
+        await waitControllerNotBusy(session, busyWaitTimeoutMs);
         await stopBattleAndWaitIdle(session, battleStopTimeoutMs);
       }),
     );

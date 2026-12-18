@@ -16,9 +16,10 @@ const MAX_HISTORY_RECORDS = 200;
 const MIN_SYNTH_LEVEL = 3;
 const DEFAULT_TARGET_MAX_LEVEL = 6;
 const MAX_SYNTH_TARGET_LEVEL = 9;
-const DEFAULT_COMMAND_TIMEOUT_MS = 10000;
+const DEFAULT_COMMAND_TIMEOUT_MS = 30000;
 const DEFAULT_BATTLE_STOP_TIMEOUT_MS = 2500;
-const DEFAULT_BUSY_WAIT_TIMEOUT_MS = 600;
+const DEFAULT_BUSY_WAIT_TIMEOUT_MS = 2500;
+const READ_QUERY_DRAIN_CAP_MS = 400;
 const DEFAULT_STEP_DELAY_MS = 60;
 const DEFAULT_MAX_STEPS = 200;
 
@@ -387,15 +388,60 @@ export function isSessionOnlineWithRole(session) {
 }
 
 /**
- * 等待 Controller 单步动作结束，避免指令交错。
+ * 判断账号当前是否存在尚未回包的挂机动作或后台并行查询（含 bridge.waiter 与 bridge.queryWaiters）。
  *
  * @param {import('./account-session.mjs').AccountSession} session 账号会话
- * @param {number} [timeoutMs=600] 最大等待毫秒
+ * @returns {boolean} 是否仍有在途挂机请求
+ */
+export function hasPendingAutopilotActivity(session) {
+  if (session?.controller?.busy) return true;
+  const bridge = session?.bridge;
+  if (!bridge) return false;
+  if (typeof bridge.pendingWaiters === 'function') {
+    try {
+      return bridge.pendingWaiters().length > 0;
+    } catch {
+      // 忽略沙箱桥接读取异常，回退属性判定
+    }
+  }
+  if (bridge.waiter) return true;
+  if (bridge.queryWaiters && Number(bridge.queryWaiters.size) > 0) return true;
+  return false;
+}
+
+/**
+ * 判断账号当前是否存在尚未回包的在途写动作（controller.busy 或 bridge.waiter）。
+ *
+ * @param {import('./account-session.mjs').AccountSession} session 账号会话
+ * @returns {boolean} 是否有在途写动作
+ */
+function hasPendingWriteActivity(session) {
+  return Boolean(session?.controller?.busy || session?.bridge?.waiter);
+}
+
+/**
+ * 等待 Controller 在途写动作及瞬时并行查询排空：
+ * 写动作（controller.busy / bridge.waiter）最多等待 timeoutMs（默认 2500ms），
+ * 仅剩后台并行只读查询（bridge.queryWaiters）时最多微等 400ms，兼顾防交错与响应速度。
+ *
+ * @param {import('./account-session.mjs').AccountSession} session 账号会话
+ * @param {number} [timeoutMs=2500] 最大等待毫秒
  * @returns {Promise<void>}
  */
 export async function waitControllerNotBusy(session, timeoutMs = DEFAULT_BUSY_WAIT_TIMEOUT_MS) {
-  const deadline = Date.now() + timeoutMs;
-  while (session.controller?.busy && Date.now() < deadline) {
+  const limit = Math.max(0, Number(timeoutMs) || 0);
+  const startAt = Date.now();
+  const writeDeadline = startAt + limit;
+  const queryDeadline = startAt + Math.min(limit, READ_QUERY_DRAIN_CAP_MS);
+  while (isSessionOnlineWithRole(session)) {
+    const now = Date.now();
+    if (hasPendingWriteActivity(session)) {
+      if (now >= writeDeadline) break;
+    } else if (hasPendingAutopilotActivity(session)) {
+      if (now >= queryDeadline) break;
+    } else {
+      break;
+    }
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
 }
@@ -483,6 +529,13 @@ export function sendGameCommand(
         return;
       }
       if (packet.type === 'ERROR') {
+        const errReqId = packet.requestId ?? packet.data?.requestId;
+        const expectedReqId = payload?.requestId;
+        if (expectedReqId != null) {
+          if (errReqId !== expectedReqId) return;
+        } else if (errReqId != null) {
+          return;
+        }
         settled = true;
         cleanup();
         reject(new Error(packet.message || `${sendType} 返回错误`));
@@ -1121,6 +1174,7 @@ export async function executeSmartGemSynth({
   configOverrides = null,
   commandTimeoutMs = DEFAULT_COMMAND_TIMEOUT_MS,
   battleStopTimeoutMs = DEFAULT_BATTLE_STOP_TIMEOUT_MS,
+  busyWaitTimeoutMs = DEFAULT_BUSY_WAIT_TIMEOUT_MS,
   stepDelayMs = DEFAULT_STEP_DELAY_MS,
   maxSteps = DEFAULT_MAX_STEPS,
 }) {
@@ -1281,7 +1335,7 @@ export async function executeSmartGemSynth({
   };
 
   try {
-    await waitControllerNotBusy(session);
+    await waitControllerNotBusy(session, busyWaitTimeoutMs);
     await stopBattleAndWaitIdle(session, battleStopTimeoutMs);
 
     // 若不在含宝石商人的城镇，自动切城（停战后再复核一次当前位置，兼容停战退组后可能已回城的情况）

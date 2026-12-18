@@ -652,6 +652,7 @@ export class AccountManager extends EventEmitter {
         reserveCopper,
         commandTimeoutMs: this.clientOptions?.yuanbaoCommandTimeoutMs,
         battleStopTimeoutMs: this.clientOptions?.yuanbaoBattleStopTimeoutMs,
+        busyWaitTimeoutMs: this.clientOptions?.yuanbaoBusyWaitTimeoutMs,
       });
       this.emit('accountsChanged', mainAccountId);
       return result;
@@ -707,6 +708,9 @@ export class AccountManager extends EventEmitter {
         battleStopTimeoutMs:
           this.clientOptions?.itemTransferBattleStopTimeoutMs ??
           this.clientOptions?.yuanbaoBattleStopTimeoutMs,
+        busyWaitTimeoutMs:
+          this.clientOptions?.itemTransferBusyWaitTimeoutMs ??
+          this.clientOptions?.yuanbaoBusyWaitTimeoutMs,
       });
       this.emit('accountsChanged', cleanMainId);
       return result;

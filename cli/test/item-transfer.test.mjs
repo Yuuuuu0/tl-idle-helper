@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -9,6 +10,7 @@ import { AccountManager } from '../src/account-manager.mjs';
 import { DEFAULT_SCRIPT_PATH } from '../src/runtime-loader.mjs';
 import { ScriptUpdater } from '../src/script-updater.mjs';
 import { ControlServer } from '../src/server.mjs';
+import { executeItemTransfer } from '../src/item-transfer.mjs';
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tl-cli-test-item-transfer-'));
 
@@ -2308,5 +2310,175 @@ describe('小号未绑定物品通过商会 1 铜币定向交易一键归集全�
       manager.shutdown();
       await gameMock.close();
     }
+  });
+
+  it('回归验证：物品归集 ROLE_SYNC 与小号 inventory 慢响应只读自动重试成功，且服务端 ERROR 回包快速失败', async () => {
+    const createMockSession = ({ id, roleTag, roleId, nickname, money = 10000, bagItems = [] }, onSend) => {
+      const client = new EventEmitter();
+      client.isConnected = true;
+      client.getBattleState = () => ({ stage: 'idle' });
+      const session = {
+        _disposed: false,
+        emit() {},
+        config: { id, label: nickname, roleTag, serverUrl: 'https://tl2.jayczee.top:11212', autopilotEnabled: false },
+        connectionState: 'online',
+        characterStore: {
+          role: { id: roleId, nickname, money, yuanbao: 0 },
+          bagItems,
+          equipments: [],
+          warehouseItems: [],
+        },
+        bridge: { waiter: null, queryWaiters: new Map() },
+        controller: {
+          enabled: false,
+          busy: false,
+          pause() {},
+          async start() {},
+          log() {},
+        },
+        gameClient: client,
+      };
+      client.send = (type, payload) => {
+        onSend(session, type, payload);
+        return true;
+      };
+      return session;
+    };
+
+    let roleSyncAttempts = 0;
+    let altInventoryAttempts = 0;
+    let arrivedInMain = false;
+
+    const mainSession = createMockSession(
+      { id: 'main_it', roleTag: 'main', roleId: 320, nickname: '芷理', money: 1000 },
+      (sess, type, payload) => {
+        const reply = (pkt, delayMs = 0) =>
+          setTimeout(() => sess.gameClient.emit('packet', pkt), delayMs);
+        if (type === 'ROLE_SYNC') {
+          roleSyncAttempts += 1;
+          if (roleSyncAttempts === 1) {
+            // 首次 ROLE_SYNC 模拟超时不回包，触发只读自动重试
+            return;
+          }
+          reply({
+            type: 'ROLE_SYNC_RESPONSE',
+            success: true,
+            data: {
+              role: { id: 320, nickname: '芷理', money: sess.characterStore.role.money },
+              bagItems: arrivedInMain
+                ? [{ id: 9901, itemId: 5007, count: 10, isBound: false, itemTmpl: { id: 5007, name: '棉布碎片' } }]
+                : [],
+              equipments: [],
+            },
+          });
+          return;
+        }
+        if (type !== 'MARKET_COMMAND') return;
+        if (payload.action === 'mine') {
+          const claims = sess._pendingClaim
+            ? [{ id: 'mc1', assets: [{ kind: 'BAG', bag: { itemId: 5007, count: 10 } }] }]
+            : [];
+          reply({
+            type: 'MARKET_RESPONSE',
+            success: true,
+            data: { action: 'mine', requestId: payload.requestId, listings: [], claims, claimTotal: claims.length },
+          });
+        } else if (payload.action === 'buy') {
+          sess.characterStore.role.money -= 1;
+          sess._pendingClaim = true;
+          reply({
+            type: 'MARKET_RESPONSE',
+            success: true,
+            data: {
+              action: 'buy',
+              requestId: payload.requestId,
+              roleInfo: { role: { id: 320, money: sess.characterStore.role.money } },
+            },
+          });
+        } else if (payload.action === 'claim') {
+          sess._pendingClaim = false;
+          arrivedInMain = true;
+          reply({
+            type: 'MARKET_RESPONSE',
+            success: true,
+            data: { action: 'claim', requestId: payload.requestId },
+          });
+        }
+      },
+    );
+
+    const altSession = createMockSession(
+      {
+        id: 'alt_it',
+        roleTag: 'alt',
+        roleId: 763,
+        nickname: '小号甲',
+        bagItems: [{ id: 8001, itemId: 5007, count: 10, isBound: false, itemTmpl: { id: 5007, name: '棉布碎片' } }],
+      },
+      (sess, type, payload) => {
+        if (type !== 'MARKET_COMMAND') return;
+        const reply = (pkt, delayMs = 0) =>
+          setTimeout(() => sess.gameClient.emit('packet', pkt), delayMs);
+        if (payload.action === 'inventory') {
+          altInventoryAttempts += 1;
+          if (altInventoryAttempts === 1) {
+            // 首次小号 inventory 模拟晚高峰慢响应（95ms > 70ms），触发重试并由首包迟到响应命中
+            reply(
+              {
+                type: 'MARKET_RESPONSE',
+                success: true,
+                data: {
+                  action: 'inventory',
+                  requestId: payload.requestId,
+                  assets: [
+                    {
+                      kind: 'BAG',
+                      bag: { id: 8001, itemId: 5007, count: 10, isBound: false },
+                      display: { itemName: '棉布碎片', itemTmpl: { id: 5007, name: '棉布碎片' } },
+                    },
+                  ],
+                },
+              },
+              95,
+            );
+          }
+        } else if (payload.action === 'mine') {
+          reply({
+            type: 'MARKET_RESPONSE',
+            success: true,
+            data: { action: 'mine', requestId: payload.requestId, listings: [], claims: [], claimTotal: 0 },
+          });
+        } else if (payload.action === 'create') {
+          reply({
+            type: 'MARKET_RESPONSE',
+            success: true,
+            data: { action: 'create', requestId: payload.requestId, listingId: 'L200' },
+          });
+        }
+      },
+    );
+
+    const sessions = new Map([
+      ['main_it', mainSession],
+      ['alt_it', altSession],
+    ]);
+    const res = await executeItemTransfer({
+      accountManager: {
+        sessions,
+        requireSession: (id) => sessions.get(id),
+        listSummaries: () => [],
+      },
+      normalizeServerUrl: (u) => u,
+      mainAccountId: 'main_it',
+      items: [{ accountId: 'alt_it', kind: 'BAG', id: '8001', count: 10 }],
+      commandTimeoutMs: 70,
+      busyWaitTimeoutMs: 100,
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(roleSyncAttempts, 3, '归集前首次超时重试 1 次 + 归集后核验 1 次 = 共 3 次 ROLE_SYNC');
+    assert.equal(altInventoryAttempts, 2, '小号首次 inventory 超时后应自动发起重试并接纳迟到首包');
+    assert.equal(res.transferredSlots, 1);
+    assert.equal(res.claimedSlots, 1);
   });
 });

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -12,6 +13,7 @@ import { ControlServer } from '../src/server.mjs';
 import {
   calculateMarketGoldFee,
   calculateMarketYuanbaoFee,
+  executeYuanbaoTransfer,
 } from '../src/yuanbao-transfer.mjs';
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tl-cli-test-yuanbao-'));
@@ -2066,5 +2068,204 @@ describe('小号元宝通过首乌丹定向交易一键归集全链路测试', (
       manager.shutdown();
       await gameMock.close();
     }
+  });
+
+  it('回归验证：排空在途 bridge.waiter、inventory 慢响应只读自动重试兼容首包迟到响应，以及匹配 ERROR 包立即报错', async () => {
+    const createMockSession = ({ id, roleTag, roleId, nickname, yuanbao = 0, bagItems = [] }, onSend) => {
+      const client = new EventEmitter();
+      client.isConnected = true;
+      client.getBattleState = () => ({ stage: 'idle' });
+      const logs = [];
+      const session = {
+        _disposed: false,
+        emit() {},
+        config: { id, label: nickname, roleTag, serverUrl: 'https://tl2.jayczee.top:11212', autopilotEnabled: false },
+        connectionState: 'online',
+        characterStore: {
+          role: { id: roleId, nickname, money: 50000, yuanbao },
+          bagItems,
+          warehouseItems: [],
+        },
+        shopStore: { items: [] },
+        bridge: { waiter: null, queryWaiters: new Map() },
+        controller: {
+          enabled: false,
+          busy: false,
+          pause() {},
+          async start() {},
+          log(msg, level) {
+            logs.push({ msg, level });
+          },
+        },
+        gameClient: client,
+        logs,
+      };
+      client.send = (type, payload) => {
+        onSend(session, type, payload);
+        return true;
+      };
+      return session;
+    };
+
+    // 1. 验证排空 bridge.waiter + inventory 首次超时自动重试且接纳首包迟到回包
+    let firstInventoryReqId = null;
+    let inventoryAttempts = 0;
+    let waiterClearedBeforeInventory = false;
+
+    const mainSession = createMockSession(
+      {
+        id: 'main_slow',
+        roleTag: 'main',
+        roleId: 320,
+        nickname: '芷理',
+        yuanbao: 100,
+        bagItems: [{ id: 9001, itemId: 3001, count: 2, isBound: false }],
+      },
+      (sess, type, payload) => {
+        if (type !== 'MARKET_COMMAND') return;
+        const reply = (pkt, delayMs = 0) =>
+          setTimeout(() => sess.gameClient.emit('packet', pkt), delayMs);
+        if (payload.action === 'inventory') {
+          inventoryAttempts += 1;
+          if (inventoryAttempts === 1) {
+            waiterClearedBeforeInventory = sess.bridge.waiter === null;
+            firstInventoryReqId = payload.requestId;
+            // 故意混入一条无关 requestId 的迟到 ERROR 包，验证不会误拦截
+            reply({ type: 'ERROR', requestId: 'stale-other-req', message: '旧请求超时错误' }, 10);
+            // 在单次 commandTimeoutMs(70ms) 之后的 95ms 返回第一包的迟到响应
+            reply(
+              {
+                type: 'MARKET_RESPONSE',
+                success: true,
+                data: {
+                  action: 'inventory',
+                  requestId: firstInventoryReqId,
+                  assets: [
+                    {
+                      kind: 'BAG',
+                      bag: { id: 9001, itemId: 3001, count: 2, isBound: false },
+                      display: { itemName: '首乌丹' },
+                    },
+                  ],
+                },
+              },
+              95,
+            );
+          }
+          // 第二次重试不立即回包，验证第一包在 95ms 到达时可直接命中 acceptedRequestIds 完成
+        } else if (payload.action === 'mine') {
+          const claims = sess._hasSaleClaim ? [{ id: 'c1', yuanbao: 198, recharge: 198 }] : [];
+          reply({
+            type: 'MARKET_RESPONSE',
+            success: true,
+            data: { action: 'mine', requestId: payload.requestId, listings: [], claims, claimTotal: claims.length },
+          });
+        } else if (payload.action === 'create') {
+          reply({
+            type: 'MARKET_RESPONSE',
+            success: true,
+            data: { action: 'create', requestId: payload.requestId, listingId: 'L100' },
+          });
+        } else if (payload.action === 'claim') {
+          sess._hasSaleClaim = false;
+          sess.characterStore.role.yuanbao += 198;
+          reply({
+            type: 'MARKET_RESPONSE',
+            success: true,
+            data: { action: 'claim', requestId: payload.requestId, yuanbao: 198 },
+          });
+        }
+      },
+    );
+
+    // 模拟大号归集启动瞬间仍有一条在途挂机写请求 bridge.waiter，50ms 后完成
+    mainSession.bridge.waiter = { type: 'SHOP_SELL' };
+    setTimeout(() => {
+      mainSession.bridge.waiter = null;
+    }, 50);
+
+    const altSession = createMockSession(
+      { id: 'alt_slow', roleTag: 'alt', roleId: 763, nickname: '小号1', yuanbao: 200 },
+      (sess, type, payload) => {
+        if (type !== 'MARKET_COMMAND') return;
+        setImmediate(() => {
+          if (payload.action === 'buy') {
+            mainSession._hasSaleClaim = true;
+            sess.characterStore.role.yuanbao = 0;
+          }
+          sess.gameClient.emit('packet', {
+            type: 'MARKET_RESPONSE',
+            success: true,
+            data: { action: payload.action, requestId: payload.requestId, claims: [] },
+          });
+        });
+      },
+    );
+
+    const sessions = new Map([
+      [mainSession.config.id, mainSession],
+      [altSession.config.id, altSession],
+    ]);
+    const fakeManager = {
+      sessions,
+      requireSession: (id) => sessions.get(id),
+      listSummaries: () => [],
+    };
+
+    const okRes = await executeYuanbaoTransfer({
+      accountManager: fakeManager,
+      normalizeServerUrl: (u) => u,
+      mainAccountId: 'main_slow',
+      commandTimeoutMs: 70,
+      busyWaitTimeoutMs: 300,
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(waiterClearedBeforeInventory, true, '应在排空在途 bridge.waiter 后才发送 inventory');
+    assert.equal(inventoryAttempts, 2, '首次 inventory 超时后应自动发起只读重试');
+    assert.equal(okRes.totalGross, 200);
+    assert.equal(okRes.claimedYuanbao, 198);
+    assert.ok(mainSession.logs.some((l) => l.msg.includes('商会查询(inventory)响应较慢')));
+
+    // 2. 验证服务端返回匹配 requestId 的 ERROR 包时立即失败并透传真实错误，不傻等超时
+    const errMainSession = createMockSession(
+      { id: 'main_err', roleTag: 'main', roleId: 321, nickname: '报错号', yuanbao: 100 },
+      (sess, type, payload) => {
+        if (type === 'MARKET_COMMAND') {
+          setImmediate(() => {
+            sess.gameClient.emit('packet', {
+              type: 'ERROR',
+              requestId: payload.requestId,
+              success: false,
+              message: '商会服务繁忙，请稍后再试',
+            });
+          });
+        }
+      },
+    );
+    const errAltSession = createMockSession(
+      { id: 'alt_err', roleTag: 'alt', roleId: 764, nickname: '小号2', yuanbao: 200 },
+      () => {},
+    );
+    const errMap = new Map([
+      ['main_err', errMainSession],
+      ['alt_err', errAltSession],
+    ]);
+    const t0 = Date.now();
+    await assert.rejects(
+      () =>
+        executeYuanbaoTransfer({
+          accountManager: {
+            sessions: errMap,
+            requireSession: (id) => errMap.get(id),
+            listSummaries: () => [],
+          },
+          normalizeServerUrl: (u) => u,
+          mainAccountId: 'main_err',
+          commandTimeoutMs: 5000,
+          busyWaitTimeoutMs: 100,
+        }),
+      /商会服务繁忙，请稍后再试/,
+    );
+    assert.ok(Date.now() - t0 < 1000, '收到匹配 ERROR 包应立即报错，不应阻塞至 5000ms 超时');
   });
 });

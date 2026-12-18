@@ -3,13 +3,14 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import { BUILTIN_GEM_TUPLES, BUILTIN_STANDARD_ITEMS } from './builtin-items.mjs';
+import { hasPendingAutopilotActivity } from './gem-synth.mjs';
 
 const DEFAULT_GAME_SERVER_URL = 'https://tl2.jayczee.top:11212';
 const CHROME_USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const SAVE_DEBOUNCE_MS = 1500;
 const FRONTEND_FETCH_TIMEOUT_MS = 10000;
-const PROTOCOL_QUERY_TIMEOUT_MS = 4000;
+const DEFAULT_PROTOCOL_QUERY_TIMEOUT_MS = 15000;
 
 /** 物品目录标准分类枚举及展示名称 */
 export const ITEM_CATALOG_CATEGORIES = [
@@ -393,11 +394,20 @@ export class ItemCatalog extends EventEmitter {
    * @param {object} [options] 初始化选项
    * @param {string | null} [options.filePath=null] 持久化 JSON 文件路径（为 null 时仅内存模式）
    * @param {typeof fetch} [options.fetchImpl=globalThis.fetch] 可注入的 HTTP fetch 实现（方便测试）
+   * @param {number} [options.protocolQueryTimeoutMs=15000] 在线协议只读扫描单条超时毫秒
    */
-  constructor({ filePath = null, fetchImpl = globalThis.fetch } = {}) {
+  constructor({
+    filePath = null,
+    fetchImpl = globalThis.fetch,
+    protocolQueryTimeoutMs = DEFAULT_PROTOCOL_QUERY_TIMEOUT_MS,
+  } = {}) {
     super();
     this.filePath = filePath ? path.resolve(filePath) : null;
     this.fetchImpl = fetchImpl;
+    this.protocolQueryTimeoutMs = Math.max(
+      100,
+      Number(protocolQueryTimeoutMs) || DEFAULT_PROTOCOL_QUERY_TIMEOUT_MS,
+    );
 
     /** @type {Map<string, object>} 可交易背包道具主存储表（key 为 `id:${id}` 或 `name:${name}`） */
     this._entries = new Map();
@@ -1275,8 +1285,17 @@ export class ItemCatalog extends EventEmitter {
           client.off('packet', onPacket);
         };
         const onPacket = (pkt) => {
-          if (settled || pkt?.type !== responseType) return;
-          if (pkt.data?.requestId === requestId || pkt.requestId === requestId) {
+          if (settled || !pkt) return;
+          const pktReqId = pkt.data?.requestId ?? pkt.requestId;
+          if (pkt.type === 'ERROR') {
+            if (pktReqId === requestId) {
+              cleanup();
+              resolve(null);
+            }
+            return;
+          }
+          if (pkt.type !== responseType) return;
+          if (pktReqId === requestId) {
             cleanup();
             this.ingestFromPacket(pkt, store);
             resolve(pkt);
@@ -1287,7 +1306,7 @@ export class ItemCatalog extends EventEmitter {
             cleanup();
             resolve(null);
           }
-        }, PROTOCOL_QUERY_TIMEOUT_MS);
+        }, this.protocolQueryTimeoutMs);
         timer.unref?.();
         client.on('packet', onPacket);
         if (!client.send(type, { ...payload, requestId })) {
@@ -1320,7 +1339,7 @@ export class ItemCatalog extends EventEmitter {
             cleanup();
             resolve(null);
           }
-        }, PROTOCOL_QUERY_TIMEOUT_MS);
+        }, this.protocolQueryTimeoutMs);
         timer.unref?.();
         client.on('packet', onPacket);
         if (!client.send('GET_POTION_LIST', {})) {
@@ -1403,13 +1422,25 @@ export class ItemCatalog extends EventEmitter {
         }
       }
 
-      // 2. 挑选目标在线会话与游戏服地址
+      // 2. 挑选目标在线会话与游戏服地址（优先避开正在执行归集/合宝石/回收或存在挂机在途请求的大号连接，减轻主号队头阻塞）
+      const isOnlineSession = (s) =>
+        Boolean(s && s.connectionState === 'online' && s.gameClient?.isConnected);
+      const isBatchBusySession = (s) =>
+        Boolean(s?.yuanbaoTransferBusy || s?.itemTransferBusy || s?.gemSynthBusy || s?.recycleBusy);
+      const onlineCandidates = sessionList.filter(
+        (s) => isOnlineSession(s) && !isBatchBusySession(s),
+      );
+      const explicitOnline =
+        accountId &&
+        onlineCandidates.find((s) => s.config?.id === accountId);
       const preferredOnline =
-        (accountId &&
-          sessionList.find(
-            (s) => s.config?.id === accountId && s.connectionState === 'online' && s.gameClient?.isConnected,
-          )) ||
-        sessionList.find((s) => s.connectionState === 'online' && s.gameClient?.isConnected) ||
+        explicitOnline ||
+        onlineCandidates.find(
+          (s) => s.config?.roleTag === 'alt' && !hasPendingAutopilotActivity(s),
+        ) ||
+        onlineCandidates.find((s) => !hasPendingAutopilotActivity(s)) ||
+        onlineCandidates.find((s) => s.config?.roleTag === 'alt') ||
+        onlineCandidates[0] ||
         null;
 
       const resolvedServerUrl =

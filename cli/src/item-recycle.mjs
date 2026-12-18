@@ -49,7 +49,7 @@ export function classifyRecycleItem(name, category = '') {
   return { kind: 'material' };
 }
 
-const DEFAULT_COMMAND_TIMEOUT_MS = 10000;
+const DEFAULT_COMMAND_TIMEOUT_MS = 30000;
 const COMMIT_RETRY_LIMIT = 2;
 const COMMIT_RETRY_DELAY_MS = 1500;
 const PENDING_ERROR_CODES = new Set(['TIMEOUT', 'DISCONNECTED', 'RECYCLE_PENDING']);
@@ -306,6 +306,7 @@ export async function executeItemRecycle({
   template,
   dryRun = false,
   commandTimeoutMs = DEFAULT_COMMAND_TIMEOUT_MS,
+  busyWaitTimeoutMs,
   retryDelayMs = COMMIT_RETRY_DELAY_MS,
 }) {
   const result = {
@@ -332,7 +333,7 @@ export async function executeItemRecycle({
   }
 
   try {
-    await waitControllerNotBusy(session);
+    await waitControllerNotBusy(session, busyWaitTimeoutMs);
     if (originalMapId !== RECYCLE_NPC_MAP_ID) {
       await stopBattleAndWaitIdle(session);
       await sendGameCommand(session, 'ENTER_MAP', { mapId: RECYCLE_NPC_MAP_ID }, 'ENTER_MAP_RESPONSE', commandTimeoutMs);

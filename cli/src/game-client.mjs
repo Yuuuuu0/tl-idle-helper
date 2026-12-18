@@ -1105,14 +1105,18 @@ export class GameClient extends EventEmitter {
   }
 
   /**
-   * 发送结构化协议消息。
+   * 发送结构化协议消息（当 payload 携带 requestId 时同步提升至顶层，与游戏官方前端保持一致）。
    *
    * @param {string} type 消息类型
    * @param {object} [payload={}] 消息负载
    * @returns {boolean} 是否成功写入主通道
    */
   send(type, payload = {}) {
-    return this.sendRaw(JSON.stringify({ type, payload }));
+    const envelope =
+      payload && typeof payload === 'object' && payload.requestId !== undefined
+        ? { type, requestId: payload.requestId, payload }
+        : { type, payload };
+    return this.sendRaw(JSON.stringify(envelope));
   }
 
   /**

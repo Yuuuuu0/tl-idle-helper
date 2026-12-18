@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -623,5 +624,66 @@ describe('商会上架规则扩容（200 条）与无背包盲选/按名称匹�
       await server.close();
       accountManager.shutdown();
     }
+  });
+
+  it('ItemCatalog.sync 自动挑选在线会话时避开忙碌或有在途请求的大号，且匹配 ERROR 回包不阻塞', async () => {
+    const catalog = new ItemCatalog({
+      filePath: path.join(tempRoot, 'catalog-pick-idle.json'),
+      protocolQueryTimeoutMs: 2000,
+    });
+    const makeSession = (id, label, roleTag, extra = {}) => {
+      const client = new EventEmitter();
+      client.isConnected = true;
+      const sent = [];
+      client.send = (type, payload) => {
+        sent.push({ type, payload });
+        setImmediate(() => {
+          if (type === 'MARKET_COMMAND' && payload.category === 'other') {
+            client.emit('packet', {
+              type: 'ERROR',
+              requestId: payload.requestId,
+              message: '分类暂时限流',
+            });
+            return;
+          }
+          client.emit('packet', {
+            type: `${type.replace(/_COMMAND$/, '')}_RESPONSE`,
+            success: true,
+            requestId: payload.requestId,
+            data: { requestId: payload.requestId, items: [] },
+          });
+        });
+        return true;
+      };
+      return {
+        config: { id, label, roleTag, serverUrl: 'https://tl2.jayczee.top:11212' },
+        connectionState: 'online',
+        characterStore: new CharacterStore(new ShopStore()),
+        bridge: { waiter: null, queryWaiters: new Map(), cache: { potions: [{ id: 3001, name: '首乌丹', type: 2 }] } },
+        controller: { busy: false },
+        gameClient: client,
+        sent,
+        ...extra,
+      };
+    };
+
+    const busyMain = makeSession('main1', '大号', 'main', {
+      bridge: {
+        waiter: { type: 'SHOP_SELL' },
+        queryWaiters: new Map([['q1', {}]]),
+        cache: { potions: [{ id: 3001, name: '首乌丹', type: 2 }] },
+      },
+    });
+    const idleAlt = makeSession('alt1', '空闲小号', 'alt');
+
+    const t0 = Date.now();
+    const syncRes = await catalog.sync({
+      sessions: [busyMain, idleAlt],
+      skipFrontend: true,
+    });
+    assert.ok(Date.now() - t0 < 500, '遇到 ERROR 回包应立即结束单条查询而不等待 2000ms 超时');
+    assert.equal(syncRes.summary.onlineAccountLabel, '空闲小号');
+    assert.equal(busyMain.sent.length, 0, '不应向有在途请求的大号连接叠发商会扫描查询');
+    assert.ok(idleAlt.sent.some((s) => s.type === 'MARKET_COMMAND'));
   });
 });
