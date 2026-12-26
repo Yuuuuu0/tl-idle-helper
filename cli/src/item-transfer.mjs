@@ -578,7 +578,7 @@ function buildRoleSummary(role) {
     nickname: role.nickname || '',
     level: Number(role.level) || 0,
     sect: Number(role.sect) || 0,
-    money: Number(role.money) || 0,
+    money: Number(role.money ?? role.moneyCopper ?? 0) || 0,
     yuanbao: Number(role.yuanbao) || 0,
   };
 }
@@ -684,6 +684,33 @@ function collectProtectedEquipIds(session) {
   }
 
   return protectedIds;
+}
+
+/**
+ * 提取背包/装备/商会资产实例的精确字符串 ID（优先读取 64 位字符串 exactId，避免大整数精度丢失）。
+ *
+ * @param {object | null | undefined} obj 外层实体或商会资产对象
+ * @param {object | null | undefined} [nested=null] 嵌套实体对象（如 asset.bag / asset.equip）
+ * @returns {string} 字符串实例 ID（缺失时返回空串）
+ */
+function resolveTransferEntityId(obj, nested = null) {
+  for (const candidate of [obj?.exactId, nested?.exactId, obj?.id, nested?.id]) {
+    if (candidate !== undefined && candidate !== null) {
+      const str = String(candidate).trim();
+      if (str !== '') return str;
+    }
+  }
+  return '';
+}
+
+/**
+ * 读取角色铜币余额（兼容 money 与新版 tlbb-v2 moneyCopper 字段）。
+ *
+ * @param {object | null | undefined} role 角色对象
+ * @returns {number} 非负整数铜币余额
+ */
+function getRoleCopperBalance(role) {
+  return Math.max(0, Math.floor(Number(role?.money ?? role?.moneyCopper ?? 0) || 0));
 }
 
 /**
@@ -794,7 +821,8 @@ function buildSourceAccountPreview(session) {
   // 1. 扫描背包普通物品（BAG）
   const bagItems = Array.isArray(store.bagItems) ? store.bagItems : [];
   for (const bag of bagItems) {
-    if (!bag || bag.id == null) continue;
+    const bagId = resolveTransferEntityId(bag);
+    if (!bag || !bagId) continue;
     const count = Math.floor(Number(bag.count) || 0);
     if (count <= 0) continue;
     if (bag.isBound) {
@@ -844,10 +872,10 @@ function buildSourceAccountPreview(session) {
     }
 
     items.push({
-      uid: `${accountId}:BAG:${String(bag.id)}`,
+      uid: `${accountId}:BAG:${bagId}`,
       accountId,
       kind: 'BAG',
-      id: String(bag.id),
+      id: bagId,
       itemId,
       name,
       shortName: tierMeta.shortName,
@@ -879,7 +907,8 @@ function buildSourceAccountPreview(session) {
   const equipments = Array.isArray(store.equipments) ? store.equipments : [];
   for (const eq of equipments) {
     if (!eq || eq.isEquipped) continue;
-    if (eq.id == null) continue;
+    const eqId = resolveTransferEntityId(eq);
+    if (!eqId) continue;
     if (eq.isBound) {
       boundFilteredCount += 1;
       continue;
@@ -919,7 +948,10 @@ function buildSourceAccountPreview(session) {
       defaultChecked = false;
       disabledReason = '装备已加锁';
       lockedSlotCount += 1;
-    } else if (protectedEquipIds.has(String(eq.id))) {
+    } else if (
+      protectedEquipIds.has(eqId) ||
+      (eq.id != null && protectedEquipIds.has(String(eq.id)))
+    ) {
       tradable = false;
       defaultChecked = false;
       disabledReason = '配装方案保留';
@@ -927,10 +959,10 @@ function buildSourceAccountPreview(session) {
     }
 
     items.push({
-      uid: `${accountId}:EQUIP:${String(eq.id)}`,
+      uid: `${accountId}:EQUIP:${eqId}`,
       accountId,
       kind: 'EQUIP',
-      id: String(eq.id),
+      id: eqId,
       itemId,
       name,
       shortName: equipMeta.shortName,
@@ -1281,7 +1313,7 @@ function sendMarketCommandAttempt(session, outgoing, acceptedRequestIds, timeout
       }
       settled = true;
       cleanup();
-      if (!packet.success) {
+      if (packet.success === false) {
         reject(new Error(packet.message || `商会指令(${outgoing.action})执行失败`));
       } else {
         resolve(packet);
@@ -1367,7 +1399,7 @@ function requestRoleSnapshotAttempt(session, timeoutMs) {
   if (!isSessionOnlineWithRole(session)) {
     return Promise.reject(new Error('账号未在线，无法读取背包实况'));
   }
-  const roleId = Number(session.characterStore.role.id);
+  const roleIdStr = String(session.characterStore.role.id);
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -1393,13 +1425,18 @@ function requestRoleSnapshotAttempt(session, timeoutMs) {
         return;
       }
       if (packet.type !== 'ROLE_SYNC_RESPONSE') return;
-      const data = packet.data;
-      if (!packet.success) {
+      const rawData = packet.data;
+      const snap = rawData?.roleInfo?.role ? rawData.roleInfo : rawData;
+      if (packet.success === false) {
         finish(new Error(packet.message || '读取背包实况失败'));
-      } else if (Number(data?.role?.id) !== roleId || !Array.isArray(data?.bagItems)) {
+      } else if (
+        snap?.role?.id == null ||
+        String(snap.role.id) !== roleIdStr ||
+        !Array.isArray(snap?.bagItems)
+      ) {
         finish(new Error('背包实况快照不完整'));
       } else {
-        finish(null, data);
+        finish(null, snap);
       }
     };
     const onStateChange = ({ connectionState }) => {
@@ -1541,12 +1578,15 @@ function indexInventoryAssets(inventoryData) {
 
   for (const asset of assets) {
     if (!asset || typeof asset !== 'object') continue;
-    if (asset.kind === 'BAG' && asset.bag?.id != null) {
-      bagAssetsById.set(String(asset.bag.id), asset);
+    if (asset.kind === 'BAG') {
+      const bagId = resolveTransferEntityId(asset, asset.bag);
+      if (bagId) {
+        bagAssetsById.set(bagId, asset);
+      }
     } else if (asset.kind === 'EQUIP') {
-      const eqId = asset.equip?.id ?? asset.equipment?.id ?? asset.id;
-      if (eqId != null) {
-        equipAssetsById.set(String(eqId), asset);
+      const eqId = resolveTransferEntityId(asset, asset.equip || asset.equipment);
+      if (eqId) {
+        equipAssetsById.set(eqId, asset);
       }
     }
   }
@@ -1603,7 +1643,8 @@ function validateLiveTransferItem(
   const storeEquips = Array.isArray(altSession.characterStore?.equipments)
     ? altSession.characterStore.equipments
     : [];
-  const storeEquip = storeEquips.find((eq) => eq && String(eq.id) === reqItem.id) || null;
+  const storeEquip =
+    storeEquips.find((eq) => eq && resolveTransferEntityId(eq) === reqItem.id) || null;
 
   if (!asset) {
     if (equipAssetsById.size > 0 || !storeEquip) {
@@ -1621,7 +1662,11 @@ function validateLiveTransferItem(
   if (Boolean(storeEquip?.isLocked || eqData?.isLocked)) {
     return { ok: false, reason: '装备已加锁' };
   }
-  if (protectedEquipIds.has(reqItem.id)) {
+  if (
+    protectedEquipIds.has(reqItem.id) ||
+    (storeEquip?.id != null && protectedEquipIds.has(String(storeEquip.id))) ||
+    (eqData?.id != null && protectedEquipIds.has(String(eqData.id)))
+  ) {
     return { ok: false, reason: '配装方案保留' };
   }
 
@@ -1688,8 +1733,11 @@ function findCreatedItemListingId(listings, knownListingIds, { targetId, kind, i
     Array.isArray(item.assets) &&
     item.assets.some((asset) => {
       if (asset?.kind !== kind) return false;
-      const assetId = kind === 'BAG' ? asset.bag?.id : (asset.equip?.id ?? asset.equipment?.id ?? asset.id);
-      if (assetId != null && String(assetId) === String(id)) return true;
+      const assetId =
+        kind === 'BAG'
+          ? resolveTransferEntityId(asset, asset.bag)
+          : resolveTransferEntityId(asset, asset.equip || asset.equipment);
+      if (assetId && assetId === String(id)) return true;
       const assetTmplId =
         kind === 'BAG'
           ? Number(asset.bag?.itemId ?? asset.display?.itemTmpl?.id ?? 0)
@@ -1836,7 +1884,7 @@ export async function executeItemTransfer({
   }
 
   // 3. 校验大号铜币（每格物品定向交易至少需要 1 铜币）
-  let remainingCopper = Math.floor(Number(mainSession.characterStore.role?.money) || 0);
+  let remainingCopper = getRoleCopperBalance(mainSession.characterStore.role);
   if (remainingCopper < 1) {
     throw createHttpError(400, '接收账号铜币不足（每格物品定向交易需 1 铜币）');
   }
@@ -2014,7 +2062,7 @@ export async function executeItemTransfer({
       }
     }
     const mainRoleId = Number(mainSession.characterStore.role.id);
-    remainingCopper = Math.floor(Number(mainSession.characterStore.role?.money) || 0);
+    remainingCopper = getRoleCopperBalance(mainSession.characterStore.role);
 
     // 7. 逐个来源账号、逐格执行「1 铜币定向上架 -> 大号定向购买」
     for (const altSession of executableAlts) {
@@ -2389,8 +2437,10 @@ export async function executeItemTransfer({
         }
 
         // 7c. 购买成功，同步本地铜币跟踪与成交计数
-        if (buyRes?.data?.roleInfo?.role?.money != null) {
-          remainingCopper = Math.floor(Number(buyRes.data.roleInfo.role.money) || 0);
+        const roleAfterBuy = buyRes?.data?.roleInfo?.role ?? buyRes?.data?.role;
+        const moneyAfterBuy = roleAfterBuy?.money ?? roleAfterBuy?.moneyCopper;
+        if (moneyAfterBuy != null) {
+          remainingCopper = Math.max(0, Math.floor(Number(moneyAfterBuy) || 0));
         } else {
           remainingCopper = Math.max(0, remainingCopper - 1);
         }

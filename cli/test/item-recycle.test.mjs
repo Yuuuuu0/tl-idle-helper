@@ -202,6 +202,70 @@ describe('executeItemRecycle', () => {
     const result = await executeItemRecycle({ session, template });
     assert.equal(result.status, 'skipped');
   });
+
+  it('兼容 tlbb-v2：省略 success、无 success 的 ERROR 判失败、顶层 role 直连同步与空 roleInfo 回退 ROLE_SYNC', async () => {
+    let syncedSnapshots = [];
+    // 1) 省略 success 且 commit 返回顶层 role -> 成功且不发 ROLE_SYNC
+    const sess1 = createFakeSession(
+      (_type, payload, _ok) => {
+        const emit = (pkt) => setImmediate(() => sess1.gameClient.emit('packet', pkt));
+        if (payload.action === 'list') {
+          emit({ type: 'RECYCLE_RESPONSE', requestId: payload.requestId, data: { panel: { rows: [row('bagA', 'item4000', 2)] } } });
+        } else if (payload.action === 'preview') {
+          emit({
+            type: 'RECYCLE_RESPONSE',
+            requestId: payload.requestId,
+            data: { quote: { lines: [{ key: 'bagA', count: 2, received: 20 }], receipt: { token: 'tk_v2', gift: 20 } } },
+          });
+        } else if (payload.action === 'commit') {
+          emit({
+            type: 'RECYCLE_RESPONSE',
+            requestId: payload.requestId,
+            data: { receipt: { gift: 20 }, role: { id: 1, mapId: RECYCLE_NPC_MAP_ID } },
+          });
+        }
+      },
+      { mapId: RECYCLE_NPC_MAP_ID, autopilot: false },
+    );
+    sess1.characterStore.setCharacterData = (snap) => syncedSnapshots.push(snap);
+    const res1 = await executeItemRecycle({ session: sess1, template });
+    assert.equal(res1.status, 'done');
+    assert.equal(syncedSnapshots.length, 1);
+    assert.equal(sess1.sent.some((s) => s.type === 'ROLE_SYNC'), false);
+
+    // 2) commitData 返回空 roleInfo:{} 时必须回退触发 ROLE_SYNC
+    const sess2 = createFakeSession(
+      (_type, payload, ok) => {
+        if (payload.action === 'list') ok({ panel: { rows: [row('bagA', 'item4000', 2)] } });
+        else if (payload.action === 'preview') {
+          ok({ quote: { lines: [{ key: 'bagA', count: 2, received: 20 }], receipt: { token: 'tk2', gift: 20 } } });
+        } else if (payload.action === 'commit') {
+          ok({ receipt: { gift: 20 }, roleInfo: {} });
+        }
+      },
+      { mapId: RECYCLE_NPC_MAP_ID, autopilot: false },
+    );
+    const res2 = await executeItemRecycle({ session: sess2, template });
+    assert.equal(res2.status, 'done');
+    assert.equal(sess2.sent.some((s) => s.type === 'ROLE_SYNC'), true);
+
+    // 3) ERROR 回包未显式设置 success:false 时仍必须判为失败
+    const sess3 = createFakeSession(
+      (_type, payload) => {
+        setImmediate(() =>
+          sess3.gameClient.emit('packet', {
+            type: 'ERROR',
+            requestId: payload.requestId,
+            message: '不在洛阳回收NPC处',
+          }),
+        );
+      },
+      { mapId: RECYCLE_NPC_MAP_ID, autopilot: false },
+    );
+    const res3 = await executeItemRecycle({ session: sess3, template });
+    assert.equal(res3.status, 'failed');
+    assert.equal(res3.message, '不在洛阳回收NPC处');
+  });
 });
 
 describe('RecycleService', () => {

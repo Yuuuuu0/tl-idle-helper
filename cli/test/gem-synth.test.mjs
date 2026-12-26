@@ -6,6 +6,7 @@ import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { WebSocketServer } from 'ws';
 import { AccountManager } from '../src/account-manager.mjs';
+import { CharacterStore } from '../src/character-store.mjs';
 import {
   HIGH_SYNTH_CHARM_ID,
   LOW_SYNTH_CHARM_ID,
@@ -759,6 +760,488 @@ describe('背包高阶宝石一键最优合成：端到端协议与 REST API 测
       await control.close();
       manager.shutdown();
       await mock.close();
+    }
+  });
+
+  it('兼容 tlbb-v2：64 位 exactId 精度保留、懒加载地图/商城自动补符、SHOP_BUY roleInfo 回包与幽灵背包自愈不污染失败统计', async () => {
+    const exactGemId1 = '9007199254740993';
+    const exactGemId2 = '9007199254740995';
+    const exactCharmId = '9007199254740997';
+    const ghostGemId = '9007199254740999';
+
+    // 纯函数校验：64 位 exactId 不得被 Number() 舍入为 9007199254740992
+    const exactCandidate = selectNextSynthCandidate({
+      bagItems: [
+        { id: 9007199254740992, exactId: exactGemId1, itemId: 4052, count: 1, isBound: 0, itemTmpl: GEM_TEMPLATES.get(4052) },
+        { id: 9007199254740996, exactId: exactGemId2, itemId: 4052, count: 1, isBound: 0, itemTmpl: GEM_TEMPLATES.get(4052) },
+      ],
+      config: normalizeGemSynthConfig({ enabledFamilies: ['红晶石'], avoidMixBound: true }, 9),
+    });
+    assert.deepEqual(exactCandidate.gemBagItemIds, [exactGemId1, exactGemId2]);
+
+    // 懒加载地图校验：苏州(5)/大理(6) 在 npcs:[] 未加载详情时不得误判为宝石工坊主城
+    const lazyTownSession = {
+      config: { id: 'acc_lazy_town', label: '懒加载地图号' },
+      connectionState: 'online',
+      _disposed: false,
+      gameClient: { isConnected: true },
+      characterStore: {
+        role: { id: 1, nickname: '测试', sect: 9, level: 65, mapId: 5, yuanbao: 1000, money: 1000 },
+        bagItems: [],
+        gemInfos: GEM_TEMPLATES,
+        maps: [
+          { id: 5, name: '苏州', mapType: 1, reqLevel: 1, npcs: [] },
+          { id: 6, name: '大理', mapType: 1, reqLevel: 1, npcs: [] },
+          { id: 4, name: '洛阳', mapType: 1, reqLevel: 1, npcs: [] },
+        ],
+      },
+      shopStore: { items: [] },
+      getGemSynthConfig: () => null,
+    };
+    assert.equal(buildGemSynthPreview(lazyTownSession).inGemTown, false);
+
+    // 启动 tlbb-v2 协议风格 Mock 服务端：初始位于苏州(5)且 npcs:[]、shopItems:[]，通过 GET_DISPLAY_DATA 懒加载商城
+    let roleMapId = 5;
+    let roleYuanbao = 1000;
+    const realBag = [
+      { id: 9007199254740992, exactId: exactGemId1, itemId: 4052, count: 1, isBound: 0, itemTmpl: GEM_TEMPLATES.get(4052) },
+      { id: 9007199254740996, exactId: exactGemId2, itemId: 4052, count: 1, isBound: 0, itemTmpl: GEM_TEMPLATES.get(4052) },
+    ];
+    const events = [];
+    const activeSockets = new Set();
+
+    const lazyMaps = [
+      { id: 5, name: '苏州', mapType: 1, reqLevel: 1, npcs: [] },
+      { id: 4, name: '洛阳', mapType: 1, reqLevel: 1, npcs: [] },
+    ];
+    const lazyShopItems = [
+      { id: 8001, itemId: LOW_SYNTH_CHARM_ID, name: '低级宝石合成符', price: 180, currencyType: 2, type: 3 },
+    ];
+    const buildV2RoleInfo = (bagList = realBag) => ({
+      role: {
+        id: '1001',
+        nickname: '新版测试号',
+        level: 65,
+        sect: '9',
+        mapId: roleMapId,
+        money: 500000,
+        yuanbao: roleYuanbao,
+        currentExp: 10000,
+        combatPower: 50000,
+        settings: '{}',
+      },
+      viewVersion: 10,
+      bagItems: structuredClone(bagList),
+      equipments: [],
+      maps: lazyMaps,
+      shopItems: [],
+      gemInfo: Array.from(GEM_TEMPLATES.values()).filter((g) => g.gemLevel > 0),
+    });
+
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200);
+      res.end('ok');
+    });
+    const wss = new WebSocketServer({ server, path: '/ws' });
+    wss.on('connection', (ws, req) => {
+      activeSockets.add(ws);
+      ws.on('close', () => activeSockets.delete(ws));
+      const url = new URL(req.url || '/ws', 'http://127.0.0.1');
+      if (url.searchParams.get('lane')) return;
+
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString());
+        const type = msg.type;
+        const data = msg.payload || {};
+        events.push({ type, data });
+
+        if (type === 'LOGIN') {
+          ws.send(JSON.stringify({
+            type: 'LOGIN_RESPONSE',
+            success: true,
+            data: { username: 'v2_user', sessionToken: 'tok_v2', status: 'HAS_ROLE' },
+          }));
+          return;
+        }
+        if (type === 'ENTER_GAME') {
+          // 初始快照里故意混入一组已被存仓的幽灵 3 级红晶石（模拟旧缓存失步）
+          ws.send(JSON.stringify({
+            type: 'ENTER_GAME_RESPONSE',
+            success: true,
+            data: buildV2RoleInfo([
+              { id: 9007199254740998, exactId: ghostGemId, itemId: 4052, count: 2, isBound: 1, itemTmpl: GEM_TEMPLATES.get(4052) },
+              ...realBag,
+            ]),
+          }));
+          return;
+        }
+        if (type === 'ROLE_SYNC') {
+          ws.send(JSON.stringify({
+            type: 'ROLE_SYNC_RESPONSE',
+            success: true,
+            data: buildV2RoleInfo(realBag),
+          }));
+          return;
+        }
+        if (type === 'ENTER_MAP') {
+          roleMapId = Number(data.mapId);
+          ws.send(JSON.stringify({
+            type: 'ENTER_MAP_RESPONSE',
+            success: true,
+            data: lazyMaps.find((m) => m.id === roleMapId) || { id: roleMapId, mapType: 1 },
+          }));
+          return;
+        }
+        if (type === 'GET_DISPLAY_DATA' && data.scope === 'shop') {
+          ws.send(JSON.stringify({
+            type: 'GET_DISPLAY_DATA_RESPONSE',
+            requestId: msg.requestId || data.requestId,
+            success: true,
+            data: {
+              scope: 'shop',
+              requestId: msg.requestId || data.requestId,
+              shopItems: lazyShopItems,
+              page: 0,
+              total: 1,
+            },
+          }));
+          return;
+        }
+        if (type === 'SHOP_BUY') {
+          roleYuanbao -= 180;
+          const existingCharm = realBag.find((b) => b.exactId === exactCharmId);
+          if (existingCharm) {
+            existingCharm.count += 1;
+          } else {
+            realBag.push({
+              id: 9007199254740996,
+              exactId: exactCharmId,
+              itemId: LOW_SYNTH_CHARM_ID,
+              count: 1,
+              isBound: 0,
+              itemTmpl: GEM_TEMPLATES.get(LOW_SYNTH_CHARM_ID),
+            });
+          }
+          // tlbb-v2 新格式：返回嵌套 roleInfo 而非顶层 role
+          ws.send(JSON.stringify({
+            type: 'SHOP_BUY_RESPONSE',
+            success: true,
+            data: { roleInfo: buildV2RoleInfo(realBag) },
+          }));
+          return;
+        }
+        if (type === 'GEM_SYNTH') {
+          if (roleMapId !== 4) {
+            ws.send(JSON.stringify({ type: 'ERROR', success: false, message: '请前往洛阳宝石工坊' }));
+            return;
+          }
+          const gemIds = data.gemBagItemIds || [];
+          if (gemIds.includes(ghostGemId)) {
+            // 幽灵背包物品在服务端不存在，返回 ERROR（无材料消耗）
+            ws.send(JSON.stringify({ type: 'ERROR', success: false, message: '背包中不存在该宝石' }));
+            return;
+          }
+          assert.deepEqual(gemIds, [exactGemId1, exactGemId2]);
+          assert.equal(data.charmBagItemId, exactCharmId);
+          realBag.length = 0;
+          realBag.push({
+            id: 9007199254741001,
+            exactId: '9007199254741001',
+            itemId: 4076,
+            count: 1,
+            isBound: 0,
+            itemTmpl: GEM_TEMPLATES.get(4076),
+          });
+          ws.send(JSON.stringify({
+            type: 'GEM_SYNTH_RESPONSE',
+            success: true,
+            message: '宝石合成成功！',
+            data: { roleInfo: buildV2RoleInfo(realBag) },
+          }));
+        }
+      });
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const dataDir = path.join(tempRoot, 'e2e-v2-compat');
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: {
+        reconnectBaseMs: 50,
+        reconnectMaxMs: 120,
+        heartbeatIntervalMs: 0,
+        watchdogIntervalMs: 0,
+        autoResumeSettleMs: 30,
+      },
+    });
+
+    try {
+      const created = manager.createAccount({
+        label: 'v2兼容测试号',
+        roleTag: 'main',
+        serverUrl: baseUrl,
+        authType: 'password',
+        username: 'v2_user',
+        password: 'pwd',
+      });
+      const session = manager.requireSession(created.id);
+      session.connect();
+      await waitFor(() => session.connectionState === 'online' && session.characterStore.role != null, 4000, 'v2上线');
+
+      const res = await manager.executeGemSynth(created.id, {
+        enabledFamilies: ['红晶石'],
+        targetMaxLevel: 6,
+        level3Strategy: 'optimal_2',
+        autoBuyCharm: true,
+        avoidMixBound: true,
+      });
+
+      // 验证：
+      // 1) 从苏州(5)自动切到洛阳(4)，结束后切回苏州(5)
+      assert.equal(res.switchedTown, true);
+      assert.equal(res.restoredMap, true);
+      assert.equal(roleMapId, 5);
+      // 2) 首次命中幽灵宝石报错后通过 ROLE_SYNC 自愈，不计入 failCount，随后真实 64 位 exactId 宝石合成成功！
+      assert.equal(res.totalAttempts, 1);
+      assert.equal(res.successCount, 1);
+      assert.equal(res.failCount, 0);
+      assert.equal(res.producedGemsByName['红晶石(4级)'], 1);
+      assert.equal(res.preview.history.overall.totalAttempts, 1);
+      assert.equal(res.preview.history.overall.totalFails, 0);
+      // 3) 商城懒加载 GET_DISPLAY_DATA(scope=shop) 被按需触发，且回包携带空 shopItems:[] 后未清空 shopStore
+      assert.equal(events.some((e) => e.type === 'GET_DISPLAY_DATA' && e.data?.scope === 'shop'), true);
+      assert.equal(res.preview.charms.low.shopOffer?.price, 180);
+    } finally {
+      manager.shutdown();
+      for (const s of activeSockets) {
+        try {
+          s.terminate();
+        } catch {
+          // ignore
+        }
+      }
+      await new Promise((resolve) => wss.close(() => server.close(() => resolve())));
+    }
+  });
+
+  it('真实 CharacterStore 虚拟 npc_yanwu 不干扰洛阳判定、shop-index 跨分类懒加载连续买符、省略 success 及非白名单拒绝防空打循环', async () => {
+    // 1. 真实 CharacterStore.setMaps 会为洛阳(4)注入虚拟 npc_yanwu，验证未加载真实详情时洛阳仍识别为 inGemTown=true，苏州为 false
+    const realStore = new CharacterStore();
+    realStore.setCharacterData({
+      role: { id: '2001', nickname: '洛阳号', level: 65, sect: '9', mapId: 4, moneyCopper: '880000' },
+      maps: [
+        { id: 5, name: '苏州', mapType: 1, reqLevel: 1, npcs: [] },
+        { id: 4, name: '洛阳', mapType: 1, reqLevel: 1, npcs: [] },
+      ],
+      bagItems: [],
+    });
+    assert.equal(realStore.role.money, 880000);
+    const luoyangFakeSess = {
+      config: { id: 'acc_luoyang_real', label: '洛阳真实Store' },
+      connectionState: 'online',
+      _disposed: false,
+      gameClient: { isConnected: true },
+      characterStore: realStore,
+      shopStore: realStore.shopStore,
+      getGemSynthConfig: () => null,
+    };
+    assert.equal(buildGemSynthPreview(luoyangFakeSess).inGemTown, true);
+    realStore.role.mapId = 5;
+    assert.equal(buildGemSynthPreview(luoyangFakeSess).inGemTown, false);
+
+    // 2. 启动模拟服务端：
+    // - 珍宝分类无合成符，需经 shop-index 找到「元宝商城 -> 宝石斋」并忽略混入的 warehouse GET_DISPLAY_DATA_RESPONSE
+    // - 连续合成 2 次（每次买 1 张符，SHOP_BUY_RESPONSE 带空 shopItems:[] 且省略顶层 success）
+    // - 第 3 次返回非白名单前置拒绝（如「角色存档已更新，请重新登录后重试」且无 roleInfo），验证立即中止不触发 200 次空打循环
+    let roleYuanbao = 2000;
+    let shopQueryCount = 0;
+    let gemSynthCalls = 0;
+    const bag = [
+      { id: 501, itemId: 4052, count: 6, isBound: 0, itemTmpl: GEM_TEMPLATES.get(4052) },
+    ];
+    const activeSockets = new Set();
+    const buildSnap = () => ({
+      role: { id: '2002', nickname: '连续买符号', level: 65, sect: '9', mapId: 4, moneyCopper: '500000', yuanbao: roleYuanbao },
+      viewVersion: 20 + gemSynthCalls + shopQueryCount,
+      bagItems: structuredClone(bag),
+      equipments: [],
+      maps: [{ id: 4, name: '洛阳', mapType: 1, reqLevel: 1, npcs: [] }],
+      shopItems: [],
+      gemInfo: Array.from(GEM_TEMPLATES.values()).filter((g) => g.gemLevel > 0),
+    });
+
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200);
+      res.end('ok');
+    });
+    const wss = new WebSocketServer({ server, path: '/ws' });
+    wss.on('connection', (ws, req) => {
+      activeSockets.add(ws);
+      ws.on('close', () => activeSockets.delete(ws));
+      const url = new URL(req.url || '/ws', 'http://127.0.0.1');
+      if (url.searchParams.get('lane')) return;
+
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString());
+        const type = msg.type;
+        const data = msg.payload || {};
+
+        if (type === 'LOGIN') {
+          // 省略 success 字段（默认 true）
+          ws.send(JSON.stringify({
+            type: 'LOGIN_RESPONSE',
+            data: { username: 'multi_user', sessionToken: 'tok_m', status: 'HAS_ROLE' },
+          }));
+          return;
+        }
+        if (type === 'ENTER_GAME' || type === 'ROLE_SYNC') {
+          ws.send(JSON.stringify({
+            type: type === 'ENTER_GAME' ? 'ENTER_GAME_RESPONSE' : 'ROLE_SYNC_RESPONSE',
+            data: buildSnap(),
+          }));
+          return;
+        }
+        if (type === 'GET_DISPLAY_DATA') {
+          // 先混入一条无关 scope=warehouse 的在途响应，测试 requestId/scope 过滤
+          ws.send(JSON.stringify({
+            type: 'GET_DISPLAY_DATA_RESPONSE',
+            requestId: 'unrelated-warehouse-req',
+            data: { scope: 'warehouse', requestId: 'unrelated-warehouse-req', warehouse: { items: [], equips: [] } },
+          }));
+          if (data.scope === 'shop' && data.category2 === '珍宝') {
+            shopQueryCount += 1;
+            ws.send(JSON.stringify({
+              type: 'GET_DISPLAY_DATA_RESPONSE',
+              requestId: msg.requestId || data.requestId,
+              data: { scope: 'shop', requestId: msg.requestId || data.requestId, shopItems: [], page: 0, total: 0 },
+            }));
+            return;
+          }
+          if (data.scope === 'shop-index') {
+            ws.send(JSON.stringify({
+              type: 'GET_DISPLAY_DATA_RESPONSE',
+              requestId: msg.requestId || data.requestId,
+              data: {
+                scope: 'shop-index',
+                requestId: msg.requestId || data.requestId,
+                categories: [{ category1: '元宝商城', category2: '宝石斋' }],
+              },
+            }));
+            return;
+          }
+          if (data.scope === 'shop' && data.category2 === '宝石斋') {
+            shopQueryCount += 1;
+            ws.send(JSON.stringify({
+              type: 'GET_DISPLAY_DATA_RESPONSE',
+              requestId: msg.requestId || data.requestId,
+              data: {
+                scope: 'shop',
+                requestId: msg.requestId || data.requestId,
+                shopItems: [{ id: 8011, itemId: LOW_SYNTH_CHARM_ID, name: '低级宝石合成符', price: 180, currencyType: 2 }],
+                page: 0,
+                total: 1,
+              },
+            }));
+            return;
+          }
+        }
+        if (type === 'SHOP_BUY') {
+          roleYuanbao -= 180;
+          bag.push({
+            id: 600 + gemSynthCalls,
+            itemId: LOW_SYNTH_CHARM_ID,
+            count: 1,
+            isBound: 0,
+            itemTmpl: GEM_TEMPLATES.get(LOW_SYNTH_CHARM_ID),
+          });
+          // 省略 success 且携带空 shopItems:[]
+          ws.send(JSON.stringify({
+            type: 'SHOP_BUY_RESPONSE',
+            data: { roleInfo: buildSnap() },
+          }));
+          return;
+        }
+        if (type === 'GEM_SYNTH') {
+          gemSynthCalls += 1;
+          if (gemSynthCalls <= 2) {
+            bag[0].count -= 2;
+            const charmIdx = bag.findIndex((b) => b.itemId === LOW_SYNTH_CHARM_ID);
+            if (charmIdx >= 0) bag.splice(charmIdx, 1);
+            // 省略 success（tlbb-v2 默认 true）
+            ws.send(JSON.stringify({
+              type: 'GEM_SYNTH_RESPONSE',
+              message: '宝石合成成功！',
+              data: { roleInfo: buildSnap() },
+            }));
+          } else {
+            // 第 3 次模拟非白名单前置拒绝（未扣材料、无 roleInfo）
+            ws.send(JSON.stringify({
+              type: 'GEM_SYNTH_RESPONSE',
+              success: false,
+              message: '角色存档已更新，请重新登录后重试',
+            }));
+          }
+        }
+      });
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const dataDir = path.join(tempRoot, 'e2e-v2-edge');
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: {
+        reconnectBaseMs: 50,
+        reconnectMaxMs: 120,
+        heartbeatIntervalMs: 0,
+        watchdogIntervalMs: 0,
+        autoResumeSettleMs: 30,
+      },
+    });
+
+    try {
+      const created = manager.createAccount({
+        label: 'v2边界测试号',
+        roleTag: 'main',
+        serverUrl: baseUrl,
+        authType: 'password',
+        username: 'multi_user',
+        password: 'pwd',
+      });
+      const session = manager.requireSession(created.id);
+      session.connect();
+      await waitFor(() => session.connectionState === 'online' && session.characterStore.role != null, 4000, '上线');
+
+      const res = await manager.executeGemSynth(created.id, {
+        enabledFamilies: ['红晶石'],
+        targetMaxLevel: 6,
+        level3Strategy: 'optimal_2',
+        autoBuyCharm: true,
+        avoidMixBound: true,
+      });
+
+      // 身处洛阳(4)无需切图；前 2 次省略 success 均记为成功，第 2/3 次买符未重复请求商店（shopQueryCount === 2：珍宝 1 次 + 宝石斋 1 次）
+      assert.equal(res.switchedTown, false);
+      assert.equal(shopQueryCount, 2);
+      // 第 3 次非白名单拒绝立即中止（gemSynthCalls === 3 而非 200），且不污染 failCount 与历史统计
+      assert.equal(gemSynthCalls, 3);
+      assert.equal(res.totalAttempts, 2);
+      assert.equal(res.successCount, 2);
+      assert.equal(res.failCount, 0);
+      assert.equal(res.preview.history.overall.totalAttempts, 2);
+      assert.equal(res.preview.history.overall.totalFails, 0);
+      assert.ok(res.stopReason.includes('角色存档已更新'));
+    } finally {
+      manager.shutdown();
+      for (const s of activeSockets) {
+        try {
+          s.terminate();
+        } catch {
+          // ignore
+        }
+      }
+      await new Promise((resolve) => wss.close(() => server.close(() => resolve())));
     }
   });
 });

@@ -1103,4 +1103,140 @@ describe('AccountSession 端到端协议与无头托管全链路测试', () => {
       await mock.close();
     }
   });
+
+  it('兼容新版 tlbb-v2 增量协议：WAREHOUSE_DEPOSIT_RESPONSE delta、COMBAT_REWARD rewardDelta、GET_DISPLAY_DATA 与 ACCOUNT_REVOKED', async () => {
+    const mock = await createMockGameServer();
+    const session = new AccountSession({
+      config: {
+        id: 'acc_v2_deltas',
+        label: 'v2增量协议测试',
+        roleTag: 'main',
+        serverUrl: mock.serverUrl,
+        authType: 'password',
+        username: 'delta_hero',
+        password: 'pw',
+        yieldAutoResumeMinutes: 0,
+      },
+      accountDir: path.join(tempRoot, 'acc_v2_deltas'),
+      clientOptions: { reconnectBaseMs: 80, reconnectMaxMs: 150 },
+    });
+
+    try {
+      session.connect();
+      await waitFor(() => session.connectionState === 'online', 4000, 'v2增量测试号上线');
+
+      const initialBagCount = session.characterStore.bagItems.length;
+      assert.ok(initialBagCount >= 1);
+      const targetBagItem = session.characterStore.bagItems[0];
+      const baseVer = session.characterStore.viewVersion;
+
+      // 1. 推送新版 WAREHOUSE_DEPOSIT_RESPONSE 增量包（无顶层 role，仅 items delta）
+      mock.getMainSocket().send(
+        JSON.stringify({
+          type: 'WAREHOUSE_DEPOSIT_RESPONSE',
+          success: true,
+          data: {
+            roleId: String(session.characterStore.role.id),
+            baseVersion: baseVer,
+            viewVersion: baseVer + 1,
+            items: {
+              bagId: String(targetBagItem.id),
+              bag: null,
+              warehouseId: '99100',
+              warehouse: {
+                id: 99100,
+                itemId: targetBagItem.itemId,
+                count: targetBagItem.count,
+                itemTmpl: targetBagItem.itemTmpl,
+              },
+            },
+          },
+        }),
+      );
+
+      await waitFor(
+        () =>
+          session.characterStore.viewVersion === baseVer + 1 &&
+          !session.characterStore.bagItems.some((i) => i.id === targetBagItem.id) &&
+          session.characterStore.warehouseItems.some((i) => i.id === 99100),
+        3000,
+        'WAREHOUSE_DEPOSIT_RESPONSE 增量包实时移除背包条目并写入仓库',
+      );
+
+      // 2. 推送新版 COMBAT_REWARD 增量包（仅 rewardDelta，无 roleInfo），验证角色经验/铜币/掉落与脚本 Stats 同步更新
+      const prevExp = Number(session.characterStore.role.currentExp) || 0;
+      mock.getMainSocket().send(
+        JSON.stringify({
+          type: 'COMBAT_REWARD',
+          success: true,
+          data: {
+            kills: 2,
+            experience: 5000,
+            drops: [{ itemType: 3, count: 1200, name: '金币' }],
+            rewardDelta: {
+              roleId: session.characterStore.role.id,
+              baseVersion: baseVer + 1,
+              viewVersion: baseVer + 2,
+              currentExp: prevExp + 5000,
+              moneyCopper: '95000',
+              bagItems: [
+                {
+                  id: 77123,
+                  itemId: 5007,
+                  count: 6,
+                  itemTmpl: { id: 5007, name: '棉布碎片', type: 3 },
+                },
+              ],
+            },
+          },
+        }),
+      );
+
+      await waitFor(
+        () =>
+          session.characterStore.viewVersion === baseVer + 2 &&
+          session.characterStore.role.currentExp === prevExp + 5000 &&
+          session.characterStore.role.money === 95000 &&
+          session.characterStore.bagItems.some((i) => i.id === 77123 && i.count === 6),
+        3000,
+        'COMBAT_REWARD rewardDelta 实时同步经验、铜币与新增掉落',
+      );
+
+      // 3. 推送 GET_DISPLAY_DATA_RESPONSE，验证合并装备模板与仓库快照
+      mock.getMainSocket().send(
+        JSON.stringify({
+          type: 'GET_DISPLAY_DATA_RESPONSE',
+          success: true,
+          data: {
+            scope: 'smithy',
+            allEquipTemplates: [{ id: 880001, name: '新版本神兵', slotType: 1, reqLevel: 65 }],
+            equipSets: [{ id: 7701, name: '新版本套装', equipTmplIds: [880001] }],
+          },
+        }),
+      );
+      await waitFor(
+        () => session.characterStore.allEquipTemplates.has(880001),
+        3000,
+        'GET_DISPLAY_DATA_RESPONSE 合并新版本装备模板',
+      );
+
+      // 4. 推送 ACCOUNT_REVOKED 协议包，验证立即进入 yielded 让位态、同步通知 Bridge close 清理 sessionReady 而不反顶重连
+      assert.equal(session.bridge.sessionReady, true);
+      mock.getMainSocket().send(
+        JSON.stringify({
+          type: 'ACCOUNT_REVOKED',
+          success: false,
+          message: '登录已失效',
+        }),
+      );
+      await waitFor(
+        () => session.connectionState === 'yielded' && session.bridge.sessionReady === false,
+        3000,
+        'ACCOUNT_REVOKED 触发自动让位并清理 Bridge 在线会话态',
+      );
+    } finally {
+      session.dispose();
+      await mock.close();
+    }
+  });
 });

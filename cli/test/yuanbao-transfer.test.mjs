@@ -2267,5 +2267,127 @@ describe('小号元宝通过首乌丹定向交易一键归集全链路测试', (
       /商会服务繁忙，请稍后再试/,
     );
     assert.ok(Date.now() - t0 < 1000, '收到匹配 ERROR 包应立即报错，不应阻塞至 5000ms 超时');
+
+    // 3. 验证 tlbb-v2 适配：64 位 exactId（含空串回退）、moneyCopper 余额、仓库/商店懒加载补齐首乌丹与省略 success
+    const exactWhId = '9007199254740993';
+    const exactBagId = '9007199254740995';
+    let whQueried = false;
+    let shopQueried = false;
+    let withdrawnIds = [];
+    let createdAssetIds = [];
+
+    const v2Main = createMockSession(
+      { id: 'main_v2', roleTag: 'main', roleId: 320, nickname: '主号', yuanbao: 0, bagItems: [] },
+      (sess, type, payload) => {
+        const reply = (pkt) => setImmediate(() => sess.gameClient.emit('packet', pkt));
+        if (type === 'GET_DISPLAY_DATA') {
+          if (payload.scope === 'warehouse') {
+            whQueried = true;
+            sess.characterStore.warehouseItems = [
+              { id: 9007199254740992, exactId: exactWhId, itemId: 6, count: 1, isBound: 0, itemTmpl: { id: 6, name: '首乌丹' } },
+            ];
+            reply({ type: 'GET_DISPLAY_DATA_RESPONSE', requestId: payload.requestId, data: { scope: 'warehouse', requestId: payload.requestId } });
+          } else if (payload.scope === 'shop-index') {
+            reply({
+              type: 'GET_DISPLAY_DATA_RESPONSE',
+              requestId: payload.requestId,
+              data: { scope: 'shop-index', requestId: payload.requestId, categories: [{ category1: '江湖杂货', category2: '药铺' }] },
+            });
+          } else if (payload.scope === 'shop') {
+            shopQueried = true;
+            sess.shopStore = { items: [{ id: 3001, name: '首乌丹', price: 250, currencyType: 1 }] };
+            reply({
+              type: 'GET_DISPLAY_DATA_RESPONSE',
+              requestId: payload.requestId,
+              data: { scope: 'shop', requestId: payload.requestId, shopItems: sess.shopStore.items, page: 0, total: 1 },
+            });
+          }
+          return;
+        }
+        if (type === 'WAREHOUSE_WITHDRAW') {
+          withdrawnIds.push(payload.warehouseItemId);
+          reply({ type: 'WAREHOUSE_WITHDRAW_RESPONSE', data: {} });
+          return;
+        }
+        if (type === 'SHOP_BUY') {
+          reply({ type: 'SHOP_BUY_RESPONSE', data: {} });
+          return;
+        }
+        if (type === 'MARKET_COMMAND') {
+          if (payload.action === 'inventory') {
+            const assets = shopQueried
+              ? [
+                  {
+                    kind: 'BAG',
+                    exactId: '',
+                    bag: { id: 9007199254740994, exactId: exactBagId, itemId: 6, count: 2, isBound: 0 },
+                    display: { itemName: '首乌丹' },
+                  },
+                ]
+              : [];
+            reply({ type: 'MARKET_RESPONSE', data: { action: 'inventory', requestId: payload.requestId, assets } });
+          } else if (payload.action === 'mine') {
+            const claims = sess._claimPending ? [{ id: 'c_gold', gold: 950 }] : [];
+            reply({ type: 'MARKET_RESPONSE', data: { action: 'mine', requestId: payload.requestId, listings: [], claims, claimTotal: claims.length } });
+          } else if (payload.action === 'create') {
+            createdAssetIds.push(payload.assets[0].id);
+            reply({ type: 'MARKET_RESPONSE', data: { action: 'create', requestId: payload.requestId, listingId: `L_${createdAssetIds.length}` } });
+          } else if (payload.action === 'claim') {
+            sess._claimPending = false;
+            reply({ type: 'MARKET_RESPONSE', data: { action: 'claim', requestId: payload.requestId, gold: 950 } });
+          }
+        }
+      },
+    );
+    delete v2Main.characterStore.role.money;
+    v2Main.characterStore.role.moneyCopper = '10000';
+    v2Main.shopStore = { items: [] };
+
+    const makeGoldAlt = (id, roleId, copper) => {
+      const alt = createMockSession({ id, roleTag: 'alt', roleId, nickname: id, yuanbao: 0 }, (sess, type, payload) => {
+        if (type !== 'MARKET_COMMAND') return;
+        setImmediate(() => {
+          if (payload.action === 'buy') {
+            v2Main._claimPending = true;
+            sess.characterStore.role.moneyCopper = '0';
+          }
+          sess.gameClient.emit('packet', {
+            type: 'MARKET_RESPONSE',
+            data: { action: payload.action, requestId: payload.requestId, claims: [] },
+          });
+        });
+      });
+      delete alt.characterStore.role.money;
+      alt.characterStore.role.moneyCopper = String(copper);
+      return alt;
+    };
+    const v2Alt1 = makeGoldAlt('alt_g1', 801, 600);
+    const v2Alt2 = makeGoldAlt('alt_g2', 802, 400);
+    const v2Map = new Map([
+      ['main_v2', v2Main],
+      ['alt_g1', v2Alt1],
+      ['alt_g2', v2Alt2],
+    ]);
+
+    const v2Res = await executeYuanbaoTransfer({
+      accountManager: {
+        sessions: v2Map,
+        requireSession: (id) => v2Map.get(id),
+        listSummaries: () => [],
+      },
+      normalizeServerUrl: (u) => u,
+      mainAccountId: 'main_v2',
+      currency: 'gold',
+      commandTimeoutMs: 500,
+      busyWaitTimeoutMs: 50,
+    });
+    assert.equal(v2Res.ok, true);
+    assert.equal(whQueried, true);
+    assert.equal(shopQueried, true);
+    assert.deepEqual(withdrawnIds, [exactWhId]);
+    assert.deepEqual(createdAssetIds, [exactBagId, exactBagId]);
+    assert.equal(v2Res.autoSupply.withdrawnFromWarehouse, 1);
+    assert.equal(v2Res.autoSupply.boughtFromShop, 1);
+    assert.equal(v2Res.totalGross, 1000);
   });
 });

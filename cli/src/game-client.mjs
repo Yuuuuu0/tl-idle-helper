@@ -470,7 +470,7 @@ export class GameClient extends EventEmitter {
       return;
     }
 
-    if (packet.type === 'ENTER_GAME_RESPONSE' && packet.success && packet.data?.role?.id != null) {
+    if (packet.type === 'ENTER_GAME_RESPONSE' && packet.success !== false && packet.data?.role?.id != null) {
       this.localRoleId = String(packet.data.role.id);
     }
 
@@ -606,6 +606,14 @@ export class GameClient extends EventEmitter {
    */
   _deliver(packet) {
     let delivered = packet;
+    if (delivered && typeof delivered === 'object' && delivered.success === undefined) {
+      const isFailureType =
+        delivered.type === 'ERROR' ||
+        delivered.type === 'LOGIN_FAILED' ||
+        delivered.type === 'COMBAT_ERROR' ||
+        delivered.type === 'ACCOUNT_REVOKED';
+      delivered = { ...delivered, success: !isFailureType };
+    }
 
     // 秦皇地宫组队模式：提取本角色对应的 player / pet 视图
     if (delivered.type === 'COMBAT_STATE' && delivered.data?.partyMembers?.length) {
@@ -623,31 +631,79 @@ export class GameClient extends EventEmitter {
       };
     }
 
-    const ver = delivered.data?.roleInfo?.viewVersion ?? delivered.data?.viewVersion;
-    if (delivered.success && typeof ver === 'number') {
-      this.receivedRoleVersion = Math.max(this.receivedRoleVersion, ver);
+    const snapshotVer = delivered.data?.roleInfo?.viewVersion ?? delivered.data?.viewVersion;
+    if (delivered.success !== false && typeof snapshotVer === 'number') {
+      this.receivedRoleVersion = Math.max(this.receivedRoleVersion, snapshotVer);
     }
 
-    this._applyProtocolSideEffects(delivered);
+    const effectResult = this._applyProtocolSideEffects(delivered) || {};
 
-    if (this.socketAdapter) {
+    // 仅当新版服务端 COMBAT_REWARD 的 rewardDelta 实际通过版本校验并应用后，才更新版本号并向桥接层注入轻量 roleInfo
+    if (effectResult.rewardApplied && this.characterStore.role) {
+      this.receivedRoleVersion = Math.max(
+        this.receivedRoleVersion,
+        this.characterStore.viewVersion,
+      );
+      delivered = {
+        ...delivered,
+        data: {
+          ...delivered.data,
+          roleInfo: {
+            role: { ...this.characterStore.role },
+            viewVersion: this.characterStore.viewVersion,
+          },
+        },
+      };
+    }
+
+    if (!effectResult.suppressAdapterMessage && this.socketAdapter) {
       this.socketAdapter._dispatch('message', { data: JSON.stringify(delivered) });
     }
     this.emit('packet', delivered);
   }
 
   /**
+   * 从协议回包 data 中提取顶层或嵌套 `roleInfo` 的自身角色快照并同步至 CharacterStore。
+   *
+   * @param {unknown} data 协议包 data 字段
+   * @param {{ allowTopLevelRole?: boolean }} [options] 提取选项（活动/账号/珍兽类响应仅读取嵌套 roleInfo）
+   * @returns {boolean} 是否成功匹配并应用了自身角色快照
+   */
+  _syncCharacterSnapshotFromData(data, { allowTopLevelRole = true } = {}) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+    const store = this.characterStore;
+    const snapshot = data.roleInfo?.role
+      ? data.roleInfo
+      : allowTopLevelRole && data.role
+        ? data
+        : null;
+    if (!snapshot?.role) return false;
+    if (
+      store.role?.id != null &&
+      snapshot.role.id != null &&
+      String(snapshot.role.id) !== String(store.role.id)
+    ) {
+      return false;
+    }
+    store.setCharacterData(snapshot);
+    return true;
+  }
+
+  /**
    * 执行各类服务端推送对 CharacterStore 与登录/战斗生命周期的同步副作用。
    *
    * @param {object} packet 已标准化的协议包
+   * @returns {{ rewardApplied?: boolean, suppressAdapterMessage?: boolean } | void} 副作用控制标记
    */
   _applyProtocolSideEffects(packet) {
     const { type, success, data, message } = packet;
+    const ok = success !== false;
     const store = this.characterStore;
 
     switch (type) {
-      case 'LOGIN_RESPONSE': {
-        if (!success) {
+      case 'LOGIN_RESPONSE':
+      case 'RECONNECT_RESPONSE': {
+        if (!ok) {
           this._handleLoginRejection(message || '登录认证失败');
           return;
         }
@@ -659,7 +715,7 @@ export class GameClient extends EventEmitter {
           this._handleAuthFailure('该账号尚未创建角色');
           return;
         }
-        this.send('ENTER_GAME', {});
+        this.send('ENTER_GAME', type === 'RECONNECT_RESPONSE' ? { isReconnect: true } : {});
         return;
       }
 
@@ -668,8 +724,30 @@ export class GameClient extends EventEmitter {
         return;
       }
 
+      case 'ACCOUNT_REVOKED': {
+        this._clearTimers();
+        this._manualMode = 'yielded';
+        const msg = '检测到账号在其他位置登录或会话已变更，已自动让位暂停';
+        this._closeChannels();
+        const ws = this.ws;
+        const adapter = this.socketAdapter;
+        this.ws = null;
+        this.battleState = this._createEmptyBattleState();
+        if (ws) {
+          try {
+            ws.close(1000, 'account_revoked');
+          } catch {
+            // 忽略关闭异常
+          }
+        }
+        adapter?._dispatch('close', { code: 4001, reason: msg });
+        this._setState('yielded', msg);
+        this.emit('revoked', { code: 4001, reason: msg });
+        return { suppressAdapterMessage: true };
+      }
+
       case 'ENTER_GAME_RESPONSE': {
-        if (success && data?.role?.id != null) {
+        if (ok && data?.role?.id != null) {
           this._clearHandshakeTimer();
           this._reconnectAttempts = 0;
           this.localRoleId = String(data.role.id);
@@ -684,36 +762,92 @@ export class GameClient extends EventEmitter {
       }
 
       case 'GET_ARTIFACT_SKILLS_RESPONSE': {
-        if (success && data) {
+        if (ok && data) {
           store.setArtifactSkillConfigs(data);
           this.emit('staticUpdated');
         }
         return;
       }
 
+      case 'GET_DISPLAY_DATA_RESPONSE': {
+        if (ok && data && typeof data === 'object') {
+          const prevEquipCount = store.allEquipTemplates.size;
+          const prevSetCount = store.equipSets.length;
+          const prevArtifactCount = store.artifactSkillConfigs.size;
+          const prevShopCount = store.shopStore.items.length;
+          let shopMerged = false;
+          let mapMerged = false;
+
+          store.mergeDisplayData(data);
+          if (data.scope === 'map' && data.map && typeof data.map === 'object') {
+            const existingMap = store.maps.find((m) => Number(m.id) === Number(data.map.id));
+            store.mergeMaps([
+              {
+                ...(existingMap || {}),
+                ...data.map,
+                detailLoaded: data.map.detailLoaded ?? true,
+              },
+            ]);
+            mapMerged = true;
+          }
+          if (data.scope === 'warehouse' && data.warehouse && typeof data.warehouse === 'object') {
+            store.setWarehouseData(data.warehouse);
+          }
+          if (
+            data.scope === 'shop' &&
+            Array.isArray(data.shopItems) &&
+            data.shopItems.length > 0
+          ) {
+            const mergedById = new Map();
+            for (const item of store.shopStore.items) {
+              if (item && item.id != null) mergedById.set(String(item.id), item);
+            }
+            for (const item of data.shopItems) {
+              if (item && item.id != null) mergedById.set(String(item.id), item);
+            }
+            store.shopStore.setShopItems([...mergedById.values()]);
+            shopMerged = true;
+          }
+          if (
+            mapMerged ||
+            shopMerged ||
+            store.allEquipTemplates.size !== prevEquipCount ||
+            store.equipSets.length !== prevSetCount ||
+            store.artifactSkillConfigs.size !== prevArtifactCount ||
+            store.shopStore.items.length !== prevShopCount
+          ) {
+            this.emit('staticUpdated');
+          }
+        }
+        return;
+      }
+
+      case 'GET_SHOP_LIST_RESPONSE': {
+        const list = Array.isArray(data) ? data : Array.isArray(data?.shopItems) ? data.shopItems : null;
+        if (ok && list && list.length > 0) {
+          store.shopStore.setShopItems(list);
+          this.emit('staticUpdated');
+        }
+        return;
+      }
+
       case 'COMBAT_POWER_UPDATE': {
-        if (success && data && store.role && Number(data.roleId) === Number(store.role.id)) {
+        if (ok && data && store.role && String(data.roleId) === String(store.role.id)) {
           store.updateCombatPower(data.combatPower);
         }
         return;
       }
 
-      case 'INVENTORY_UPDATED': {
-        if (success && data?.role && store.role && Number(data.role.id) === Number(store.role.id)) {
-          store.setCharacterData(data);
-        }
-        return;
-      }
-
+      case 'INVENTORY_UPDATED':
       case 'ROLE_SYNC_RESPONSE': {
-        if (success && data) {
-          store.setCharacterData(data);
+        if (ok && data) {
+          this._syncCharacterSnapshotFromData(data);
         }
         return;
       }
 
       case 'ENTER_MAP_RESPONSE': {
-        if (success && data) {
+        if (ok && data) {
           store.mergeMaps([data]);
           if (store.role) store.role.mapId = data.id;
         }
@@ -721,75 +855,131 @@ export class GameClient extends EventEmitter {
       }
 
       case 'SHOP_SELL_RESPONSE': {
-        if (success && data) {
+        if (ok && data) {
           if (data.removedEquipment) {
             if (!store.applySale(data)) {
               this.send('ROLE_SYNC', {});
             }
-          } else if (data.role) {
-            store.setCharacterData(data);
+          } else {
+            this._syncCharacterSnapshotFromData(data);
           }
         }
         return;
       }
 
-      case 'GEM_WORKSHOP_RESPONSE':
-      case 'GEM_TRANSFER_RESPONSE': {
-        if (data) store.setCharacterData(data);
-        return;
-      }
-
-      case 'MARKET_RESPONSE': {
-        if (
-          success &&
-          data?.roleInfo?.role &&
-          (!store.role || Number(data.roleInfo.role.id) === Number(store.role.id))
-        ) {
-          store.setCharacterData(data.roleInfo);
-        }
-        return;
-      }
-
       case 'EQUIP_ITEM_RESPONSE': {
-        if (success && data) {
+        if (ok && data) {
           if (Array.isArray(data)) store.updateEquipments(data);
-          else if (data.role) store.setCharacterData(data);
+          else this._syncCharacterSnapshotFromData(data);
         }
         return;
       }
 
       case 'COMBAT_REWARD': {
-        if (success && data?.roleInfo) {
-          store.setCharacterData(data.roleInfo);
+        if (ok && data) {
+          if (data.roleInfo?.role) {
+            this._syncCharacterSnapshotFromData(data, { allowTopLevelRole: false });
+          } else if (data.rewardDelta) {
+            const outcome = store.applyRewardDelta(data.rewardDelta);
+            if (outcome === 'resync') {
+              this.send('ROLE_SYNC', {});
+            } else if (outcome === 'applied') {
+              return { rewardApplied: true };
+            }
+          }
         }
         return;
       }
 
       case 'USE_ITEM_RESPONSE': {
-        if (!success) {
+        if (!ok) {
           store.clearPotionRequests();
-        } else if (data?.roleInfo) {
-          store.setCharacterData(data.roleInfo);
+        } else {
+          this._syncCharacterSnapshotFromData(data);
         }
         return;
       }
 
-      case 'GEM_SYNTH_RESPONSE': {
-        if (data?.role) {
-          store.setCharacterData(data);
-        } else if (data?.roleInfo) {
-          store.setCharacterData(data.roleInfo);
+      case 'WAREHOUSE_DEPOSIT_RESPONSE':
+      case 'WAREHOUSE_WITHDRAW_RESPONSE': {
+        if (ok && data) {
+          if (!this._syncCharacterSnapshotFromData(data)) {
+            const outcome = store.applyWarehouseDelta(data);
+            if (outcome === 'resync') {
+              this.send('ROLE_SYNC', {});
+            }
+          }
         }
+        return;
+      }
+
+      case 'GEM_SYNTH_RESPONSE':
+      case 'GEM_WORKSHOP_RESPONSE':
+      case 'GEM_TRANSFER_RESPONSE':
+      case 'GEM_INLAY_RESPONSE':
+      case 'GEM_DRILL_RESPONSE':
+      case 'GEM_REMOVE_RESPONSE':
+      case 'GEM_POLISH_RESPONSE':
+      case 'SMITHY_ENHANCE_RESPONSE':
+      case 'SMITHY_ENHANCE_BATCH_RESPONSE':
+      case 'SMITHY_INSCRIBE_RESPONSE':
+      case 'SMITHY_REFORGE_RESPONSE':
+      case 'SMITHY_APPRAISAL_RESPONSE':
+      case 'SMITHY_SMELT_START_RESPONSE':
+      case 'SMITHY_SMELT_INVEST_RESPONSE':
+      case 'SMITHY_SMELT_COMPLETE_RESPONSE':
+      case 'SMITHY_REPAIR_ARTIFACT_RESPONSE':
+      case 'SMITHY_FORGE_RESPONSE':
+      case 'CRAFT_EQUIP_RESPONSE':
+      case 'SYNTHESIZE_COTTON_RESPONSE':
+      case 'RECYCLE_RESPONSE':
+      case 'YUCI_EXCHANGE_RESPONSE':
+      case 'YANHOU_EXCHANGE_RESPONSE':
+      case 'YANHOU_REROLL_RESPONSE':
+      case 'YANHOU_BLOOD_JADE_RESPONSE':
+      case 'QINWU_RESPONSE':
+      case 'BTC_EXCHANGE_RESPONSE':
+      case 'FASHION_RESPONSE':
+      case 'MATERIAL_FAIR_RESPONSE':
+      case 'ONLINE_LOTTERY_RESPONSE':
+      case 'ONLINE_LOTTERY_STATE':
+      case 'ZL_CLAIM_TOKEN_RESPONSE':
+      case 'ZL_ENTER_RESPONSE':
+      case 'CAMP_ENTER_RESPONSE':
+      case 'BEAR_ENTER_RESPONSE':
+      case 'WUSHUANG_CLAIM_RESPONSE':
+      case 'ARENA_RESPONSE':
+      case 'UPGRADE_SKILL_RESPONSE':
+      case 'LEVEL_UP_RESPONSE': {
+        this._syncCharacterSnapshotFromData(data);
         return;
       }
 
       case 'SHOP_BUY_RESPONSE':
       case 'ARTIFACT_ADVANCE_RESPONSE':
-      case 'WAREHOUSE_DEPOSIT_RESPONSE':
-      case 'WAREHOUSE_WITHDRAW_RESPONSE':
-      case 'SET_EQUIPMENT_LOCK_RESPONSE': {
-        if (success && data?.role) {
-          store.setCharacterData(data);
+      case 'SET_EQUIPMENT_LOCK_RESPONSE':
+      case 'MOUNT_RESPONSE': {
+        if (ok) {
+          this._syncCharacterSnapshotFromData(data);
+        }
+        return;
+      }
+
+      case 'EXTRACTION_RESPONSE':
+      case 'MARKET_RESPONSE':
+      case 'PET_RESPONSE':
+      case 'QINHUANG_RESPONSE':
+      case 'RINGS_RESPONSE':
+      case 'TRIAL_RESPONSE':
+      case 'XIAOXIAO_RESPONSE':
+      case 'XIAOXIAO_STATE':
+      case 'NPC_CHAT_RESPONSE':
+      case 'SUBACCOUNT_RESPONSE':
+      case 'CREDIT_RECHARGE_RESPONSE':
+      case 'CREDIT_WITHDRAW_RESPONSE':
+      case 'CREDIT_REDEEM_RESPONSE': {
+        if (ok) {
+          this._syncCharacterSnapshotFromData(data, { allowTopLevelRole: false });
         }
         return;
       }

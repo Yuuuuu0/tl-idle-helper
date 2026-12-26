@@ -362,4 +362,186 @@ describe('character-store.mjs 精确属性公式与仓库行为', () => {
     assert.equal(store.autoPotionSettings.hp.threshold, 75);
     assert.equal(store.autoPotionSettings.mp.threshold, 40);
   });
+
+  it('兼容新版 tlbb-v2 协议：applyRewardDelta、applyWarehouseDelta、exactId 出售与重铸/秦武/灵装属性', () => {
+    const store = new CharacterStore();
+    store.setCharacterData({
+      viewVersion: 20,
+      role: { id: 320, nickname: '芷理', level: 60, currentExp: 1000, money: 5000, moneyCopper: 5000 },
+      levelTmpls: [{ level: 60, hp: 1000, extAtk: 100 }],
+      bagItems: [
+        { id: 1, exactId: '90071992547409931', itemId: 4051, count: 2, itemTmpl: { id: 4051, name: '蓝晶石(3级)', type: 3 } },
+      ],
+      equipments: [
+        {
+          id: 10,
+          exactId: '90071992547409999',
+          tmplId: 661001,
+          isEquipped: true,
+          enhanceLevel: 2,
+          inscribed: true,
+          reforge: { key: 'iceAtk', value: 45 },
+          qinwu: { affixes: [{ key: 'extAtk', value: 80 }] },
+          spirit: { lines: [{ key: 'hp', value: 300 }] },
+          equipTmpl: { id: 661001, slotType: 2, reqLevel: 60, baseStats: { hp: 500 } },
+        },
+        {
+          id: 11,
+          exactId: '90071992547410005',
+          tmplId: 20001,
+          isEquipped: false,
+          equipTmpl: { id: 20001, slotType: 3, reqLevel: 30, baseStats: {} },
+        },
+      ],
+      warehouse: { items: [], equips: [] },
+    });
+
+    // 1. 验证重铸(+10%基础+词条) + 强化2(+20%) + 刻铭(+10%) + 秦武词条 + 灵装词条：
+    //    base hp = round(500 * (1 + 0.2 + 0.1 + 0.1)) = 700; total hp = 1000 + 700 + 300 = 2000
+    const attrs = store.finalAttributes;
+    assert.equal(attrs.hp, 2000);
+    assert.equal(attrs.extAtk, 180);
+    assert.equal(attrs.iceAtk, 45);
+
+    // 2. 验证 applyWarehouseDelta 存入全部堆叠（bag: null, warehouse: 新增条目）
+    assert.equal(
+      store.applyWarehouseDelta({
+        roleId: '320',
+        baseVersion: 20,
+        viewVersion: 21,
+        items: {
+          bagId: '90071992547409931',
+          bag: null,
+          warehouseId: '88001',
+          warehouse: {
+            id: 88001,
+            exactId: '88001',
+            itemId: 4051,
+            count: 2,
+            itemTmpl: { id: 4051, name: '蓝晶石(3级)', type: 3 },
+          },
+        },
+      }),
+      'applied',
+    );
+    assert.equal(store.viewVersion, 21);
+    assert.equal(store.bagItems.length, 0);
+    assert.equal(store.warehouseItems.length, 1);
+    assert.equal(store.warehouseItems[0].count, 2);
+
+    // baseVersion 失步或缺失时返回 resync，跨角色返回 ignore
+    assert.equal(
+      store.applyWarehouseDelta({
+        roleId: '320',
+        baseVersion: 19,
+        viewVersion: 22,
+        items: { bagId: '1', bag: null, warehouseId: '88001', warehouse: null },
+      }),
+      'resync',
+    );
+    assert.equal(
+      store.applyWarehouseDelta({
+        roleId: '999',
+        baseVersion: 21,
+        viewVersion: 22,
+        items: { bagId: '1', bag: null, warehouseId: '88001', warehouse: null },
+      }),
+      'ignore',
+    );
+
+    // 3. 验证 applyRewardDelta 增量更新经验、铜币、新增掉落背包物品与装备
+    assert.equal(
+      store.applyRewardDelta({
+        roleId: 320,
+        baseVersion: 21,
+        viewVersion: 22,
+        currentExp: 1850,
+        moneyCopper: '6200',
+        bagItems: [
+          { id: 2, exactId: '90071992547410088', itemId: 5007, count: 3, itemTmpl: { id: 5007, name: '棉布碎片', type: 3 } },
+        ],
+      }),
+      'applied',
+    );
+    assert.equal(store.viewVersion, 22);
+    assert.equal(store.role.currentExp, 1850);
+    assert.equal(store.role.money, 6200);
+    assert.equal(store.bagItems.length, 1);
+    assert.equal(store.bagItems[0].itemId, 5007);
+
+    // baseVersion 不一致返回 resync，且在 ROLE_SYNC 到达前的后续纯经验 rewardDelta 不会越过失步版本推进 viewVersion
+    assert.equal(
+      store.applyRewardDelta({
+        roleId: 320,
+        baseVersion: 20,
+        viewVersion: 24,
+        currentExp: 2000,
+        moneyCopper: '7000',
+      }),
+      'resync',
+    );
+    assert.equal(store.viewVersion, 22);
+    assert.equal(
+      store.applyRewardDelta({
+        roleId: 320,
+        viewVersion: 25,
+        currentExp: 2100,
+      }),
+      'resync',
+    );
+    assert.equal(store.viewVersion, 22, '失步期间纯经验奖励不得提前抬高 viewVersion 吞掉在途 ROLE_SYNC');
+
+    // ROLE_SYNC（字符串 role.id + 局部快照）抵达后恢复同步，且不误清空静态表/现有背包装备
+    store.setCharacterData({
+      viewVersion: 25,
+      role: { id: '320', nickname: '芷理', level: 60, currentExp: 2100, money: 7000, moneyCopper: 7000 },
+    });
+    assert.equal(store.viewVersion, 25);
+    assert.equal(store.rewardSyncPending, false);
+    assert.equal(store.levelTmpls.size, 1, '字符串与数字同值 role.id 不得误判切号清空静态表');
+    assert.equal(store.bagItems.length, 1, '局部 roleInfo 快照未携带 bagItems 时应保留既有背包');
+    assert.equal(store.equipments.length, 2, '局部 roleInfo 快照未携带 equipments 时应保留既有装备');
+
+    // 4. 验证相邻 64 位雪花 ID（同 IEEE-754 Number 90071992547409920）在 applySale / applyWarehouseDelta 中零碰撞误删
+    store.setCharacterData({
+      viewVersion: 26,
+      role: { id: 320, nickname: '芷理', level: 60, money: 7000, moneyCopper: 7000 },
+      equipments: [
+        {
+          id: 90071992547409920,
+          exactId: '90071992547409921',
+          tmplId: 661002,
+          isEquipped: true,
+          reforge: { key: '', value: null },
+          affixData: { qinwu: { affixes: [{ key: 'extAtk', value: 55 }] } },
+          equipTmpl: { id: 661002, slotType: 2, reqLevel: 60, baseStats: { hp: 500 } },
+        },
+        {
+          id: 90071992547409920,
+          exactId: '90071992547409920',
+          tmplId: 20001,
+          isEquipped: false,
+          equipTmpl: { id: 20001, slotType: 3, reqLevel: 30, baseStats: {} },
+        },
+      ],
+    });
+    // 空 reforge { key: '', value: null } 不应误加 +10% 基础属性（1000 + 500 = 1500），且 affixData.qinwu 正常生效（100 + 55 = 155）
+    assert.equal(store.finalAttributes.hp, 1500);
+    assert.equal(store.finalAttributes.extAtk, 155);
+
+    assert.equal(
+      store.applySale({
+        roleId: '320',
+        baseVersion: 26,
+        viewVersion: 27,
+        removedEquipment: ['90071992547409920'],
+        bagCounts: {},
+        moneyCopper: 7500,
+      }),
+      true,
+    );
+    assert.equal(store.equipments.length, 1);
+    assert.equal(store.equipments[0].exactId, '90071992547409921');
+    assert.equal(store.role.money, 7500);
+  });
 });

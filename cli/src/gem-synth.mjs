@@ -5,11 +5,14 @@
  * 并支持在合成符不足时从游戏商城按需单张自动补买。
  */
 
+import crypto from 'node:crypto';
+
 export const GEM_SYNTH_STORAGE_KEY = 'tl-cli:smart-gem-synth-config';
 export const GEM_SYNTH_HISTORY_STORAGE_KEY = 'tl-cli:smart-gem-synth-history';
 export const LOW_SYNTH_CHARM_ID = 5058;
 export const HIGH_SYNTH_CHARM_ID = 5059;
 export const GEM_MERCHANT_NPC_ID = 'npc_gem_merchant';
+export const DEFAULT_GEM_TOWN_MAP_ID = 4;
 
 const MAX_HISTORY_RECORDS = 200;
 
@@ -118,14 +121,49 @@ export function getGemFamilyFromName(name) {
 }
 
 /**
+ * 提取背包物品实例的精确协议 ID：优先保留 64 位字符串 exactId 以避免 Number 舍入碰撞，
+ * 普通安全整数则保持数值类型以向后兼容既有协议与单测。
+ *
+ * @param {object | null | undefined} item 背包物品条目
+ * @returns {number | string | null} 实例 ID
+ */
+export function resolveBagItemEntityId(item) {
+  if (!item || typeof item !== 'object') return null;
+  if (item.exactId != null && item.exactId !== '') {
+    const exactStr = String(item.exactId).trim();
+    if (!exactStr) return null;
+    if (/^\d+$/.test(exactStr)) {
+      const asNum = Number(exactStr);
+      if (Number.isSafeInteger(asNum) && String(asNum) === exactStr) {
+        return typeof item.exactId === 'number' ? asNum : exactStr;
+      }
+    }
+    return exactStr;
+  }
+  const rawId = item.id;
+  if (rawId == null || rawId === '') return null;
+  if (typeof rawId === 'number') {
+    return Number.isFinite(rawId) ? rawId : null;
+  }
+  const idStr = String(rawId).trim();
+  if (!idStr) return null;
+  if (/^\d+$/.test(idStr)) {
+    const asNum = Number(idStr);
+    return Number.isSafeInteger(asNum) && String(asNum) === idStr ? asNum : idStr;
+  }
+  return idStr;
+}
+
+/**
  * 识别背包物品是否为可合成的普通/纯净/冥石宝石，并返回规范化元信息。
  *
  * @param {object} bagItem CharacterStore.bagItems 中的单个条目
  * @param {Map<number, object>} [gemInfos] 角色仓库宝石元数据表
- * @returns {{ bagId: number, itemId: number, name: string, family: string, level: number, count: number, isBound: boolean } | null}
+ * @returns {{ bagId: number | string, itemId: number, name: string, family: string, level: number, count: number, isBound: boolean } | null}
  */
 export function parseSynthesizableBagGem(bagItem, gemInfos = null) {
-  if (!bagItem || bagItem.id == null) return null;
+  const bagId = resolveBagItemEntityId(bagItem);
+  if (bagId == null) return null;
   const count = Math.floor(Number(bagItem.count) || 0);
   if (count <= 0) return null;
   const itemId = Number(bagItem.itemId ?? bagItem.itemTmpl?.id ?? 0);
@@ -145,7 +183,7 @@ export function parseSynthesizableBagGem(bagItem, gemInfos = null) {
   if (level <= 0 || level >= MAX_SYNTH_TARGET_LEVEL) return null;
 
   return {
-    bagId: Number(bagItem.id),
+    bagId,
     itemId,
     name,
     family,
@@ -289,16 +327,17 @@ function inspectBagCharms(bagItems, charmId) {
   let boundBagId = null;
   let unboundBagId = null;
   for (const item of list) {
-    if (!item || item.id == null) continue;
+    const bagId = resolveBagItemEntityId(item);
+    if (bagId == null) continue;
     const id = Number(item.itemId ?? item.itemTmpl?.id ?? 0);
     const count = Math.floor(Number(item.count) || 0);
     if (id !== charmId || count <= 0) continue;
     if (item.isBound) {
       boundCount += count;
-      if (boundBagId == null) boundBagId = Number(item.id);
+      if (boundBagId == null) boundBagId = bagId;
     } else {
       unboundCount += count;
-      if (unboundBagId == null) unboundBagId = Number(item.id);
+      if (unboundBagId == null) unboundBagId = bagId;
     }
   }
   return {
@@ -337,11 +376,14 @@ function parseMapNpcs(mapObj) {
  */
 function isGemTownMap(mapObj) {
   if (!mapObj || Number(mapObj.mapType) !== 1) return false;
-  const npcs = parseMapNpcs(mapObj);
-  if (npcs.length > 0) {
-    return npcs.some((npc) => npc && String(npc.id) === GEM_MERCHANT_NPC_ID);
+  const realNpcs = parseMapNpcs(mapObj).filter(
+    (npc) => npc && !['npc_yanwu', 'npc_yanwu_exit'].includes(String(npc.id)),
+  );
+  if (mapObj.detailLoaded !== false && realNpcs.length > 0) {
+    return realNpcs.some((npc) => String(npc.id) === GEM_MERCHANT_NPC_ID);
   }
-  return true;
+  // 新版 tlbb-v2 地图详情未懒加载真实 npcs 列表时（即便 setMaps 注入了虚拟 npc_yanwu），仅洛阳(4)包含宝石工坊 NPC
+  return Number(mapObj.id) === DEFAULT_GEM_TOWN_MAP_ID;
 }
 
 /**
@@ -364,11 +406,11 @@ function resolveGemTownInfo(store) {
   if (candidate) {
     return { currentInGemTown: false, townMapId: Number(candidate.id), currentMapId };
   }
-  // 无 maps 元数据时兼容：若已在 1/4/5（大理/洛阳/苏州）则视为城镇，否则回洛阳(4)
-  if (currentMapId != null && [1, 4, 5].includes(currentMapId)) {
+  // 无 maps 元数据时兼容：仅洛阳(4)含宝石工坊，其余地图均前往洛阳(4)
+  if (currentMapId === DEFAULT_GEM_TOWN_MAP_ID) {
     return { currentInGemTown: true, townMapId: currentMapId, currentMapId };
   }
-  return { currentInGemTown: false, townMapId: 4, currentMapId };
+  return { currentInGemTown: false, townMapId: DEFAULT_GEM_TOWN_MAP_ID, currentMapId };
 }
 
 /**
@@ -519,6 +561,23 @@ export function sendGameCommand(
     const onPacket = (packet) => {
       if (settled || !packet) return;
       if (packet.type === responseType) {
+        const respReqId = packet.requestId ?? packet.data?.requestId;
+        const expectedReqId = payload?.requestId;
+        if (
+          expectedReqId != null &&
+          respReqId != null &&
+          String(respReqId) !== String(expectedReqId)
+        ) {
+          return;
+        }
+        if (
+          sendType === 'GET_DISPLAY_DATA' &&
+          payload?.scope != null &&
+          packet.data?.scope != null &&
+          packet.data.scope !== payload.scope
+        ) {
+          return;
+        }
         settled = true;
         cleanup();
         if (rejectOnFail && packet.success === false) {
@@ -532,7 +591,7 @@ export function sendGameCommand(
         const errReqId = packet.requestId ?? packet.data?.requestId;
         const expectedReqId = payload?.requestId;
         if (expectedReqId != null) {
-          if (errReqId !== expectedReqId) return;
+          if (errReqId == null || String(errReqId) !== String(expectedReqId)) return;
         } else if (errReqId != null) {
           return;
         }
@@ -564,6 +623,135 @@ export function sendGameCommand(
       reject(new Error(`发送 ${sendType} 失败（连接不可用）`));
     }
   });
+}
+
+/**
+ * 按需从新版 tlbb-v2 商城懒加载商品列表（支持优先分类、shop-index 全分类翻页与旧版 GET_SHOP_LIST 兜底），
+ * 直至 finder 在 session.shopStore.items 中定位到目标商品。
+ *
+ * @param {import('./account-session.mjs').AccountSession} session 账号会话
+ * @param {(items: Array<object>) => any} finder 商品查找函数
+ * @param {object} [options] 加载选项
+ * @param {Array<{ category1: string, category2: string }>} [options.preferredCategories=[]] 优先探测的分类
+ * @param {boolean | null} [options.preferYuanbao=null] true 优先元宝商城分类，false 优先非元宝商城分类
+ * @param {number} [options.commandTimeoutMs=DEFAULT_COMMAND_TIMEOUT_MS] 单次查询超时毫秒
+ * @returns {Promise<any>} 匹配到的商品对象或 null
+ */
+export async function ensureShopOfferLoaded(
+  session,
+  finder,
+  { preferredCategories = [], preferYuanbao = null, commandTimeoutMs = DEFAULT_COMMAND_TIMEOUT_MS } = {},
+) {
+  let found = finder(session.shopStore?.items);
+  if (found) return found;
+
+  const queryTimeoutMs = Math.max(50, Math.min(Number(commandTimeoutMs) || DEFAULT_COMMAND_TIMEOUT_MS, 8000));
+  const queriedCategoryKeys = new Set();
+  const SHOP_PAGE_SIZE = 128;
+  const MAX_PAGES_PER_CAT = 4;
+
+  const fetchCategoryPages = async (category1, category2) => {
+    const c1 = String(category1 || '').trim();
+    const c2 = String(category2 || '').trim();
+    if (!c1 || !c2) return null;
+    const catKey = `${c1}::${c2}`;
+    if (queriedCategoryKeys.has(catKey)) return finder(session.shopStore?.items);
+    queriedCategoryKeys.add(catKey);
+
+    for (let page = 0; page < MAX_PAGES_PER_CAT; page += 1) {
+      const packet = await sendGameCommand(
+        session,
+        'GET_DISPLAY_DATA',
+        {
+          scope: 'shop',
+          category1: c1,
+          category2: c2,
+          page,
+          requestId: crypto.randomUUID(),
+        },
+        'GET_DISPLAY_DATA_RESPONSE',
+        queryTimeoutMs,
+      ).catch(() => null);
+      found = finder(session.shopStore?.items);
+      if (found) return found;
+      const total = Number(packet?.data?.total ?? 0);
+      const listLen = Array.isArray(packet?.data?.shopItems) ? packet.data.shopItems.length : 0;
+      if (!packet || listLen === 0 || (total > 0 && (page + 1) * SHOP_PAGE_SIZE >= total) || (total === 0 && listLen < SHOP_PAGE_SIZE)) {
+        break;
+      }
+    }
+    return null;
+  };
+
+  for (const cat of preferredCategories) {
+    if (!cat) continue;
+    found = await fetchCategoryPages(cat.category1, cat.category2);
+    if (found) return found;
+  }
+
+  // 查询 shop-index 遍历其余商品分类与分页
+  const indexPacket = await sendGameCommand(
+    session,
+    'GET_DISPLAY_DATA',
+    {
+      scope: 'shop-index',
+      requestId: crypto.randomUUID(),
+    },
+    'GET_DISPLAY_DATA_RESPONSE',
+    queryTimeoutMs,
+  ).catch(() => null);
+  const rawCategories = Array.isArray(indexPacket?.data?.categories) ? indexPacket.data.categories : [];
+  const categories = rawCategories
+    .map((c) => ({
+      category1: String(c?.category1 || '').trim(),
+      category2: String(c?.category2 || '').trim(),
+    }))
+    .filter((c) => c.category1 && c.category2 && !['时装店', '坐骑店'].includes(c.category2));
+
+  if (preferYuanbao === true) {
+    categories.sort((a, b) => Number(b.category1 === '元宝商城') - Number(a.category1 === '元宝商城'));
+  } else if (preferYuanbao === false) {
+    categories.sort((a, b) => Number(a.category1 === '元宝商城') - Number(b.category1 === '元宝商城'));
+  }
+
+  for (const cat of categories) {
+    found = await fetchCategoryPages(cat.category1, cat.category2);
+    if (found) return found;
+  }
+
+  // 兜底兼容旧版 GET_SHOP_LIST
+  if (!Array.isArray(session.shopStore?.items) || session.shopStore.items.length === 0) {
+    await sendGameCommand(
+      session,
+      'GET_SHOP_LIST',
+      {},
+      'GET_SHOP_LIST_RESPONSE',
+      queryTimeoutMs,
+    ).catch(() => null);
+    found = finder(session.shopStore?.items);
+    if (found) return found;
+  }
+
+  return null;
+}
+
+/**
+ * 统计当前背包中指定物品模板 ID 的总堆叠数量。
+ *
+ * @param {Array<object>} bagItems 背包列表
+ * @param {number} targetItemId 物品模板 ID
+ * @returns {number} 总数量
+ */
+function countBagUnitsByItemId(bagItems, targetItemId) {
+  let sum = 0;
+  for (const item of Array.isArray(bagItems) ? bagItems : []) {
+    if (!item) continue;
+    const itemId = Number(item.itemId ?? item.itemTmpl?.id ?? 0);
+    if (itemId === targetItemId) {
+      sum += Math.max(0, Math.floor(Number(item.count) || 0));
+    }
+  }
+  return sum;
 }
 
 /**
@@ -1282,7 +1470,15 @@ export async function executeSmartGemSynth({
       };
     }
 
-    const offer = findCharmShopOffer(session.shopStore?.items, charmId);
+    const offer = await ensureShopOfferLoaded(
+      session,
+      (items) => findCharmShopOffer(items, charmId),
+      {
+        preferredCategories: [{ category1: '元宝商城', category2: '珍宝' }],
+        preferYuanbao: true,
+        commandTimeoutMs,
+      },
+    );
     if (!offer) {
       return {
         ok: false,
@@ -1315,7 +1511,13 @@ export async function executeSmartGemSynth({
       'SHOP_BUY_RESPONSE',
       commandTimeoutMs,
     );
-    if (!buyRes?.data?.role && !buyRes?.data?.bagItems) {
+    const hasBuySnapshot = Boolean(
+      buyRes?.data?.role ||
+        buyRes?.data?.bagItems ||
+        buyRes?.data?.roleInfo?.role ||
+        buyRes?.data?.roleInfo?.bagItems,
+    );
+    if (!hasBuySnapshot) {
       await sendGameCommand(session, 'ROLE_SYNC', {}, 'ROLE_SYNC_RESPONSE', commandTimeoutMs).catch(() => {});
     }
 
@@ -1334,15 +1536,28 @@ export async function executeSmartGemSynth({
     return { ok: true, bagId: refreshedCheck.preferredBagId, bought: true };
   };
 
+  const STALE_BAG_ERR_RE = /不存在|不足|未找到|已变化|已消耗/;
+  const PRECONDITION_REJECT_RE =
+    /不存在|不足|未找到|已变化|已消耗|前往|洛阳|商人|工坊|地图|背包已满|空间不足|战斗|参数|无效/;
+  let retriedStaleBagSync = false;
+
   try {
     await waitControllerNotBusy(session, busyWaitTimeoutMs);
     await stopBattleAndWaitIdle(session, battleStopTimeoutMs);
 
-    // 若不在含宝石商人的城镇，自动切城（停战后再复核一次当前位置，兼容停战退组后可能已回城的情况）
+    // 若增量协议曾标记失步待同步，启动合成前先执行一次 ROLE_SYNC 刷新权威背包
+    if (store.rewardSyncPending) {
+      await sendGameCommand(session, 'ROLE_SYNC', {}, 'ROLE_SYNC_RESPONSE', commandTimeoutMs).catch(() => {});
+    }
+
+    // 若不在含宝石商人的城镇，自动切城（停战后再复核一次当前位置；若上一轮战斗结算尚未落到 idle 则补发一次停战）
     const latestTownInfo = resolveGemTownInfo(store);
     if (!latestTownInfo.currentInGemTown) {
       if (latestTownInfo.townMapId == null) {
         throw createHttpError(400, '未找到可进入的宝石商人城镇地图');
+      }
+      if (session.gameClient.getBattleState().stage !== 'idle') {
+        await stopBattleAndWaitIdle(session, battleStopTimeoutMs);
       }
       await sendGameCommand(
         session,
@@ -1375,6 +1590,8 @@ export async function executeSmartGemSynth({
           stopReason = warnings[0];
         } else if (warnings.length > 0) {
           stopReason = `已完成可执行合成（部分因合成符不足跳过：${warnings[warnings.length - 1]}）`;
+        } else if (retriedStaleBagSync && totalAttempts === 0) {
+          stopReason = '同步最新背包后暂无符合条件（3 级及以上且已勾选）的可合成宝石';
         }
         break;
       }
@@ -1401,6 +1618,7 @@ export async function executeSmartGemSynth({
         }
       }
 
+      const beforeSourceUnits = countBagUnitsByItemId(store.bagItems, candidate.itemId);
       const payload = {
         gemBagItemIds: candidate.gemBagItemIds,
         ...(charmBagId != null ? { charmBagItemId: charmBagId } : {}),
@@ -1418,18 +1636,70 @@ export async function executeSmartGemSynth({
         );
       } catch (err) {
         const msg = err?.message || '合成指令异常';
+        await sendGameCommand(session, 'ROLE_SYNC', {}, 'ROLE_SYNC_RESPONSE', commandTimeoutMs).catch(() => {});
+        if (!retriedStaleBagSync && STALE_BAG_ERR_RE.test(msg)) {
+          retriedStaleBagSync = true;
+          session.controller?.log(`一键合宝石：检测到背包缓存过期（${msg}），已同步最新背包后重试`, 'warning');
+          continue;
+        }
         warnings.push(`合成「${candidate.name}」中止：${msg}`);
         stopReason = `合成中止：${msg}`;
         break;
       }
 
-      // 确保 CharacterStore 与服务端最新背包同步（合成失败时同样会消耗宝石与符）
+      const hasRoleSnapshot = Boolean(synthPacket?.data?.role || synthPacket?.data?.roleInfo?.role);
+      const packetMsg = String(synthPacket?.message || '').trim();
+      let alreadySyncedRole = false;
+
+      if (synthPacket?.success === false && !hasRoleSnapshot) {
+        // 无角色快照的失败回包：先通过 ROLE_SYNC 核验背包材料是否真实消耗，防止前置/系统拒绝触发 200 次空打循环并污染期望统计
+        const syncRes = await sendGameCommand(
+          session,
+          'ROLE_SYNC',
+          {},
+          'ROLE_SYNC_RESPONSE',
+          commandTimeoutMs,
+        ).catch(() => null);
+        alreadySyncedRole = true;
+        const hasSyncedSnapshot = Boolean(syncRes?.data?.role || syncRes?.data?.roleInfo?.role);
+        const afterSourceUnits = countBagUnitsByItemId(store.bagItems, candidate.itemId);
+        const materialsConsumed =
+          hasSyncedSnapshot &&
+          afterSourceUnits <= beforeSourceUnits - candidate.plan.units &&
+          !PRECONDITION_REJECT_RE.test(packetMsg);
+
+        if (!materialsConsumed) {
+          if (!retriedStaleBagSync && hasSyncedSnapshot && STALE_BAG_ERR_RE.test(packetMsg)) {
+            retriedStaleBagSync = true;
+            session.controller?.log(`一键合宝石：检测到背包缓存过期（${packetMsg}），已同步最新背包后重试`, 'warning');
+            continue;
+          }
+          const rejectReason = packetMsg || '服务端拒绝本次合成请求';
+          warnings.push(`合成「${candidate.name}」中止：${rejectReason}`);
+          stopReason = `合成中止：${rejectReason}`;
+          break;
+        }
+      }
+
+      // 确保 CharacterStore 与服务端最新背包同步（真实概率合成失败时同样会消耗宝石与符）
       if (synthPacket?.data?.role) {
         store.setCharacterData(synthPacket.data);
-      } else if (synthPacket?.data?.roleInfo) {
+      } else if (synthPacket?.data?.roleInfo?.role) {
         store.setCharacterData(synthPacket.data.roleInfo);
-      } else {
+      } else if (!alreadySyncedRole) {
         await sendGameCommand(session, 'ROLE_SYNC', {}, 'ROLE_SYNC_RESPONSE', commandTimeoutMs).catch(() => {});
+      }
+
+      if (
+        synthPacket?.success === false &&
+        hasRoleSnapshot &&
+        countBagUnitsByItemId(store.bagItems, candidate.itemId) > beforeSourceUnits - candidate.plan.units
+      ) {
+        // 即使附带 roleInfo，只要源宝石数量并未扣减，即属于未执行合成的前置拒绝，立即安全中止
+        const rejectReason = packetMsg || '服务端拒绝本次合成请求';
+        warnings.push(`合成「${candidate.name}」中止：${rejectReason}`);
+        stopReason = `合成中止：${rejectReason}`;
+        break;
       }
 
       totalAttempts += 1;
@@ -1440,7 +1710,7 @@ export async function executeSmartGemSynth({
       }
 
       const targetName = `${candidate.family}(${candidate.level + 1}级)`;
-      const succeeded = synthPacket?.success === true;
+      const succeeded = synthPacket?.success !== false;
       if (succeeded) {
         successCount += 1;
         producedGemsByName[targetName] = (producedGemsByName[targetName] || 0) + 1;

@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { waitControllerNotBusy } from './gem-synth.mjs';
+import { ensureShopOfferLoaded, waitControllerNotBusy } from './gem-synth.mjs';
 
 const SHOUWU_ITEM_NAME = '首乌丹';
 const MAX_MARKET_PRICE = 2000000000;
@@ -112,6 +112,35 @@ function getWarehouseItemName(item) {
 }
 
 /**
+ * 从多个候选实体 ID 中挑选首个非空值（避免空字符串 "" 短路回退）。
+ *
+ * @param  {...unknown} candidates 候选 ID 列表
+ * @returns {string | number | null} 首个非空 ID
+ */
+function pickNonEmptyEntityId(...candidates) {
+  for (const val of candidates) {
+    if (val === undefined || val === null) continue;
+    if (typeof val === 'number') {
+      if (Number.isFinite(val)) return val;
+      continue;
+    }
+    const str = String(val).trim();
+    if (str !== '') return str;
+  }
+  return null;
+}
+
+/**
+ * 读取角色铜币余额（兼容 money 与新版 tlbb-v2 moneyCopper 字段）。
+ *
+ * @param {object | null | undefined} role 角色对象
+ * @returns {number} 非负整数铜币余额
+ */
+function getRoleCopperBalance(role) {
+  return Math.max(0, Math.floor(Number(role?.money ?? role?.moneyCopper ?? 0) || 0));
+}
+
+/**
  * 从商会 inventory 响应中提取所有非绑定「首乌丹」背包格子及总数量。
  *
  * @param {object} inventoryData MARKET_RESPONSE (inventory) 的 data 对象
@@ -122,12 +151,13 @@ function extractShouwuStacks(inventoryData) {
   const stacks = [];
   let totalCount = 0;
   for (const asset of assets) {
-    if (!asset || asset.kind !== 'BAG' || !asset.bag || asset.bag.id == null) continue;
+    const bagId = pickNonEmptyEntityId(asset?.exactId, asset?.bag?.exactId, asset?.bag?.id);
+    if (!asset || asset.kind !== 'BAG' || !asset.bag || bagId == null) continue;
     if (asset.bag.isBound) continue;
     if (getMarketAssetName(asset) !== SHOUWU_ITEM_NAME) continue;
     const count = Math.floor(Number(asset.bag.count) || 0);
     if (count <= 0) continue;
-    stacks.push({ id: String(asset.bag.id), count });
+    stacks.push({ id: String(bagId), count });
     totalCount += count;
   }
   return { stacks, totalCount };
@@ -382,7 +412,7 @@ function sendMarketCommandAttempt(session, outgoing, acceptedRequestIds, timeout
       }
       settled = true;
       cleanup();
-      if (!packet.success) {
+      if (packet.success === false) {
         reject(new Error(packet.message || `商会指令(${outgoing.action})执行失败`));
       } else {
         resolve(packet);
@@ -489,16 +519,38 @@ function sendGameCommand(
       if (settled || !packet) return;
       if (packet.type === 'ERROR') {
         const errReqId = packet.requestId ?? packet.data?.requestId;
-        if (errReqId != null) return;
+        const expectedReqId = payload?.requestId;
+        if (expectedReqId != null) {
+          if (errReqId == null || String(errReqId) !== String(expectedReqId)) return;
+        } else if (errReqId != null) {
+          return;
+        }
         settled = true;
         cleanup();
         reject(new Error(packet.message || `${sendType} 执行失败`));
         return;
       }
       if (packet.type !== responseType) return;
+      const respReqId = packet.requestId ?? packet.data?.requestId;
+      const expectedReqId = payload?.requestId;
+      if (
+        expectedReqId != null &&
+        respReqId != null &&
+        String(respReqId) !== String(expectedReqId)
+      ) {
+        return;
+      }
+      if (
+        sendType === 'GET_DISPLAY_DATA' &&
+        payload?.scope != null &&
+        packet.data?.scope != null &&
+        packet.data.scope !== payload.scope
+      ) {
+        return;
+      }
       settled = true;
       cleanup();
-      if (!packet.success) {
+      if (packet.success === false) {
         reject(new Error(packet.message || `${sendType} 执行失败`));
       } else {
         resolve(packet);
@@ -543,14 +595,28 @@ async function ensureMainShouwuSupply(mainSession, needed, commandTimeoutMs) {
   let withdrawnFromWarehouse = 0;
   let boughtFromShop = 0;
 
-  // 1. 不足时优先从大号仓库取出非绑「首乌丹」
+  // 1. 不足时优先从大号仓库取出非绑「首乌丹」（兼容 tlbb-v2 仓库懒加载）
   if (available < needed) {
+    if (
+      !mainSession.characterStore.warehouseLoaded &&
+      (!Array.isArray(mainSession.characterStore.warehouseItems) ||
+        mainSession.characterStore.warehouseItems.length === 0)
+    ) {
+      await sendGameCommand(
+        mainSession,
+        'GET_DISPLAY_DATA',
+        { scope: 'warehouse', requestId: crypto.randomUUID() },
+        'GET_DISPLAY_DATA_RESPONSE',
+        Math.max(50, Math.min(commandTimeoutMs, 8000)),
+      ).catch(() => null);
+    }
     const warehouseItems = Array.isArray(mainSession.characterStore.warehouseItems)
       ? [...mainSession.characterStore.warehouseItems]
       : [];
     for (const item of warehouseItems) {
       if (available >= needed) break;
-      if (!item || item.id == null || item.isBound) continue;
+      const whItemId = pickNonEmptyEntityId(item?.exactId, item?.id);
+      if (!item || whItemId == null || item.isBound) continue;
       if (getWarehouseItemName(item) !== SHOUWU_ITEM_NAME) continue;
       const itemCount = Math.floor(Number(item.count) || 0);
       if (itemCount <= 0) continue;
@@ -558,7 +624,7 @@ async function ensureMainShouwuSupply(mainSession, needed, commandTimeoutMs) {
       await sendGameCommand(
         mainSession,
         'WAREHOUSE_WITHDRAW',
-        { warehouseItemId: item.id, count: takeCount },
+        { warehouseItemId: whItemId, count: takeCount },
         'WAREHOUSE_WITHDRAW_RESPONSE',
         commandTimeoutMs,
       );
@@ -567,16 +633,20 @@ async function ensureMainShouwuSupply(mainSession, needed, commandTimeoutMs) {
     }
   }
 
-  // 2. 仍不足时从铜币商店自动购买补齐差额
+  // 2. 仍不足时从铜币商店自动购买补齐差额（兼容 tlbb-v2 商店懒加载）
   if (available < needed) {
-    const shopItems = Array.isArray(mainSession.shopStore?.items) ? mainSession.shopStore.items : [];
-    const shouwuShopItem = shopItems.find(
-      (item) =>
-        item &&
-        item.id != null &&
-        String(item.name || '').trim() === SHOUWU_ITEM_NAME &&
-        (!item.currencyType || Number(item.currencyType) === 1),
-    );
+    const findShouwuCopperOffer = (items) =>
+      (Array.isArray(items) ? items : []).find(
+        (item) =>
+          item &&
+          item.id != null &&
+          String(item.name ?? item.itemTmpl?.name ?? '').trim() === SHOUWU_ITEM_NAME &&
+          (!item.currencyType || Number(item.currencyType) === 1),
+      ) || null;
+    const shouwuShopItem = await ensureShopOfferLoaded(mainSession, findShouwuCopperOffer, {
+      preferYuanbao: false,
+      commandTimeoutMs,
+    });
     if (!shouwuShopItem) {
       throw createHttpError(
         400,
@@ -586,7 +656,7 @@ async function ensureMainShouwuSupply(mainSession, needed, commandTimeoutMs) {
     const buyCount = needed - available;
     const unitPrice = Math.max(0, Number(shouwuShopItem.price) || 0);
     const totalCost = unitPrice * buyCount;
-    const currentMoney = Number(mainSession.characterStore.role?.money) || 0;
+    const currentMoney = getRoleCopperBalance(mainSession.characterStore.role);
     if (currentMoney < totalCost) {
       throw createHttpError(
         400,
@@ -764,7 +834,7 @@ export async function executeYuanbaoTransfer({
     }
 
     const currentBalance = isGold
-      ? Math.floor(Number(altSession.characterStore.role.money) || 0)
+      ? getRoleCopperBalance(altSession.characterStore.role)
       : Math.floor(Number(altSession.characterStore.role.yuanbao) || 0);
     const transferAmount = currentBalance - reserve;
     if (transferAmount <= 1) {
@@ -977,7 +1047,7 @@ export async function executeYuanbaoTransfer({
       }
 
       const currentBalance = isGold
-        ? Math.floor(Number(altSession.characterStore.role.money) || 0)
+        ? getRoleCopperBalance(altSession.characterStore.role)
         : Math.floor(Number(altSession.characterStore.role.yuanbao) || 0);
       const price = Math.min(MAX_MARKET_PRICE, currentBalance - reserve);
       if (price <= 1) {
@@ -1179,10 +1249,10 @@ export async function executeYuanbaoTransfer({
         for (const claim of targetClaims) {
           attemptedClaimIds.add(String(claim.id));
           if (isGold) {
-            const beforeMoney = Math.floor(Number(mainSession.characterStore.role?.money) || 0);
+            const beforeMoney = getRoleCopperBalance(mainSession.characterStore.role);
             try {
               const claimRes = await sendMainClaimCommand({ action: 'claim', claimId: claim.id });
-              const afterMoney = Math.floor(Number(mainSession.characterStore.role?.money) || 0);
+              const afterMoney = getRoleCopperBalance(mainSession.characterStore.role);
               const explicitGold =
                 extractClaimGold(claim) || extractClaimGold(claimRes.data);
               claimedAmount += explicitGold > 0 ? explicitGold : Math.max(0, afterMoney - beforeMoney);

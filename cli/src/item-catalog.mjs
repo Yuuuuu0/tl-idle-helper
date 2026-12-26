@@ -239,6 +239,72 @@ export function extractBundleUrlsFromHtml(html, origin = DEFAULT_GAME_SERVER_URL
   return candidates;
 }
 
+/** 无需扫描物品定义的纯渲染/模型/引擎/UI基础组件分包前缀及 ServiceWorker 脚本 */
+const SKIP_SUB_CHUNK_PREFIX_RE =
+  /^(?:(?:art|model-viewer|OrbitControls|browserAll|webworkerAll|pet-viewer|leaves|coin-text|game-button|game-meter|game-window|lock-keyhole)-|Icon_|static-cache-sw\.js$)/i;
+
+/**
+ * 判断分包文件名在物品提取中的优先级（0 最高，1 次之，2 普通）。
+ *
+ * @param {string} file 分包文件名
+ * @returns {number} 排序权重
+ */
+function scoreSubChunkFile(file) {
+  if (/^(?:utility-sources|items|catalog|data)-/i.test(file)) return 0;
+  if (/-(?:sources|panel|window|detail)-/i.test(file)) return 1;
+  return 2;
+}
+
+/**
+ * 从前端 JS bundle 源码中提取 Vite 拆分出的业务子脚本 URL（适配 tlbb-v2 多分包架构）。
+ *
+ * @param {string} bundleText 脚本源码
+ * @param {string} bundleUrl 当前脚本实际拉取成功的完整 URL
+ * @param {number} [maxChunks=60] 最大子分包抓取数
+ * @returns {Array<string>} 按数据相关性排序后的子分包 URL 列表
+ */
+export function extractSubChunkUrlsFromBundle(bundleText, bundleUrl, maxChunks = 60) {
+  if (typeof bundleText !== 'string' || !bundleText || !bundleUrl) return [];
+  let parsedBase;
+  let mainFilename = '';
+  try {
+    parsedBase = new URL(bundleUrl);
+    mainFilename = path.posix.basename(parsedBase.pathname);
+  } catch {
+    return [];
+  }
+
+  const chunkEntries = new Map();
+  const chunkRe = /["']((?:\.\/|\/)?(?:assets\/)?([A-Za-z0-9_]+-[A-Za-z0-9_-]{6,}\.js))["']/g;
+  let match;
+  while ((match = chunkRe.exec(bundleText)) !== null) {
+    const rawRef = match[1];
+    const file = match[2];
+    if (!file || file === mainFilename || /^index-/i.test(file)) continue;
+    if (SKIP_SUB_CHUNK_PREFIX_RE.test(file)) continue;
+    if (chunkEntries.has(file)) continue;
+    try {
+      const normalizedRef =
+        rawRef.startsWith('./') || rawRef.startsWith('/')
+          ? rawRef
+          : rawRef.startsWith('assets/')
+            ? `/${rawRef}`
+            : `./${rawRef}`;
+      const resolvedUrl = new URL(normalizedRef, parsedBase).toString();
+      if (new URL(resolvedUrl).origin === parsedBase.origin) {
+        chunkEntries.set(file, resolvedUrl);
+      }
+    } catch {
+      // 忽略异常引用
+    }
+  }
+
+  return [...chunkEntries.entries()]
+    .sort(([a], [b]) => scoreSubChunkFile(a) - scoreSubChunkFile(b) || a.localeCompare(b))
+    .slice(0, Math.max(0, maxChunks))
+    .map(([, resolvedUrl]) => resolvedUrl);
+}
+
 /**
  * 从游戏前端 JS bundle 源码中提取内嵌的物品 JSON 定义。
  *
@@ -1210,6 +1276,7 @@ export class ItemCatalog extends EventEmitter {
       }
 
       let bundleText = '';
+      let activeBundleUrl = '';
       let lastError = '';
       for (const bundleUrl of bundleUrls) {
         try {
@@ -1219,6 +1286,7 @@ export class ItemCatalog extends EventEmitter {
           });
           if (jsRes.ok) {
             bundleText = await jsRes.text();
+            activeBundleUrl = bundleUrl;
             break;
           }
           lastError = `拉取游戏前端脚本返回 HTTP ${jsRes.status}`;
@@ -1236,8 +1304,70 @@ export class ItemCatalog extends EventEmitter {
         };
       }
 
-      const items = extractItemsFromFrontendBundle(bundleText);
-      const equips = extractEquipmentsFromFrontendBundle(bundleText);
+      const items = [...extractItemsFromFrontendBundle(bundleText)];
+      const equips = [...extractEquipmentsFromFrontendBundle(bundleText)];
+
+      const MAX_TOTAL_SUB_CHUNKS = 60;
+      const FETCH_BATCH_SIZE = 8;
+      const seenChunkUrls = new Set([activeBundleUrl]);
+      const fetchChunkBatch = async (urls) => {
+        const fetchedEntries = [];
+        for (let i = 0; i < urls.length; i += FETCH_BATCH_SIZE) {
+          const slice = urls.slice(i, i + FETCH_BATCH_SIZE);
+          const batchRes = await Promise.all(
+            slice.map(async (chunkUrl) => {
+              try {
+                const res = await this.fetchImpl(chunkUrl, {
+                  headers: { 'User-Agent': CHROME_USER_AGENT },
+                  signal: AbortSignal.timeout(FRONTEND_FETCH_TIMEOUT_MS),
+                });
+                return { chunkUrl, text: res.ok ? await res.text() : '' };
+              } catch {
+                return { chunkUrl, text: '' };
+              }
+            }),
+          );
+          fetchedEntries.push(...batchRes);
+        }
+        return fetchedEntries;
+      };
+
+      const level1Urls = extractSubChunkUrlsFromBundle(
+        bundleText,
+        activeBundleUrl,
+        MAX_TOTAL_SUB_CHUNKS,
+      ).filter((u) => !seenChunkUrls.has(u));
+      for (const u of level1Urls) seenChunkUrls.add(u);
+
+      if (level1Urls.length > 0) {
+        const level1Results = await fetchChunkBatch(level1Urls);
+        const level2Candidates = [];
+        for (const { chunkUrl, text } of level1Results) {
+          if (!text) continue;
+          items.push(...extractItemsFromFrontendBundle(text));
+          equips.push(...extractEquipmentsFromFrontendBundle(text));
+          const file = path.posix.basename(new URL(chunkUrl).pathname);
+          if (scoreSubChunkFile(file) <= 1) {
+            for (const nestedUrl of extractSubChunkUrlsFromBundle(text, chunkUrl, MAX_TOTAL_SUB_CHUNKS)) {
+              if (!seenChunkUrls.has(nestedUrl)) {
+                seenChunkUrls.add(nestedUrl);
+                level2Candidates.push(nestedUrl);
+              }
+            }
+          }
+        }
+        const remainingBudget = Math.max(0, MAX_TOTAL_SUB_CHUNKS - level1Urls.length);
+        const level2Urls = level2Candidates.slice(0, remainingBudget);
+        if (level2Urls.length > 0) {
+          const level2Results = await fetchChunkBatch(level2Urls);
+          for (const { text } of level2Results) {
+            if (!text) continue;
+            items.push(...extractItemsFromFrontendBundle(text));
+            equips.push(...extractEquipmentsFromFrontendBundle(text));
+          }
+        }
+      }
+
       const updatedCount = this.ingestItems(items);
       const updatedEquipCount = this.ingestEquipments(equips);
       return {

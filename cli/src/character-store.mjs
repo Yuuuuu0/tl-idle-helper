@@ -361,7 +361,54 @@ export function computeEquipSetState(equipSet, equipments, allEquipTemplates = n
 }
 
 /**
- * 将单件装备的基础、强化、刻铭、附加、血玉、宝石与鉴定属性叠加到目标属性对象（对应 tl2_shared.js pn()）。
+ * 提取背包物品或装备条目的唯一标识字符串（优先使用 64 位精确雪花 ID `exactId`）。
+ *
+ * @param {object} entity 物品或装备对象
+ * @returns {string} 唯一标识字符串，缺失时返回空串
+ */
+function getEntityKey(entity) {
+  const raw = entity?.exactId ?? entity?.id;
+  return raw != null ? String(raw) : '';
+}
+
+/**
+ * 安全解析可能为 JSON 字符串的对象结构。
+ *
+ * @param {unknown} raw 原始字段
+ * @returns {object | null} 解析后的纯对象或 null
+ */
+function parseJsonObjectSafe(raw) {
+  if (!raw) return null;
+  if (typeof raw === 'object') return Array.isArray(raw) ? null : raw;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * 规范化单件背包装备对象字段。
+ *
+ * @param {object} eq 原始装备对象
+ * @returns {object} 规范化后的装备对象
+ */
+function normalizeBagEquipment(eq) {
+  return {
+    ...eq,
+    isEquipped: Boolean(eq?.isEquipped),
+    isAppraisal: Boolean(eq?.isAppraisal),
+    appraisalStats: eq?.appraisalStats ?? '[]',
+    equipTmpl: eq?.equipTmpl || {},
+  };
+}
+
+/**
+ * 将单件装备的基础、强化、刻铭、重铸、秦武、灵装、附加、血玉、宝石与鉴定属性叠加到目标属性对象。
  *
  * @param {object} target 目标属性对象
  * @param {object} equip 装备实例
@@ -375,10 +422,22 @@ export function applyEquipStats(target, equip, getGem) {
       : equip.equipTmpl.baseStats || {};
     const enhancePct = getEnhancePercent(equip.enhanceLevel || 0);
     const tmplId = Number(equip.tmplId ?? equip.equipTmpl.id);
+    const reforge = parseJsonObjectSafe(equip.reforge);
+    const reforgeVal =
+      reforge && reforge.value != null && reforge.value !== '' ? Number(reforge.value) : NaN;
+    const hasReforge = Boolean(
+      reforge &&
+        typeof reforge.key === 'string' &&
+        reforge.key.trim().length > 0 &&
+        Number.isFinite(reforgeVal) &&
+        reforgeVal >= 0,
+    );
 
     Object.entries(baseStats).forEach(([key, rawVal]) => {
       const baseVal = typeof rawVal === 'number' ? rawVal : Number(rawVal) || 0;
-      const scaled = Math.round(baseVal * (1 + enhancePct / 100 + (equip.inscribed ? 0.1 : 0)));
+      const scaled = Math.round(
+        baseVal * (1 + enhancePct / 100 + (equip.inscribed ? 0.1 : 0) + (hasReforge ? 0.1 : 0)),
+      );
       const finalVal =
         tmplId === 11200001 && ['critRate', 'crit_rate'].includes(key)
           ? Math.min(15, scaled)
@@ -386,7 +445,18 @@ export function applyEquipStats(target, equip, getGem) {
       addAttribute(target, key, finalVal);
     });
 
-    if (equip.extraStats) {
+    if (tmplId >= 661001 && tmplId <= 661006) {
+      const qinwu =
+        parseJsonObjectSafe(equip.qinwu) ??
+        parseJsonObjectSafe(parseJsonObjectSafe(equip.affixData)?.qinwu);
+      if (Array.isArray(qinwu?.affixes)) {
+        for (const affix of qinwu.affixes) {
+          if (affix && typeof affix.key === 'string') {
+            addAttribute(target, affix.key, Number(affix.value));
+          }
+        }
+      }
+    } else if (equip.extraStats) {
       const extra = typeof equip.extraStats === 'string'
         ? JSON.parse(equip.extraStats)
         : equip.extraStats;
@@ -397,6 +467,18 @@ export function applyEquipStats(target, equip, getGem) {
           }
         });
       }
+    }
+
+    const spirit = parseJsonObjectSafe(equip.spirit);
+    if (Array.isArray(spirit?.lines)) {
+      for (const line of spirit.lines) {
+        if (line && typeof line.key === 'string') {
+          addAttribute(target, line.key, Number(line.value));
+        }
+      }
+    }
+    if (hasReforge) {
+      addAttribute(target, reforge.key.trim(), reforgeVal);
     }
 
     if (equip.gemSlots && getGem) {
@@ -774,6 +856,7 @@ export class CharacterStore {
     this.equipments = [];
     this.warehouseEquips = [];
     this.warehouseItems = [];
+    this.warehouseLoaded = false;
     this.potionCooldowns = [];
     this.gemInfos = new Map();
     this.equipSets = [];
@@ -784,6 +867,8 @@ export class CharacterStore {
     this.isLoaded = false;
     this.isBagAutoSortEnabled = true;
     this.viewVersion = 0;
+    this.lastRewardVersion = 0;
+    this.rewardSyncPending = false;
 
     this._warehouseSorted = { equip: false, prop: false, mat: false };
     this._potionServerTime = 0;
@@ -1034,10 +1119,11 @@ export class CharacterStore {
     if (saleData.baseVersion !== this.viewVersion) return false;
 
     const removed = new Set((saleData.removedEquipment || []).map(String));
-    this.equipments = this.equipments.filter((eq) => !removed.has(String(eq.id)));
+    this.equipments = this.equipments.filter((eq) => !removed.has(getEntityKey(eq)));
     if (saleData.bagCounts && typeof saleData.bagCounts === 'object') {
       this.bagItems = this.bagItems.flatMap((item) => {
-        const nextCount = saleData.bagCounts[String(item.id)];
+        const key = getEntityKey(item);
+        const nextCount = key ? saleData.bagCounts[key] : undefined;
         if (nextCount === undefined) return [item];
         return nextCount ? [{ ...item, count: nextCount }] : [];
       });
@@ -1049,28 +1135,267 @@ export class CharacterStore {
   }
 
   /**
+   * 应用新版 COMBAT_REWARD 的 `rewardDelta` 增量结算回包。
+   *
+   * @param {object} rewardDelta 增量奖励数据 { roleId, baseVersion, viewVersion, currentExp, moneyCopper, bagItems, equipments }
+   * @returns {'applied' | 'stale' | 'resync' | 'ignore'} 处理结果状态
+   */
+  applyRewardDelta(rewardDelta) {
+    if (!this.role || !rewardDelta || String(rewardDelta.roleId) !== String(this.role.id)) {
+      return 'ignore';
+    }
+    const nextVer = Number(rewardDelta.viewVersion);
+    if (!(nextVer > 0) || !Number.isInteger(nextVer) || nextVer <= this.lastRewardVersion) {
+      return 'stale';
+    }
+    if (nextVer <= this.viewVersion) {
+      this.lastRewardVersion = Math.max(this.lastRewardVersion, nextVer);
+      return 'stale';
+    }
+    const hasMutation =
+      rewardDelta.moneyCopper != null ||
+      Array.isArray(rewardDelta.bagItems) ||
+      Array.isArray(rewardDelta.equipments);
+    const baseVerValid =
+      rewardDelta.baseVersion != null &&
+      rewardDelta.baseVersion !== '' &&
+      Number.isInteger(Number(rewardDelta.baseVersion)) &&
+      Number(rewardDelta.baseVersion) >= 0;
+    const versionMismatch =
+      this.rewardSyncPending ||
+      this.lastRewardVersion > this.viewVersion ||
+      (!baseVerValid ? hasMutation : Number(rewardDelta.baseVersion) !== this.viewVersion);
+    this.lastRewardVersion = nextVer;
+    if (versionMismatch) {
+      this.rewardSyncPending = true;
+      return 'resync';
+    }
+
+    const nextRole = { ...this.role };
+    if (typeof rewardDelta.currentExp === 'number' && Number.isFinite(rewardDelta.currentExp)) {
+      nextRole.currentExp = rewardDelta.currentExp;
+    }
+    if (rewardDelta.moneyCopper != null) {
+      nextRole.moneyCopper = rewardDelta.moneyCopper;
+      nextRole.money = Number(rewardDelta.moneyCopper);
+    }
+    this.role = nextRole;
+
+    let nextBagItems = this.bagItems;
+    if (Array.isArray(rewardDelta.bagItems) && rewardDelta.bagItems.length > 0) {
+      const byKey = new Map(this.bagItems.map((item) => [getEntityKey(item), item]));
+      for (const item of rewardDelta.bagItems) {
+        const key = getEntityKey(item);
+        if (key) byKey.set(key, item);
+      }
+      nextBagItems = [...byKey.values()];
+    }
+
+    let nextEquipments = this.equipments;
+    if (Array.isArray(rewardDelta.equipments) && rewardDelta.equipments.length > 0) {
+      const byKey = new Map(this.equipments.map((eq) => [getEntityKey(eq), eq]));
+      for (const eq of rewardDelta.equipments) {
+        const key = getEntityKey(eq);
+        if (key) byKey.set(key, normalizeBagEquipment(eq));
+      }
+      nextEquipments = [...byKey.values()];
+    }
+
+    if (this.isBagAutoSortEnabled) {
+      const sorted = sortBagAndEquips(nextBagItems, nextEquipments);
+      this.bagItems = sorted.bagItems;
+      this.equipments = sorted.equipments;
+    } else {
+      this.bagItems = nextBagItems;
+      this.equipments = nextEquipments;
+    }
+    this.viewVersion = nextVer;
+    return 'applied';
+  }
+
+  /**
+   * 应用新版 WAREHOUSE_DEPOSIT_RESPONSE / WAREHOUSE_WITHDRAW_RESPONSE 增量仓库存取回包。
+   *
+   * @param {object} delta 仓库增量负载 { roleId, baseVersion, viewVersion, items?, equipment?, gemInfo? }
+   * @returns {'applied' | 'stale' | 'resync' | 'ignore'} 处理结果状态
+   */
+  applyWarehouseDelta(delta) {
+    if (!this.role || !delta || typeof delta !== 'object' || Array.isArray(delta)) {
+      return 'ignore';
+    }
+    if (delta.roleId == null || String(delta.roleId) !== String(this.role.id)) {
+      return 'ignore';
+    }
+    const nextVer = Number(delta.viewVersion);
+    if (!(nextVer > 0) || !Number.isInteger(nextVer)) return 'resync';
+    if (nextVer <= this.viewVersion) return 'stale';
+    const baseRaw = delta.baseVersion;
+    if (
+      baseRaw == null ||
+      baseRaw === '' ||
+      !Number.isInteger(Number(baseRaw)) ||
+      Number(baseRaw) < 0 ||
+      Number(baseRaw) !== this.viewVersion
+    ) {
+      return 'resync';
+    }
+
+    const hasItems = delta.items !== undefined && delta.items !== null;
+    const hasEquipment = delta.equipment !== undefined && delta.equipment !== null;
+    if (hasItems === hasEquipment) return 'resync';
+    const isItemMove = hasItems;
+    const change = isItemMove ? delta.items : delta.equipment;
+    if (!change || typeof change !== 'object' || Array.isArray(change)) return 'resync';
+    if (change.bagId == null || change.warehouseId == null) return 'resync';
+    if (!change.bag && !change.warehouse) return 'resync';
+    if (
+      !isItemMove &&
+      (String(change.bagId) !== String(change.warehouseId) || (change.bag && change.warehouse))
+    ) {
+      return 'resync';
+    }
+    for (const side of [change.bag, change.warehouse]) {
+      if (side?.roleId != null && String(side.roleId) !== String(delta.roleId)) {
+        return 'resync';
+      }
+    }
+
+    const patchList = (list, targetId, replacement, normalizeFn) => {
+      let key = String(targetId);
+      if (typeof targetId === 'number' && !Number.isSafeInteger(targetId)) {
+        if (!replacement || Number(replacement.exactId) !== targetId) return null;
+        key = getEntityKey(replacement);
+      }
+      if (!key) return null;
+      if (replacement && getEntityKey(replacement) !== key) return null;
+      const idx = list.findIndex((x) => getEntityKey(x) === key);
+      if (idx < 0) {
+        return replacement ? [...list, normalizeFn(replacement)] : null;
+      }
+      const next = [...list];
+      if (replacement) next[idx] = normalizeFn(replacement);
+      else next.splice(idx, 1);
+      return next;
+    };
+
+    const normalizeWhItem = (item) => ({ ...item, itemTmpl: item?.itemTmpl || {} });
+    const normalizeWhEquip = (eq) => ({
+      ...eq,
+      isEquipped: false,
+      isAppraisal: Boolean(eq?.isAppraisal),
+      appraisalStats: eq?.appraisalStats ?? '[]',
+      equipTmpl: eq?.equipTmpl || (eq?.tmplId && this.allEquipTemplates.get(eq.tmplId)) || {},
+    });
+
+    if (isItemMove) {
+      const nextBag = patchList(this.bagItems, change.bagId, change.bag, (x) => x);
+      const nextWh = patchList(
+        this.warehouseItems,
+        change.warehouseId,
+        change.warehouse,
+        normalizeWhItem,
+      );
+      if (!nextBag || !nextWh) return 'resync';
+      if (this.isBagAutoSortEnabled) {
+        const sorted = sortBagAndEquips(nextBag, this.equipments);
+        this.bagItems = sorted.bagItems;
+      } else {
+        this.bagItems = nextBag;
+      }
+      this.warehouseItems = nextWh;
+      if (this._warehouseSorted.prop) this.sortWarehouseItems('prop');
+      if (this._warehouseSorted.mat) this.sortWarehouseItems('mat');
+    } else {
+      const nextEquips = patchList(
+        this.equipments,
+        change.bagId,
+        change.bag,
+        normalizeBagEquipment,
+      );
+      const nextWhEquips = patchList(
+        this.warehouseEquips,
+        change.warehouseId,
+        change.warehouse,
+        normalizeWhEquip,
+      );
+      if (!nextEquips || !nextWhEquips) return 'resync';
+      if (this.isBagAutoSortEnabled) {
+        const sorted = sortBagAndEquips(this.bagItems, nextEquips);
+        this.equipments = sorted.equipments;
+      } else {
+        this.equipments = nextEquips;
+      }
+      this.warehouseEquips = nextWhEquips;
+      if (this._warehouseSorted.equip) this.sortWarehouseEquips();
+      if (Array.isArray(delta.gemInfo) && delta.gemInfo.length > 0) {
+        for (const gem of delta.gemInfo) {
+          if (gem?.id != null) this.gemInfos.set(gem.id, gem);
+        }
+      }
+    }
+
+    this.viewVersion = nextVer;
+    return 'applied';
+  }
+
+  /**
    * 全量或增量写入角色快照数据（对应 tl2_shared.js ys() / setCharacterData）。
    *
    * @param {object} data 服务端下发的角色数据包
    */
   setCharacterData(data) {
-    if (!data) return;
-    if (this.role?.id !== data.role?.id) {
+    if (!data || !data.role) return;
+    const isFreshLoad = !this.role || !this.isLoaded;
+    const switchingRole =
+      this.role?.id != null &&
+      data.role?.id != null &&
+      String(this.role.id) !== String(data.role.id);
+    if (switchingRole) {
       this.clearCharacterData();
     }
-    if (data.viewVersion && data.viewVersion < this.viewVersion) return;
-    if (data.viewVersion) this.viewVersion = data.viewVersion;
-    if (data.shopItems) this.shopStore.setShopItems(data.shopItems);
+    if (data.viewVersion !== undefined && data.viewVersion !== null) {
+      const incomingVer = Number(data.viewVersion);
+      if (Number.isFinite(incomingVer) && incomingVer < this.viewVersion) return;
+      if (Number.isFinite(incomingVer) && incomingVer > 0) {
+        this.viewVersion = incomingVer;
+        this.lastRewardVersion = Math.max(this.lastRewardVersion, incomingVer);
+        if (this.viewVersion >= this.lastRewardVersion) {
+          this.rewardSyncPending = false;
+        }
+      }
+    }
+    if (
+      Array.isArray(data.shopItems) &&
+      (data.shopItems.length > 0 || isFreshLoad || switchingRole)
+    ) {
+      this.shopStore.setShopItems(data.shopItems);
+    }
     if (data.potionCooldowns) this._updatePotionCooldowns(data.potionCooldowns);
 
-    this.role = data.role;
+    const nextRole = isFreshLoad || switchingRole ? { ...data.role } : { ...this.role, ...data.role };
+    if (
+      (data.role.money === undefined || data.role.money === null) &&
+      data.role.moneyCopper !== undefined &&
+      data.role.moneyCopper !== null
+    ) {
+      nextRole.money = Number(data.role.moneyCopper) || 0;
+    }
+    this.role = nextRole;
     if (data.inventoryCapacity) {
       this.inventoryCapacity = normalizeInventoryCapacity(data.inventoryCapacity);
     }
-    this.upgradeExp = data.upgradeExp ?? null;
-    this.skills = data.skills || [];
+    if (data.upgradeExp !== undefined) {
+      this.upgradeExp = data.upgradeExp ?? null;
+    } else if (isFreshLoad || switchingRole) {
+      this.upgradeExp = null;
+    }
+    if (Array.isArray(data.skills)) {
+      this.skills = data.skills;
+    } else if (isFreshLoad || switchingRole) {
+      this.skills = [];
+    }
     if (data.characterSkills) this.characterSkills = data.characterSkills;
-    if (data.maps) {
+    if (data.maps && (isFreshLoad || switchingRole)) {
       this.equipSets = [];
       this.allEquipTemplates.clear();
     }
@@ -1082,21 +1407,27 @@ export class CharacterStore {
       this.levelTmpls = nextLevels;
     }
 
-    const bagItems = data.bagItems || [];
-    const equipments = (data.equipments || []).map((eq) => ({
-      ...eq,
-      isEquipped: Boolean(eq.isEquipped),
-      isAppraisal: Boolean(eq.isAppraisal),
-      appraisalStats: eq.appraisalStats ?? '[]',
-      equipTmpl: eq.equipTmpl || {},
-    }));
-    if (this.isBagAutoSortEnabled) {
-      const sorted = sortBagAndEquips(bagItems, equipments);
-      this.bagItems = sorted.bagItems;
-      this.equipments = sorted.equipments;
-    } else {
-      this.bagItems = bagItems;
-      this.equipments = equipments;
+    const hasBagItems = Array.isArray(data.bagItems);
+    const hasEquipments = Array.isArray(data.equipments);
+    if (hasBagItems || hasEquipments || isFreshLoad || switchingRole) {
+      const bagItems = hasBagItems
+        ? data.bagItems
+        : isFreshLoad || switchingRole
+          ? []
+          : this.bagItems;
+      const equipments = hasEquipments
+        ? data.equipments.map((eq) => normalizeBagEquipment(eq))
+        : isFreshLoad || switchingRole
+          ? []
+          : this.equipments;
+      if (this.isBagAutoSortEnabled) {
+        const sorted = sortBagAndEquips(bagItems, equipments);
+        this.bagItems = sorted.bagItems;
+        this.equipments = sorted.equipments;
+      } else {
+        this.bagItems = bagItems;
+        this.equipments = equipments;
+      }
     }
 
     if (Array.isArray(data.gemInfo)) {
@@ -1104,7 +1435,39 @@ export class CharacterStore {
       data.gemInfo.forEach((gem) => nextGems.set(gem.id, gem));
       this.gemInfos = nextGems;
     }
-    if (data.maps) this.setMaps(data.maps);
+    if (Array.isArray(data.maps)) {
+      if (isFreshLoad || switchingRole || this.maps.length === 0) {
+        this.setMaps(data.maps);
+      } else {
+        // 同角色同步快照时，保留已通过 GET_DISPLAY_DATA(scope='map') 懒加载的地图详情与真实 NPC
+        const existingById = new Map(this.maps.map((m) => [Number(m.id), m]));
+        const mergedMaps = data.maps.map((raw) => {
+          const prev = existingById.get(Number(raw?.id));
+          if (!prev) return raw;
+          const incomingRealNpcs = parseJsonArraySafe(raw?.npcs).filter(
+            (n) => n && !['npc_yanwu', 'npc_yanwu_exit'].includes(String(n.id)),
+          );
+          const prevRealNpcs = parseJsonArraySafe(prev.npcs).filter(
+            (n) => n && !['npc_yanwu', 'npc_yanwu_exit'].includes(String(n.id)),
+          );
+          if (incomingRealNpcs.length === 0 && (prev.detailLoaded || prevRealNpcs.length > 0)) {
+            return {
+              ...prev,
+              ...raw,
+              npcs: prev.npcs,
+              monsters: raw.monsterConfig ?? raw.monsters ?? prev.monsters,
+              leaders: raw.leaderConfig ?? raw.leaders ?? prev.leaders,
+              bosses: raw.bossConfig ?? raw.bosses ?? prev.bosses,
+              costs: raw.costConfig ?? raw.costs ?? prev.costs,
+              drops: raw.dropConfig ?? raw.drops ?? prev.drops,
+              detailLoaded: Boolean(raw.detailLoaded || prev.detailLoaded),
+            };
+          }
+          return raw;
+        });
+        this.setMaps(mergedMaps);
+      }
+    }
     if (Array.isArray(data.defConstants)) {
       const nextDef = new Map();
       data.defConstants.forEach((item) => nextDef.set(item.level, item.defConstant));
@@ -1297,6 +1660,7 @@ export class CharacterStore {
    */
   setWarehouseData(warehouse) {
     if (!warehouse) return;
+    this.warehouseLoaded = true;
     this.warehouseEquips = (warehouse.equips || []).map((eq) => ({
       ...eq,
       isEquipped: false,
@@ -1364,6 +1728,8 @@ export class CharacterStore {
    */
   clearCharacterData() {
     this.viewVersion = 0;
+    this.lastRewardVersion = 0;
+    this.rewardSyncPending = false;
     this.characterSkills = null;
     this._warehouseSorted = { equip: false, prop: false, mat: false };
     this.potionCooldowns = [];
@@ -1384,6 +1750,7 @@ export class CharacterStore {
     this.equipments = [];
     this.warehouseEquips = [];
     this.warehouseItems = [];
+    this.warehouseLoaded = false;
     this.gemInfos.clear();
     this.isLoaded = false;
   }

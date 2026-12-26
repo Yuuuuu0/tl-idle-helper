@@ -41,8 +41,8 @@ export function enhanceUserscriptTradeSource(source) {
   );
 
   out = out.replace(
-    /const tradeSellMatches = \(rule,\s*entry\)\s*=>\s*typeof rule\.item === 'number'\s*\?\s*rule\.item === entry\.id\s*:\s*rule\.item === tradeCategory\(entry\.template\);/,
-    "const tradeSellMatches = (rule, entry) => typeof rule.item === 'number' ? rule.item === entry.id : tradeCategoryKey(rule.item) ? rule.item === tradeCategory(entry.template) : Boolean(rule.item) && tradeNameMatches(rule.item, entry);",
+    /(const tradeSellMatches = \(rule,\s*entry\)\s*=>[\s\S]{0,80}?)typeof rule\.item === 'number'\s*\?\s*rule\.item === entry\.id\s*:\s*rule\.item === tradeCategory\(entry\.template\)/,
+    "$1typeof rule.item === 'number' ? rule.item === entry.id : tradeCategoryKey(rule.item) ? rule.item === tradeCategory(entry.template) : Boolean(rule.item) && tradeNameMatches(rule.item, entry)",
   );
 
   out = out.replace(

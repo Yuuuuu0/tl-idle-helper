@@ -1377,4 +1377,259 @@ describe('弹窗接管全生命周期（HTTP 入口、HTML 注入、静态代理
       await gameMock.close();
     }
   });
+
+  it('适配新版 tlbb-v2 弹窗免登：Pinia session.login 自动触发、登录哨兵改写、RECONNECT_RESPONSE 轮换同步与新版静态前缀', async () => {
+    const gameMock = await startTakeoverMockGameServer();
+    const dataDir = path.join(tempRoot, 'takeover-v2-login');
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: {
+        reconnectBaseMs: 50,
+        reconnectMaxMs: 120,
+        heartbeatIntervalMs: 0,
+        watchdogIntervalMs: 0,
+        takeoverGraceMs: 200,
+      },
+    });
+    const server = new ControlServer({
+      accountManager: manager,
+      webDistDir: path.join(tempRoot, 'missing-dist'),
+      snapshotIntervalMs: 5000,
+      panelTickIntervalMs: 5000,
+    });
+    const { url, port } = await server.listen({ host: '127.0.0.1', port: 0 });
+
+    try {
+      const created = manager.createAccount({
+        label: 'v2接管号',
+        serverUrl: gameMock.serverUrl,
+        authType: 'session',
+        username: 'ld_v2_hero',
+        sessionToken: 'v2_initial_tok_001',
+        autoConnect: false,
+        autopilotEnabled: false,
+      });
+      const takeoverRes = await fetch(`${url}/api/accounts/${created.id}/takeover`, {
+        method: 'POST',
+      });
+      assert.equal(takeoverRes.status, 200);
+      const takeoverBody = await takeoverRes.json();
+      const playHtml = await (await fetch(`${url}${takeoverBody.playUrl.split('#')[0]}`)).text();
+      const scriptMatch = playHtml.match(/<script data-tl-takeover-bootstrap="1">([\s\S]*?)<\/script>/);
+      assert.ok(scriptMatch);
+
+      const sentWsFrames = [];
+      const syncRequests = [];
+      const loginCalls = [];
+      let observerCb = null;
+
+      class FakeV2WebSocket {
+        static CONNECTING = 0;
+        static OPEN = 1;
+        static CLOSING = 2;
+        static CLOSED = 3;
+        constructor(wsUrl) {
+          this.url = wsUrl;
+          this.listeners = new Map();
+        }
+        send(data) {
+          sentWsFrames.push({ url: this.url, data: String(data) });
+        }
+        addEventListener(type, fn) {
+          if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+          this.listeners.get(type).add(fn);
+        }
+        removeEventListener(type, fn) {
+          this.listeners.get(type)?.delete(fn);
+        }
+        emitMessage(data) {
+          for (const fn of [...(this.listeners.get('message') || [])]) {
+            fn({ data });
+          }
+        }
+      }
+
+      const appContainer = {};
+      const parsedLoc = new URL(`http://127.0.0.1:${port}${takeoverBody.playUrl}`);
+      const v2Sandbox = {
+        URL,
+        Request,
+        JSON,
+        Object,
+        String,
+        encodeURIComponent,
+        decodeURIComponent,
+        setInterval: () => 1,
+        clearInterval: () => {},
+        setTimeout: () => 1,
+        MutationObserver: class {
+          constructor(cb) {
+            observerCb = cb;
+          }
+          observe() {}
+          disconnect() {}
+        },
+        document: {
+          title: 'TL 挂机版',
+          documentElement: {},
+          getElementById: (id) => (id === 'app' ? appContainer : null),
+          querySelector: () => null,
+        },
+        fetch: async (input, init) => {
+          const target = typeof input === 'string' ? input : input.url;
+          syncRequests.push({ url: target, body: init?.body ? JSON.parse(init.body) : null });
+          return { ok: true };
+        },
+        addEventListener: () => {},
+        history: { replaceState: () => {} },
+        location: {
+          protocol: parsedLoc.protocol,
+          host: parsedLoc.host,
+          hostname: parsedLoc.hostname,
+          origin: parsedLoc.origin,
+          pathname: parsedLoc.pathname,
+          search: parsedLoc.search,
+          hash: parsedLoc.hash,
+          href: parsedLoc.href,
+        },
+        sessionStorage: { setItem() {}, getItem: () => null, removeItem() {} },
+        localStorage: { setItem() {}, getItem: () => null, removeItem() {} },
+        WebSocket: FakeV2WebSocket,
+      };
+      v2Sandbox.window = v2Sandbox;
+      v2Sandbox.globalThis = v2Sandbox;
+
+      vm.runInNewContext(scriptMatch[1], v2Sandbox);
+      assert.equal(typeof observerCb, 'function');
+
+      // 模拟新版 tlbb-v2 挂载 #app.__vue_app__ 与 Pinia session store，并发起 WebSocket LOGIN
+      let primarySock = null;
+      const viewRef = { value: { phase: 'offline' } };
+      appContainer.__vue_app__ = {
+        config: {
+          globalProperties: {
+            $pinia: {
+              _s: new Map([
+                [
+                  'session',
+                  {
+                    view: viewRef,
+                    login(creds) {
+                      loginCalls.push(creds);
+                      viewRef.value = { phase: 'connecting' };
+                      primarySock = new v2Sandbox.WebSocket('ws://127.0.0.1:3210/ws?multi=1');
+                      primarySock.send(
+                        JSON.stringify({
+                          type: 'LOGIN',
+                          requestId: 'req-v2-1',
+                          payload: creds,
+                        }),
+                      );
+                    },
+                  },
+                ],
+              ]),
+            },
+          },
+        },
+      };
+
+      observerCb();
+      // 再次触发验证幂等不重复登录
+      observerCb();
+      assert.equal(loginCalls.length, 1);
+      assert.equal(loginCalls[0].username, 'ld_v2_hero');
+      assert.equal(sentWsFrames.length, 1);
+
+      const rewrittenLogin = JSON.parse(sentWsFrames[0].data);
+      assert.equal(rewrittenLogin.type, 'LOGIN');
+      assert.equal(rewrittenLogin.requestId, 'req-v2-1');
+      assert.deepEqual(rewrittenLogin.payload, {
+        username: 'ld_v2_hero',
+        password: '',
+        sessionToken: 'v2_initial_tok_001',
+      });
+
+      // 验证新版游玩中途闪断触发 RECONNECT_RESPONSE 轮换新 sessionToken 时同步回后端
+      primarySock.emitMessage(
+        JSON.stringify({
+          type: 'RECONNECT_RESPONSE',
+          success: true,
+          data: { username: 'ld_v2_hero', sessionToken: 'v2_reconnected_tok_999', status: 'HAS_ROLE' },
+        }),
+      );
+      assert.equal(syncRequests.length, 1);
+      assert.deepEqual(syncRequests[0].body, { sessionToken: 'v2_reconnected_tok_999' });
+
+      // 验证新增 /maps/* 与 /online-lottery/* 静态资源路径也被重写至官方静态 CDN
+      await v2Sandbox.fetch('/maps/luoyang.webp');
+      await v2Sandbox.fetch('/online-lottery/fashion-ticket.png');
+      assert.equal(syncRequests[1].url, 'https://tlbb-cdn.example.com/maps/luoyang.webp');
+      assert.equal(syncRequests[2].url, 'https://tlbb-cdn.example.com/online-lottery/fashion-ticket.png');
+
+      // 验证当 vueApp 存在但未暴露 $pinia._s.get('session') 时，DOM 表单兜底分支依然能自动填表提交
+      let domSubmitted = false;
+      let domObserverCb = null;
+      const userInp = {
+        value: '',
+        disabled: false,
+        events: [],
+        dispatchEvent(ev) {
+          this.events.push(ev.type);
+        },
+      };
+      const passInp = {
+        value: '',
+        disabled: false,
+        events: [],
+        dispatchEvent(ev) {
+          this.events.push(ev.type);
+        },
+      };
+      const fakeForm = {
+        querySelector(sel) {
+          if (sel === 'input[aria-label="账号"]') return userInp;
+          if (sel === 'input[aria-label="密码"]') return passInp;
+          return null;
+        },
+        requestSubmit() {
+          domSubmitted = true;
+        },
+      };
+      const domSandbox = {
+        ...v2Sandbox,
+        Event: class {
+          constructor(type) {
+            this.type = type;
+          }
+        },
+        MutationObserver: class {
+          constructor(cb) {
+            domObserverCb = cb;
+          }
+          observe() {}
+          disconnect() {}
+        },
+        document: {
+          title: 'TL 挂机版',
+          documentElement: {},
+          getElementById: (id) => (id === 'app' ? { __vue_app__: { config: {} } } : null),
+          querySelector: (sel) => (sel === 'form.login[aria-label="账号登录"]' ? fakeForm : null),
+        },
+      };
+      domSandbox.window = domSandbox;
+      domSandbox.globalThis = domSandbox;
+      vm.runInNewContext(scriptMatch[1], domSandbox);
+      assert.equal(domSubmitted, true, 'vueApp 存在但无 Pinia session 时应走 DOM 表单自动提交兜底');
+      assert.equal(userInp.value, 'ld_v2_hero');
+      assert.equal(passInp.value, '__TL_TAKEOVER_LOGIN__');
+      assert.equal(domObserverCb, null, '首轮同步自动提交成功后不应再挂载多余 MutationObserver');
+
+      await fetch(`${url}/api/accounts/${created.id}/takeover/close`, { method: 'POST' });
+    } finally {
+      await server.close();
+      manager.shutdown();
+      await gameMock.close();
+    }
+  });
 });

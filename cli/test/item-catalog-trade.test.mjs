@@ -11,11 +11,13 @@ import {
   extractBundleUrlsFromHtml,
   extractEquipmentsFromFrontendBundle,
   extractItemsFromFrontendBundle,
+  extractSubChunkUrlsFromBundle,
 } from '../src/item-catalog.mjs';
 import {
   DEFAULT_SCRIPT_PATH,
   TRADE_MAX_RULES,
   createHeadlessRuntime,
+  enhanceUserscriptTradeSource,
 } from '../src/runtime-loader.mjs';
 import { ScriptUpdater } from '../src/script-updater.mjs';
 import { ControlServer } from '../src/server.mjs';
@@ -685,5 +687,72 @@ describe('商会上架规则扩容（200 条）与无背包盲选/按名称匹�
     assert.equal(syncRes.summary.onlineAccountLabel, '空闲小号');
     assert.equal(busyMain.sent.length, 0, '不应向有在途请求的大号连接叠发商会扫描查询');
     assert.ok(idleAlt.sent.some((s) => s.type === 'MARKET_COMMAND'));
+  });
+
+  it('syncFromGameFrontend 适配新版 tlbb-v2 一/二级 Vite 分包提取，排除 Icon_/SW，且兼容上游 2.4.x 语法', async () => {
+    const mainBundle =
+      'const sw=new URL("/static-cache-sw.js",location.origin);const __vite__mapDeps=["assets/art-C3N0LyKd.js","assets/Icon_GoldenLock-fzn80gAD.js","assets/model-viewer-BCOxnbDB.js","assets/service-window-B_0NPMwc.js","assets/utility-sources-CLQfCJAs.js"];';
+    const subUrls = extractSubChunkUrlsFromBundle(
+      mainBundle,
+      'https://tl2.jayczee.top:11212/assets/index-Djr7_eTw.js',
+    );
+    assert.deepEqual(subUrls, [
+      'https://tl2.jayczee.top:11212/assets/utility-sources-CLQfCJAs.js',
+      'https://tl2.jayczee.top:11212/assets/service-window-B_0NPMwc.js',
+    ]);
+
+    const mockFetch = async (targetUrl) => {
+      const u = String(targetUrl);
+      if (u.endsWith('/')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => '<script type="module" src="/assets/index-Djr7_eTw.js"></script>',
+        };
+      }
+      if (u.endsWith('/assets/index-Djr7_eTw.js')) {
+        return { ok: true, status: 200, text: async () => mainBundle };
+      }
+      if (u.endsWith('/assets/utility-sources-CLQfCJAs.js')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            'const e={items:[{id:20307999,name:"新版流彩发型图",price:398}]};export{e as h};',
+        };
+      }
+      if (u.endsWith('/assets/service-window-B_0NPMwc.js')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => 'import("./workshop-panel-Deo10lLv.js");',
+        };
+      }
+      if (u.endsWith('/assets/workshop-panel-Deo10lLv.js')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            'const Eu=20319998,it={id:Eu,name:"新版秦皇秘珠",desc:"测试二级分包常量道具"};',
+        };
+      }
+      return { ok: false, status: 404, text: async () => '' };
+    };
+
+    const catalog = new ItemCatalog({ fetchImpl: mockFetch });
+    const res = await catalog.syncFromGameFrontend('https://tl2.jayczee.top:11212');
+    assert.equal(res.fetched, true);
+    assert.equal(res.extractedCount, 2);
+    const snapItems = catalog.getSnapshot().items;
+    assert.ok(snapItems.some((i) => i.id === 20307999 && i.name === '新版流彩发型图'));
+    assert.ok(snapItems.some((i) => i.id === 20319998 && i.name === '新版秦皇秘珠'));
+
+    const upstream24Sample =
+      "const tradeSellMatches = (rule, entry) => !isExtractionCharm(entry.id) && (typeof rule.item === 'number'\n      ? rule.item === entry.id : rule.item === tradeCategory(entry.template));";
+    const enhanced = enhanceUserscriptTradeSource(upstream24Sample);
+    assert.ok(
+      enhanced.includes('!isExtractionCharm(entry.id) && (') &&
+        enhanced.includes('Boolean(rule.item) && tradeNameMatches(rule.item, entry));'),
+    );
   });
 });

@@ -1731,7 +1731,7 @@ export class AccountSession extends EventEmitter {
             sect: Number(role.sect) || 0,
             mapId: Number(role.mapId) || 0,
             mapName: currentMap?.name || String(role.mapId ?? ''),
-            money: Number(role.money) || 0,
+            money: Number(role.money ?? role.moneyCopper ?? 0) || 0,
             yuanbao: Number(role.yuanbao) || 0,
             combatPower: Number(this.characterStore.combatPower) || 0,
           }

@@ -236,7 +236,7 @@ function sendRecycleCommand(session, payload, timeoutMs) {
       if (packet?.type !== 'RECYCLE_RESPONSE' && packet?.type !== 'ERROR') return;
       const rid = packet.requestId ?? packet.data?.requestId;
       if (rid !== requestId) return;
-      if (packet.success) finish(null, packet.data || {});
+      if (packet.type === 'RECYCLE_RESPONSE' && packet.success !== false) finish(null, packet.data || {});
       else finish(fail(packet.message || '回收操作失败', packet.errorCode || 'OPERATION_FAILED'));
     };
     const onStateChange = ({ connectionState }) => {
@@ -398,8 +398,10 @@ export async function executeItemRecycle({
     if (receipt) {
       result.receipt = { gift: receipt.gift || 0, cotton: receipt.cotton || 0, mithril: receipt.mithril || 0 };
     }
-    if (commitData?.roleInfo) {
+    if (commitData?.roleInfo?.role) {
       store.setCharacterData(commitData.roleInfo);
+    } else if (commitData?.role) {
+      store.setCharacterData(commitData);
     } else {
       await sendGameCommand(session, 'ROLE_SYNC', {}, 'ROLE_SYNC_RESPONSE', commandTimeoutMs).catch(() => {});
     }

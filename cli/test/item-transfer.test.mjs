@@ -10,7 +10,7 @@ import { AccountManager } from '../src/account-manager.mjs';
 import { DEFAULT_SCRIPT_PATH } from '../src/runtime-loader.mjs';
 import { ScriptUpdater } from '../src/script-updater.mjs';
 import { ControlServer } from '../src/server.mjs';
-import { executeItemTransfer } from '../src/item-transfer.mjs';
+import { buildItemTransferPreview, executeItemTransfer } from '../src/item-transfer.mjs';
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tl-cli-test-item-transfer-'));
 
@@ -2480,5 +2480,151 @@ describe('小号未绑定物品通过商会 1 铜币定向交易一键归集全�
     assert.equal(altInventoryAttempts, 2, '小号首次 inventory 超时后应自动发起重试并接纳迟到首包');
     assert.equal(res.transferredSlots, 1);
     assert.equal(res.claimedSlots, 1);
+
+    // 验证 tlbb-v2 适配：64 位 exactId、旧数值 gearProfile 配装保护兼容、moneyCopper、ROLE_SYNC 嵌套 roleInfo 与省略 success
+    const exactBagId = '9007199254740993';
+    const exactProtectedEqId = '9007199254740995';
+    const legacyProtectedNumId = 778899;
+    let v2Arrived = false;
+    const v2CreatedAssets = [];
+
+    const v2Main = createMockSession(
+      { id: 'main_v2_it', roleTag: 'main', roleId: '320', nickname: '芷理', money: 0 },
+      (sess, type, payload) => {
+        const reply = (pkt) => setImmediate(() => sess.gameClient.emit('packet', pkt));
+        if (type === 'ROLE_SYNC') {
+          reply({
+            type: 'ROLE_SYNC_RESPONSE',
+            data: {
+              roleInfo: {
+                role: { id: '320', nickname: '芷理', moneyCopper: '500' },
+                bagItems: v2Arrived
+                  ? [{ id: 9902, exactId: '9007199254741111', itemId: 5007, count: 5, isBound: false, itemTmpl: { id: 5007, name: '棉布碎片' } }]
+                  : [],
+                equipments: [],
+              },
+            },
+          });
+          return;
+        }
+        if (type !== 'MARKET_COMMAND') return;
+        if (payload.action === 'mine') {
+          const claims = sess._v2Claim ? [{ id: 'vc1', assets: [{ kind: 'BAG', bag: { itemId: 5007, count: 5 } }] }] : [];
+          reply({ type: 'MARKET_RESPONSE', data: { action: 'mine', requestId: payload.requestId, listings: [], claims, claimTotal: claims.length } });
+        } else if (payload.action === 'buy') {
+          sess._v2Claim = true;
+          reply({
+            type: 'MARKET_RESPONSE',
+            data: { action: 'buy', requestId: payload.requestId, roleInfo: { role: { id: '320', moneyCopper: '499' } } },
+          });
+        } else if (payload.action === 'claim') {
+          sess._v2Claim = false;
+          v2Arrived = true;
+          reply({ type: 'MARKET_RESPONSE', data: { action: 'claim', requestId: payload.requestId } });
+        }
+      },
+    );
+    delete v2Main.characterStore.role.money;
+    v2Main.characterStore.role.moneyCopper = '500';
+
+    const v2Alt = createMockSession(
+      {
+        id: 'alt_v2_it',
+        roleTag: 'alt',
+        roleId: '763',
+        nickname: '小号乙',
+        bagItems: [
+          { id: 9007199254740992, exactId: exactBagId, itemId: 5007, count: 5, isBound: false, itemTmpl: { id: 5007, name: '棉布碎片' } },
+        ],
+      },
+      (sess, type, payload) => {
+        if (type !== 'MARKET_COMMAND') return;
+        const reply = (pkt) => setImmediate(() => sess.gameClient.emit('packet', pkt));
+        if (payload.action === 'inventory') {
+          reply({
+            type: 'MARKET_RESPONSE',
+            data: {
+              action: 'inventory',
+              requestId: payload.requestId,
+              assets: [
+                {
+                  kind: 'BAG',
+                  exactId: '',
+                  bag: { id: 9007199254740992, exactId: exactBagId, itemId: 5007, count: 5, isBound: false },
+                  display: { itemName: '棉布碎片', itemTmpl: { id: 5007, name: '棉布碎片' } },
+                },
+                {
+                  kind: 'EQUIP',
+                  equip: { id: legacyProtectedNumId, exactId: exactProtectedEqId, tmplId: 101, isBound: false, isEquipped: false, isLocked: false },
+                  display: { equipName: '配装保留护腕', equipTmpl: { id: 101, name: '配装保留护腕' } },
+                },
+              ],
+            },
+          });
+        } else if (payload.action === 'mine') {
+          reply({ type: 'MARKET_RESPONSE', data: { action: 'mine', requestId: payload.requestId, listings: [], claims: [], claimTotal: 0 } });
+        } else if (payload.action === 'create') {
+          v2CreatedAssets.push(payload.assets[0]);
+          reply({ type: 'MARKET_RESPONSE', data: { action: 'create', requestId: payload.requestId, listingId: 'LV2_1' } });
+        }
+      },
+    );
+    v2Alt.characterStore.equipments = [
+      {
+        id: legacyProtectedNumId,
+        exactId: exactProtectedEqId,
+        tmplId: 101,
+        isBound: false,
+        isEquipped: false,
+        isLocked: false,
+        equipTmpl: { id: 101, name: '配装保留护腕', reqLevel: 50 },
+      },
+    ];
+    // gearProfile 仍保存旧数值 ID，预览与实时执行校验均应拦截该 exactId 装备
+    v2Alt.controller.gearProfile = { loadouts: { main: [legacyProtectedNumId] } };
+
+    const v2Sessions = new Map([
+      ['main_v2_it', v2Main],
+      ['alt_v2_it', v2Alt],
+    ]);
+    const v2Manager = {
+      sessions: v2Sessions,
+      requireSession: (id) => v2Sessions.get(id),
+      listSummaries: () => [],
+    };
+
+    const preview = buildItemTransferPreview({
+      accountManager: v2Manager,
+      normalizeServerUrl: (u) => u,
+      mainAccountId: 'main_v2_it',
+    });
+    assert.equal(preview.mainAccount.role.money, 500);
+    const altPreviewItems = preview.sourceAccounts[0].items;
+    const bagPreview = altPreviewItems.find((x) => x.kind === 'BAG');
+    const eqPreview = altPreviewItems.find((x) => x.kind === 'EQUIP');
+    assert.equal(bagPreview.id, exactBagId);
+    assert.equal(eqPreview.id, exactProtectedEqId);
+    assert.equal(eqPreview.tradable, false);
+    assert.equal(eqPreview.disabledReason, '配装方案保留');
+
+    const v2Exec = await executeItemTransfer({
+      accountManager: v2Manager,
+      normalizeServerUrl: (u) => u,
+      mainAccountId: 'main_v2_it',
+      items: [
+        { accountId: 'alt_v2_it', kind: 'BAG', id: exactBagId, count: 5, itemId: 5007 },
+        { accountId: 'alt_v2_it', kind: 'EQUIP', id: exactProtectedEqId, count: 1, itemId: 101 },
+      ],
+      commandTimeoutMs: 500,
+      busyWaitTimeoutMs: 50,
+    });
+    assert.equal(v2Exec.ok, true);
+    assert.equal(v2Exec.transferredSlots, 1);
+    assert.equal(v2Exec.claimedSlots, 1);
+    assert.equal(v2Exec.skippedSlots, 1);
+    assert.deepEqual(v2CreatedAssets, [{ kind: 'BAG', id: exactBagId, count: 5 }]);
+    const skippedEq = v2Exec.accountResults[0].items.find((x) => x.kind === 'EQUIP');
+    assert.equal(skippedEq.status, 'skipped');
+    assert.equal(skippedEq.reason, '配装方案保留');
   });
 });
