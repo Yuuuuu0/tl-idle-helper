@@ -385,7 +385,7 @@ async function handleOk() {
           </div>
           <code class="oauth-command-code">{{ OAUTH_EXTRACT_COMMAND }}</code>
           <div class="oauth-guide-steps">
-            在已登录游戏的浏览器页面按 F12 打开控制台，粘贴并回车执行上方命令，然后将剪贴板中的 JSON 直接粘贴到下方输入框。
+            在已登录进入角色的浏览器游戏页面按 F12 打开控制台（Console），粘贴并回车执行上方命令（约 1 秒自动提取写入剪贴板），然后将剪贴板中的 JSON 直接粘贴到下方输入框。
           </div>
         </div>
 
@@ -571,6 +571,8 @@ async function handleOk() {
 
 .oauth-command-code {
   display: block;
+  max-height: 76px;
+  overflow-y: auto;
   padding: 8px 10px;
   border-radius: 6px;
   background: #0d0e12;

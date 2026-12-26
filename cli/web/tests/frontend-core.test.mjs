@@ -19,7 +19,7 @@ import {
   formatSectName,
   formatStatsCoins,
 } from '../src/utils/format.js';
-import { CLONE_SECTIONS, CONNECTION_STATE_META } from '../src/constants/matrix.js';
+import { CLONE_SECTIONS, CONNECTION_STATE_META, OAUTH_EXTRACT_COMMAND } from '../src/constants/matrix.js';
 import { RemoteControllerProxy } from '../src/bridge/remote-controller.js';
 import { parseGameSessionJson, resolveSessionJsonForSubmit } from '../src/utils/session-parser.js';
 import {
@@ -1881,4 +1881,148 @@ test('AccountSidebar 归集入口聚合元宝与金币并按可归集币种智�
     const hit = content.match(EMOJI_RE);
     assert.equal(hit, null, `${rel} 不得包含 Emoji：${hit?.[0]}`);
   }
+});
+
+test('OAUTH_EXTRACT_COMMAND 同时支持旧版 sessionStorage 秒回与新版 tlbb-v2 内存会话重连提取', async () => {
+  const vm = await import('node:vm');
+
+  // 1. 旧版或已缓存 sessionStorage 快速返回
+  let copied1 = '';
+  const sb1 = {
+    copy: (v) => {
+      copied1 = v;
+    },
+    sessionStorage: {
+      getItem: (k) => (k === 'game_session' ? '{"username":"u1","sessionToken":"tok_cached"}' : null),
+      setItem() {},
+    },
+    document: { querySelector: () => null },
+  };
+  await vm.runInNewContext(`(async () => { ${OAUTH_EXTRACT_COMMAND}; })()`, sb1);
+  assert.deepEqual(JSON.parse(copied1), { username: 'u1', sessionToken: 'tok_cached' });
+
+  // 2. 新版 tlbb-v2 Pinia session 内存态始终实时重连提取最新 sessionToken（不读写陈旧 sessionStorage，也不泄漏 2.5s 定时器）
+  let copied2 = '';
+  const cache2 = new Map([
+    ['game_session', '{"username":"stale_user","sessionToken":"stale_tok_should_be_ignored"}'],
+  ]);
+  let activePrimaryWs = null;
+  let issuedSeq = 0;
+
+  class MockV2Ws {
+    constructor(url) {
+      this.url = url;
+      this.listeners = [];
+    }
+    send(data) {
+      const pkt = JSON.parse(data);
+      if (pkt.type === 'RECONNECT') {
+        setTimeout(() => {
+          issuedSeq += 1;
+          const reply = JSON.stringify({
+            type: 'RECONNECT_RESPONSE',
+            success: true,
+            data: {
+              username: pkt.payload.username,
+              sessionToken: `v2_fresh_tok_${issuedSeq}`,
+              status: 'HAS_ROLE',
+            },
+          });
+          for (const fn of this.listeners) fn({ data: reply });
+        }, 5);
+      }
+    }
+    addEventListener(type, fn) {
+      if (type === 'message') this.listeners.push(fn);
+    }
+    close() {
+      // 模拟 tlbb-v2 ZS.disconnected -> connect -> RECONNECT
+      setTimeout(() => {
+        const reconnectWs = new MockV2Ws('wss://tl2.jayczee.top:11212/ws?multi=1');
+        activePrimaryWs = reconnectWs;
+        reconnectWs.send(
+          JSON.stringify({
+            type: 'RECONNECT',
+            requestId: 'r1',
+            payload: { username: 'ld_main', sessionToken: `v2_mem_tok_${issuedSeq}` },
+          }),
+        );
+      }, 5);
+    }
+  }
+  activePrimaryWs = new MockV2Ws('wss://tl2.jayczee.top:11212/ws?multi=1');
+
+  const activeTimers = new Set();
+  const trackedSetTimeout = (fn, ms) => {
+    const id = setTimeout(() => {
+      activeTimers.delete(id);
+      fn();
+    }, ms);
+    activeTimers.add(id);
+    return id;
+  };
+  const trackedClearTimeout = (id) => {
+    activeTimers.delete(id);
+    clearTimeout(id);
+  };
+
+  const sb2 = {
+    JSON,
+    String,
+    Error,
+    Promise,
+    setTimeout: trackedSetTimeout,
+    clearTimeout: trackedClearTimeout,
+    WebSocket: MockV2Ws,
+    copy: (v) => {
+      copied2 = v;
+    },
+    sessionStorage: {
+      getItem: (k) => cache2.get(k) ?? null,
+      setItem: (k, v) => cache2.set(k, v),
+    },
+    document: {
+      querySelector: (sel) =>
+        sel === '#app'
+          ? {
+              __vue_app__: {
+                config: {
+                  globalProperties: {
+                    $pinia: {
+                      _s: new Map([
+                        [
+                          'session',
+                          {
+                            view: { phase: 'online' },
+                            command(type, payload) {
+                              activePrimaryWs.send(JSON.stringify({ type, payload }));
+                              return true;
+                            },
+                          },
+                        ],
+                      ]),
+                    },
+                  },
+                },
+              },
+            }
+          : null,
+    },
+  };
+
+  // 第一次提取：忽略残余旧 sessionStorage，拿到 v2_fresh_tok_1 且无悬空 2.5s 兜底定时器
+  await vm.runInNewContext(`(async () => { ${OAUTH_EXTRACT_COMMAND}; })()`, sb2);
+  assert.deepEqual(JSON.parse(copied2), {
+    username: 'ld_main',
+    sessionToken: 'v2_fresh_tok_1',
+  });
+  assert.equal(activeTimers.size, 0, '提取完成后所有超时与兜底定时器必须彻底清理');
+
+  // 同一页面 token 轮换后第二次执行提取：必须拿到最新轮换的 v2_fresh_tok_2 而非上一次旧值
+  await vm.runInNewContext(`(async () => { ${OAUTH_EXTRACT_COMMAND}; })()`, sb2);
+  assert.deepEqual(JSON.parse(copied2), {
+    username: 'ld_main',
+    sessionToken: 'v2_fresh_tok_2',
+  });
+  assert.equal(activeTimers.size, 0);
 });

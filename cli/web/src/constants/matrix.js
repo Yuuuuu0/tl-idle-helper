@@ -23,8 +23,9 @@ export const SERVER_PRESETS = [
   { label: '三区 · tl3', value: 'https://tl3.jayczee.top:11212' },
 ];
 
-/** 浏览器 F12 提取主账号 Session 的快捷命令 */
-export const OAUTH_EXTRACT_COMMAND = "copy(sessionStorage.getItem('game_session'))";
+/** 浏览器 F12 提取主账号 Session 的快捷命令（新版 tlbb-v2 走内存会话实时重连握手提取，旧版回退 sessionStorage） */
+export const OAUTH_EXTRACT_COMMAND =
+  "copy(await (async()=>{const s=document.querySelector('#app')?.__vue_app__?.config?.globalProperties?.$pinia?._s?.get('session');if(!s){const c=sessionStorage.getItem('game_session');if(c)return c;throw new Error('未检测到已登录的游戏会话，请先登录进入角色后再执行');}const v=s?.view?.value??s?.view;if(!s?.command||v?.phase!=='online')throw new Error('请先在页面登录并进入游戏角色后再执行');return new Promise((ok,no)=>{const raw=WebSocket.prototype.send;let sock=null,done=false,fbTm=0;const end=(e,r)=>{if(done)return;done=true;WebSocket.prototype.send=raw;clearTimeout(tm);clearTimeout(fbTm);e?no(e):ok(r);};const tm=setTimeout(()=>end(new Error('提取超时，请重试')),10000);WebSocket.prototype.send=function(d){if(!sock&&String(this.url||'').indexOf('lane=')===-1){sock=this;setTimeout(()=>sock.close(),0);return;}try{const p=JSON.parse(d);if(p?.type==='RECONNECT'&&p.payload?.sessionToken){const fb=JSON.stringify({username:p.payload.username,sessionToken:p.payload.sessionToken});this.addEventListener('message',ev=>{try{const m=JSON.parse(ev.data);if(m?.type==='LOGIN_FAILED'||(m?.type==='RECONNECT_RESPONSE'&&m.success===false)){end(new Error(m.message||'登录会话已失效，请重新登录后提取'));return;}if(m?.type==='RECONNECT_RESPONSE'&&m.data?.sessionToken){end(null,JSON.stringify({username:m.data.username||p.payload.username,sessionToken:m.data.sessionToken}));}}catch{}});fbTm=setTimeout(()=>{if(!done)end(null,fb);},2500);}}catch{}return raw.apply(this,arguments);};if(s.command('CHAT_HISTORY',{})===false)end(new Error('当前连接未就绪，请稍后重试'));});})())";
 
 /**
  * 连接状态展示元信息映射（严格对齐 api-contract.md connectionState 枚举）。

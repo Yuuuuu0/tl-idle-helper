@@ -82,10 +82,7 @@ ssh -N -L 3210:127.0.0.1:3210 user@your-vps-ip
 - **子账号（供养小号）**：点击右上角「新增账号」，选择「子账号（账密直连）」，填入区服（如 `https://tl2.jayczee.top:11212`）及账号密码即可连接。
 - **主账号（LinuxDo OAuth 大号）**：
   1. 先在本机浏览器打开游戏网页完成 OAuth 登录并进入角色；
-  2. 打开浏览器开发者工具（F12 -> Console），粘贴弹窗提供的提取命令并回车：
-     ```js
-     copy(sessionStorage.getItem('game_session'))
-     ```
+  2. 打开浏览器开发者工具（F12 -> Console），在控制台点击「复制提取命令」粘贴并回车（兼容新版内存会话自动重连提取与旧版 `sessionStorage` 秒回）；
   3. 在「新增账号」中选择「主账号（OAuth Session）」，将剪贴板内容粘贴到 JSON 输入框，系统会自动识别回填 `username` 与 `sessionToken`；保存连接后即可接管（注意：切勿在浏览器点击“退出登录”，直接关闭标签页即可保持 `sessionToken` 有效）。
 
 ### 2. 过夜断线自动重连与自动恢复托管
