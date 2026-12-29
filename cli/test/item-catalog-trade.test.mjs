@@ -60,6 +60,11 @@ describe('ItemCatalog 游戏物品清单采集、去重升级与持久化', () =
       { id: 98011, name: '重楼戒', type: 3 },
     ]);
     assert.equal(addedEquip, 0);
+
+    // 验证五维洗髓丹（id=98051000, type=2）不会被误归入宝石分类，而保持消耗道具分类
+    catalog.ingestItems([{ id: 98051000, name: '洗髓丹', type: 2, reqLevel: 30 }]);
+    const xisui = catalog.getSnapshot().items.find((i) => i.id === 98051000);
+    assert.equal(xisui?.category, 'consumable');
   });
 
   it('无 ID 种子条目在收到服务端协议包后原地升级为真实 itemId 且持久化恢复正常', () => {

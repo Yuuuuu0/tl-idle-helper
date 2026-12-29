@@ -127,7 +127,7 @@ export function inferItemCategory(raw) {
     gemType.length > 0 ||
     (id >= 4000 && id <= 4199) ||
     (id >= 50100000 && id <= 50999999) ||
-    (id >= 98051000 && id <= 98051999) ||
+    (id >= 98051011 && id <= 98051099) ||
     /(?:冥晶?石|(?:红|黄|蓝|绿|黑)宝石)[(（]\d+级/.test(name)
   ) {
     return 'gem';
@@ -537,7 +537,7 @@ export class ItemCatalog extends EventEmitter {
       if (raw?.lastSyncedAt) this.lastSyncedAt = raw.lastSyncedAt;
       if (Array.isArray(raw?.items)) {
         for (const item of raw.items) {
-          this._upsertOne(item);
+          this._upsertOne(item && typeof item === 'object' ? { ...item, category: undefined } : item);
         }
       }
       if (Array.isArray(raw?.equipments)) {
