@@ -110,4 +110,10 @@ test('GemSynthModal 监听开关与账号 ID 时不因账户快照对象引用�
     true,
     '手动刷新背包默认不应覆盖用户尚未保存的表单开关',
   );
+  assert.equal(
+    source.includes('五维类宝石（体力 / 力量 / 灵气 / 身法 / 定力）') &&
+      source.includes("f.group === 'primary'"),
+    true,
+    '应独立渲染五维类宝石分组并在全选基础中覆盖 primary 分组',
+  );
 });

@@ -228,6 +228,7 @@ const enrichedFamilies = computed(() => {
 
 const attackFamilies = computed(() => enrichedFamilies.value.filter((f) => f.group === 'attack'));
 const defenseFamilies = computed(() => enrichedFamilies.value.filter((f) => f.group === 'defense'));
+const primaryFamilies = computed(() => enrichedFamilies.value.filter((f) => f.group === 'primary'));
 const advancedFamilies = computed(() => enrichedFamilies.value.filter((f) => f.group === 'advanced'));
 
 const advancedSelectedCount = computed(
@@ -441,10 +442,10 @@ function selectInBagOnly() {
   };
 }
 
-/** 全选基础攻防宝石 */
+/** 全选基础攻防与五维宝石 */
 function selectAllBasic() {
   const basics = enrichedFamilies.value
-    .filter((f) => f.group === 'attack' || f.group === 'defense')
+    .filter((f) => f.group === 'attack' || f.group === 'defense' || f.group === 'primary')
     .map((f) => f.family);
   formConfig.value = {
     ...formConfig.value,
@@ -1180,6 +1181,48 @@ function handleClose() {
             </div>
           </div>
 
+          <!-- 五维类 -->
+          <div v-if="primaryFamilies.length" class="family-group">
+            <div class="group-heading">
+              <Sparkles :size="13" class="icon-cyan" />
+              <span>五维类宝石（体力 / 力量 / 灵气 / 身法 / 定力）</span>
+            </div>
+            <div class="family-grid family-grid--5">
+              <button
+                v-for="item in primaryFamilies"
+                :key="item.family"
+                type="button"
+                class="family-chip"
+                :class="{
+                  'family-chip--checked': item.checked,
+                  'family-chip--stocked': item.totalInRange > 0,
+                }"
+                :disabled="executing"
+                @click="toggleFamily(item.family)"
+              >
+                <div class="chip-top">
+                  <span class="chip-check">
+                    <Check v-if="item.checked" :size="11" />
+                  </span>
+                  <strong class="chip-name">{{ item.family }}</strong>
+                  <span class="chip-attr">{{ item.attrLabel }}</span>
+                </div>
+                <div class="chip-stock tabular-nums">
+                  <template v-if="item.inRangeLevels.length">
+                    <span
+                      v-for="lv in item.inRangeLevels"
+                      :key="lv.level"
+                      class="lv-pill"
+                    >
+                      {{ lv.level }}级×{{ lv.total }}
+                    </span>
+                  </template>
+                  <span v-else class="lv-empty">背包无 ≥3 级</span>
+                </div>
+              </button>
+            </div>
+          </div>
+
           <!-- 进阶类（纯净宝石与单属性冥石，可折叠） -->
           <a-collapse v-model:activeKey="advancedExpanded" ghost class="advanced-collapse">
             <a-collapse-panel
@@ -1492,6 +1535,10 @@ function handleClose() {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 7px;
+}
+
+.family-grid--5 {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
 }
 
 .family-chip {
@@ -1819,6 +1866,10 @@ function handleClose() {
   color: #ffb454;
 }
 
+.icon-cyan {
+  color: #79d2f2;
+}
+
 .text-crimson,
 .kpi-value--crimson {
   color: #ff8c98;
@@ -2069,7 +2120,8 @@ function handleClose() {
   .config-grid {
     grid-template-columns: 1fr;
   }
-  .family-grid {
+  .family-grid,
+  .family-grid--5 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .kpi-grid,
