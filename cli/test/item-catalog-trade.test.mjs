@@ -34,20 +34,23 @@ after(() => {
 });
 
 describe('ItemCatalog 游戏物品清单采集、去重升级与持久化', () => {
-  it('内置基准库覆盖全量 420 种宝石、棉布秘银、珍兽技能书与门派残页，且严格过滤装备模板', () => {
+  it('内置基准库覆盖全量 465 种宝石、棉布秘银、珍兽技能书与门派残页，且严格过滤装备模板', () => {
     const catalogPath = path.join(tempRoot, 'catalog-seed.json');
     const catalog = new ItemCatalog({ filePath: catalogPath });
     const snap = catalog.getSnapshot();
 
-    assert.ok(snap.totalCount >= 470, `预期内置物品不少于 470 项，实际 ${snap.totalCount}`);
+    assert.ok(snap.totalCount >= 515, `预期内置物品不少于 515 项，实际 ${snap.totalCount}`);
     const gemCat = snap.categories.find((c) => c.key === 'gem');
-    assert.equal(gemCat.count, 420);
+    assert.equal(gemCat.count, 465);
 
-    // 验证代表性物品存在
+    // 验证代表性物品与新增五维宝石存在
     const byName = new Map(snap.items.map((i) => [i.name, i]));
     assert.equal(byName.get('棉布碎片')?.id, 5007);
     assert.equal(byName.get('秘银碎片')?.id, 5016);
     assert.equal(byName.get('猫眼石(1级)')?.id, 4000);
+    assert.equal(byName.get('黄宝石(1级)')?.id, 98051011);
+    assert.equal(byName.get('红宝石(3级)')?.id, 98051033);
+    assert.equal(byName.get('绿宝石(9级)')?.id, 98051095);
     assert.ok(byName.has('珍兽技能书·猛击'));
     assert.ok(byName.has('少林技能秘籍残页'));
 

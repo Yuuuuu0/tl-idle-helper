@@ -36,6 +36,11 @@ const GEM_SUBTYPE_ATTR = {
   20: 'fire_ignore_def',
   21: 'poison_ignore_def',
   22: 'holy_ignore_def',
+  23: 'strength',
+  24: 'spirit',
+  25: 'vitality',
+  26: 'concentration',
+  27: 'agility',
 };
 
 /** 装备强化等级对应的基础属性百分比加成表 */

@@ -8,12 +8,15 @@ import { WebSocketServer } from 'ws';
 import { AccountManager } from '../src/account-manager.mjs';
 import { CharacterStore } from '../src/character-store.mjs';
 import {
+  GEM_FAMILY_CATALOG,
   HIGH_SYNTH_CHARM_ID,
   LOW_SYNTH_CHARM_ID,
+  SECT_GEM_PRESETS,
   appendRunToGemSynthHistory,
   buildGemSynthPreview,
   getOptimalStepPlan,
   normalizeGemSynthConfig,
+  parseSynthesizableBagGem,
   selectNextSynthCandidate,
   summarizeGemSynthHistory,
 } from '../src/gem-synth.mjs';
@@ -416,6 +419,82 @@ describe('背包高阶宝石一键最优合成：纯策略与筛选单元测试'
     assert.equal(candidate.family, '红晶石');
     assert.deepEqual(candidate.gemBagItemIds, [5, 6]);
     assert.equal(candidate.mixedBound, true);
+  });
+
+  it('支持五维类新宝石目录、九大门派内外功智能预设及无 itemTmpl 增量回包内置兜底识别', () => {
+    const primaryCatalog = GEM_FAMILY_CATALOG.filter((item) => item.group === 'primary');
+    assert.deepEqual(
+      primaryCatalog.map((item) => [item.family, item.attrLabel, item.gemType]),
+      [
+        ['红宝石', '体力', '命运宝石'],
+        ['黄宝石', '力量', '命运宝石'],
+        ['蓝宝石', '灵气', '命运宝石'],
+        ['绿宝石', '身法', '命运宝石'],
+        ['黑宝石', '定力', '命运宝石'],
+      ],
+    );
+
+    // 外功门派（少林/明教/丐帮/天山）：红宝石 + 黄宝石 + 绿宝石，不含蓝宝石与黑宝石
+    for (const sectId of [1, 2, 3, 8]) {
+      const families = SECT_GEM_PRESETS[sectId].families;
+      assert.equal(families.includes('红宝石'), true);
+      assert.equal(families.includes('黄宝石'), true);
+      assert.equal(families.includes('绿宝石'), true);
+      assert.equal(families.includes('蓝宝石'), false);
+      assert.equal(families.includes('黑宝石'), false);
+    }
+
+    // 内功门派（武当/峨眉/星宿/逍遥）：红宝石 + 蓝宝石 + 绿宝石，不含黄宝石与黑宝石
+    for (const sectId of [4, 5, 6, 9]) {
+      const families = SECT_GEM_PRESETS[sectId].families;
+      assert.equal(families.includes('红宝石'), true);
+      assert.equal(families.includes('蓝宝石'), true);
+      assert.equal(families.includes('绿宝石'), true);
+      assert.equal(families.includes('黄宝石'), false);
+      assert.equal(families.includes('黑宝石'), false);
+    }
+
+    // 双修门派（天龙）：红 + 黄 + 蓝 + 绿全含，黑宝石留作手选
+    assert.equal(SECT_GEM_PRESETS[7].families.includes('红宝石'), true);
+    assert.equal(SECT_GEM_PRESETS[7].families.includes('黄宝石'), true);
+    assert.equal(SECT_GEM_PRESETS[7].families.includes('蓝宝石'), true);
+    assert.equal(SECT_GEM_PRESETS[7].families.includes('绿宝石'), true);
+    assert.equal(SECT_GEM_PRESETS[7].families.includes('黑宝石'), false);
+
+    // 增量背包条目缺少 itemTmpl（或为空对象 {}）且 gemInfos 未下发时，仍可通过内置表准确识别五维宝石并过滤 9 级/冥晶石
+    const parsedRuby3 = parseSynthesizableBagGem(
+      { id: 701, itemId: 98051033, count: 4, isBound: 1, itemTmpl: {} },
+      new Map(),
+    );
+    assert.deepEqual(parsedRuby3, {
+      bagId: 701,
+      itemId: 98051033,
+      name: '红宝石(3级)',
+      family: '红宝石',
+      level: 3,
+      count: 4,
+      isBound: true,
+    });
+    assert.equal(parseSynthesizableBagGem({ id: 702, itemId: 98051093, count: 2 }, new Map()), null);
+    assert.equal(parseSynthesizableBagGem({ id: 703, itemId: 50321303, count: 2 }, new Map()), null);
+
+    // 默认明教（外功，sectId=2）配置可直接选中 3 级黄宝石与 3 级红宝石合成，自动跳过 1~2 级五维宝石与未勾选的蓝宝石/黑宝石
+    const mingjiaoCfg = normalizeGemSynthConfig(null, 2);
+    const next = selectNextSynthCandidate({
+      bagItems: [
+        { id: 801, itemId: 98051013, count: 10, isBound: 0 }, // 1级红宝石（跳过）
+        { id: 802, itemId: 98051021, count: 10, isBound: 0 }, // 2级黄宝石（跳过）
+        { id: 803, itemId: 98051032, count: 6, isBound: 0 }, // 3级蓝宝石（明教默认未勾）
+        { id: 804, itemId: 98051034, count: 6, isBound: 0 }, // 3级黑宝石（默认手选未勾）
+        { id: 805, itemId: 98051031, count: 3, isBound: 1 }, // 3级黄宝石 ×3（命中！）
+      ],
+      gemInfos: new Map(),
+      config: mingjiaoCfg,
+    });
+    assert.ok(next);
+    assert.equal(next.family, '黄宝石');
+    assert.equal(next.level, 3);
+    assert.deepEqual(next.gemBagItemIds, [805, 805]);
   });
 });
 

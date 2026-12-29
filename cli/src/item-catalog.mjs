@@ -127,7 +127,8 @@ export function inferItemCategory(raw) {
     gemType.length > 0 ||
     (id >= 4000 && id <= 4199) ||
     (id >= 50100000 && id <= 50999999) ||
-    /冥晶?石[(（]\d+级/.test(name)
+    (id >= 98051000 && id <= 98051999) ||
+    /(?:冥晶?石|(?:红|黄|蓝|绿|黑)宝石)[(（]\d+级/.test(name)
   ) {
     return 'gem';
   }

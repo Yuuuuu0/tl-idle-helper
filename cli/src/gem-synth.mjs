@@ -6,6 +6,7 @@
  */
 
 import crypto from 'node:crypto';
+import { BUILTIN_GEM_TUPLES } from './builtin-items.mjs';
 
 export const GEM_SYNTH_STORAGE_KEY = 'tl-cli:smart-gem-synth-config';
 export const GEM_SYNTH_HISTORY_STORAGE_KEY = 'tl-cli:smart-gem-synth-history';
@@ -24,7 +25,7 @@ const DEFAULT_BATTLE_STOP_TIMEOUT_MS = 2500;
 const DEFAULT_BUSY_WAIT_TIMEOUT_MS = 2500;
 const READ_QUERY_DRAIN_CAP_MS = 400;
 const DEFAULT_STEP_DELAY_MS = 60;
-const DEFAULT_MAX_STEPS = 200;
+const DEFAULT_MAX_STEPS = 300;
 
 /** 不可贸然切城打断的副本、试炼与活动地图 ID 集合（与上游 FARM_MAP_EXCLUDED_IDS 对齐，不含秦皇地宫 20054/20055 挂机图） */
 export const RESTRICTED_MAP_IDS = new Set([20050, 20051, 20052, 20060, 20061, 20070, 20100, 20101, 20102]);
@@ -34,7 +35,7 @@ export const PARTY_ONLY_MAP_ID = 20055;
 
 /**
  * 全量可合成宝石系列目录（排除双属性冥晶石）。
- * 每项包含基础名称、展示属性、所属大类（attack | defense | advanced）与宝石类型。
+ * 每项包含基础名称、展示属性、所属大类（attack | defense | primary | advanced）与宝石类型。
  */
 export const GEM_FAMILY_CATALOG = [
   // 攻击类基础宝石
@@ -57,6 +58,13 @@ export const GEM_FAMILY_CATALOG = [
   { family: '黄玉', attrLabel: '玄抗性', group: 'defense', gemType: '魅力宝石', element: 'holy' },
   { family: '碧玺', attrLabel: '毒抗性', group: 'defense', gemType: '魅力宝石', element: 'poison' },
 
+  // 五维类基础宝石（人物五维：体力 / 力量 / 灵气 / 身法 / 定力）
+  { family: '红宝石', attrLabel: '体力', group: 'primary', gemType: '命运宝石', element: null },
+  { family: '黄宝石', attrLabel: '力量', group: 'primary', gemType: '命运宝石', element: null },
+  { family: '蓝宝石', attrLabel: '灵气', group: 'primary', gemType: '命运宝石', element: null },
+  { family: '绿宝石', attrLabel: '身法', group: 'primary', gemType: '命运宝石', element: null },
+  { family: '黑宝石', attrLabel: '定力', group: 'primary', gemType: '命运宝石', element: null },
+
   // 进阶类可合成宝石（纯净宝石与单属性冥石）
   { family: '纯净红晶石', attrLabel: '纯净火攻', group: 'advanced', gemType: '智慧宝石', element: 'fire' },
   { family: '纯净蓝晶石', attrLabel: '纯净冰攻', group: 'advanced', gemType: '智慧宝石', element: 'ice' },
@@ -75,17 +83,33 @@ export const GEM_FAMILY_CATALOG = [
 const VALID_FAMILY_SET = new Set(GEM_FAMILY_CATALOG.map((item) => item.family));
 const FAMILY_META_MAP = new Map(GEM_FAMILY_CATALOG.map((item) => [item.family, item]));
 
-/** 九大门派推荐合成宝石系列预设（按门派 ID 1-9 索引） */
+/** 内置全量宝石元数据兜底索引（供增量协议或未下发 itemTmpl/gemInfos 时准确识别宝石） */
+const BUILTIN_GEM_INFO_MAP = new Map(
+  BUILTIN_GEM_TUPLES.map(([id, name, gemLevel, gemType]) => [
+    id,
+    {
+      id,
+      name,
+      type: 3,
+      gemLevel,
+      gemType,
+      gemEnabled: true,
+      ...(String(name).includes('冥晶石') ? { gemAttributes: true } : {}),
+    },
+  ]),
+);
+
+/** 九大门派推荐合成宝石系列预设（按门派 ID 1-9 索引，智能匹配门派内外功与五维宝石） */
 export const SECT_GEM_PRESETS = {
-  1: { name: '少林', families: ['黄晶石', '虎眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石'] },
-  2: { name: '明教', families: ['红晶石', '虎眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石'] },
-  3: { name: '丐帮', families: ['绿晶石', '虎眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石'] },
-  4: { name: '武当', families: ['蓝晶石', '黄晶石', '猫眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石'] },
-  5: { name: '峨眉', families: ['蓝晶石', '黄晶石', '猫眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石'] },
-  6: { name: '星宿', families: ['绿晶石', '猫眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石'] },
-  7: { name: '天龙', families: ['红晶石', '蓝晶石', '黄晶石', '绿晶石', '猫眼石', '虎眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石'] },
-  8: { name: '天山', families: ['蓝晶石', '虎眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石'] },
-  9: { name: '逍遥', families: ['红晶石', '猫眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石'] },
+  1: { name: '少林', families: ['黄晶石', '虎眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石', '红宝石', '黄宝石', '绿宝石'] },
+  2: { name: '明教', families: ['红晶石', '虎眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石', '红宝石', '黄宝石', '绿宝石'] },
+  3: { name: '丐帮', families: ['绿晶石', '虎眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石', '红宝石', '黄宝石', '绿宝石'] },
+  4: { name: '武当', families: ['蓝晶石', '黄晶石', '猫眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石', '红宝石', '蓝宝石', '绿宝石'] },
+  5: { name: '峨眉', families: ['蓝晶石', '黄晶石', '猫眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石', '红宝石', '蓝宝石', '绿宝石'] },
+  6: { name: '星宿', families: ['绿晶石', '猫眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石', '红宝石', '蓝宝石', '绿宝石'] },
+  7: { name: '天龙', families: ['红晶石', '蓝晶石', '黄晶石', '绿晶石', '猫眼石', '虎眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石', '红宝石', '黄宝石', '蓝宝石', '绿宝石'] },
+  8: { name: '天山', families: ['蓝晶石', '虎眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石', '红宝石', '黄宝石', '绿宝石'] },
+  9: { name: '逍遥', families: ['红晶石', '猫眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石', '红宝石', '蓝宝石', '绿宝石'] },
 };
 
 /** 合成符 ID 到标准名称映射 */
@@ -167,7 +191,12 @@ export function parseSynthesizableBagGem(bagItem, gemInfos = null) {
   const count = Math.floor(Number(bagItem.count) || 0);
   if (count <= 0) return null;
   const itemId = Number(bagItem.itemId ?? bagItem.itemTmpl?.id ?? 0);
-  const tmpl = bagItem.itemTmpl || (gemInfos instanceof Map ? gemInfos.get(itemId) : null);
+  const rawTmpl = bagItem.itemTmpl;
+  const tmpl =
+    (rawTmpl && rawTmpl.name ? rawTmpl : null) ||
+    (gemInfos instanceof Map ? gemInfos.get(itemId) : null) ||
+    BUILTIN_GEM_INFO_MAP.get(itemId) ||
+    null;
   if (!tmpl) return null;
   if (tmpl.gemAttributes || tmpl.gemEnabled === false) return null;
 
@@ -264,7 +293,7 @@ export function normalizeGemSynthConfig(raw, sectId = null) {
     const preset = SECT_GEM_PRESETS[Number(sectId)];
     enabledFamilies = preset
       ? [...preset.families]
-      : ['猫眼石', '虎眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石'];
+      : ['猫眼石', '虎眼石', '变石', '紫玉', '血精石', '祖母绿', '石榴石', '尖晶石', '红宝石', '黄宝石', '蓝宝石', '绿宝石'];
   }
 
   const rawTarget = Math.floor(Number(src.targetMaxLevel));
@@ -1570,7 +1599,7 @@ export async function executeSmartGemSynth({
       session.controller?.log('一键合宝石：已自动回城前往宝石工坊', 'info');
     }
 
-    const stepCap = Math.max(1, Math.min(500, Math.floor(Number(maxSteps) || DEFAULT_MAX_STEPS)));
+    const stepCap = Math.max(1, Math.min(600, Math.floor(Number(maxSteps) || DEFAULT_MAX_STEPS)));
 
     while (totalAttempts < stepCap) {
       if (!isSessionOnlineWithRole(session)) {
