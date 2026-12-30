@@ -19,7 +19,12 @@ import {
   formatSectName,
   formatStatsCoins,
 } from '../src/utils/format.js';
-import { CLONE_SECTIONS, CONNECTION_STATE_META, OAUTH_EXTRACT_COMMAND } from '../src/constants/matrix.js';
+import {
+  CLONE_SECTIONS,
+  CONNECTION_STATE_META,
+  OAUTH_EXTRACT_COMMAND,
+  SERVER_PRESETS,
+} from '../src/constants/matrix.js';
 import { RemoteControllerProxy } from '../src/bridge/remote-controller.js';
 import { parseGameSessionJson, resolveSessionJsonForSubmit } from '../src/utils/session-parser.js';
 import {
@@ -699,6 +704,15 @@ test('AccountFormModal 编辑/更新凭证期间收到 ACCOUNTS_SNAPSHOT 新对�
     assert.equal(bindings.form.sessionToken, '');
     assert.equal(bindings.form.sessionJson, '');
     assert.equal(bindings.parsedSessionInfo.value, null);
+
+    // 新增账号模式下默认区服地址应为 https://gjtl.jayczee.top
+    assert.equal(SERVER_PRESETS[0].value, 'https://gjtl.jayczee.top');
+    open.value = false;
+    await nextTick();
+    accounts.value = [];
+    open.value = true;
+    await nextTick();
+    assert.equal(bindings.form.serverUrl, 'https://gjtl.jayczee.top');
   } finally {
     scope.stop();
   }

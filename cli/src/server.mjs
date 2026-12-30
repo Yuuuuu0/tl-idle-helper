@@ -28,7 +28,7 @@ const TAKEOVER_LOGIN_SENTINEL = '__TL_TAKEOVER_LOGIN__';
 const UPSTREAM_FETCH_TIMEOUT_MS = 15000;
 const PLAY_HTML_CACHE_TTL_MS = 15000;
 const MAX_PENDING_PROXY_MESSAGES = 256;
-const DEFAULT_GAME_SERVER_URL = 'https://tl2.jayczee.top:11212';
+const DEFAULT_GAME_SERVER_URL = 'https://gjtl.jayczee.top';
 /** CLI 管理端自有 `/api/*` 保留路由前缀（排除后其余同源 `/api/*` 请求在弹窗接管下均归属上游游戏服务端接口） */
 const CLI_RESERVED_API_PREFIX_RE =
   /^\/api\/(?:accounts|script|item-catalog|matrix|ws|play-assets|play-api|play-proxy|play-ws)(?:\/|\?|#|$)/;
@@ -402,7 +402,7 @@ function isProxyableGameAssetPath(decodedPath) {
 /**
  * 根据区服源站生成确定性短哈希键，使同区服多账号共享同一浏览器静态缓存路径并杜绝任意源站 SSRF。
  *
- * @param {string} serverOrigin 规范化区服源站（如 https://tl2.jayczee.top:11212）
+ * @param {string} serverOrigin 规范化区服源站（如 https://gjtl.jayczee.top）
  * @returns {string} 16 位十六进制区服静态资源键
  */
 export function getServerAssetKey(serverOrigin) {
@@ -453,7 +453,7 @@ function extractStaticCdnOrigin(rawHtml, fallbackOrigin) {
  * @param {string} [params.proxyOrigin] 同源区服静态资源代理前缀（如 /api/play-assets/:serverKey）
  * @param {string} [params.apiProxyOrigin] 同源区服游戏动态 API 实时无缓存代理前缀（如 /api/play-api/:serverKey）
  * @param {string} [params.assetOrigin] 静态资源直连源站（优先官方 CDN）
- * @param {string} [params.directWsBaseUrl] 游戏服 WebSocket 直连地址（如 wss://tl2.jayczee.top:11212/ws）
+ * @param {string} [params.directWsBaseUrl] 游戏服 WebSocket 直连地址（如 wss://gjtl.jayczee.top/ws）
  * @returns {string} `<script>` HTML 标签文本
  */
 function buildTakeoverBootstrapScript({

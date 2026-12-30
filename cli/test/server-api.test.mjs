@@ -7,7 +7,9 @@ import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import vm from 'node:vm';
 import WebSocket, { WebSocketServer } from 'ws';
-import { AccountManager } from '../src/account-manager.mjs';
+import { AccountManager, DEFAULT_SERVER_URL, normalizeServerUrl } from '../src/account-manager.mjs';
+import { AccountSession } from '../src/account-session.mjs';
+import { GameClient } from '../src/game-client.mjs';
 import { parseCliArgs } from '../src/index.mjs';
 import { DEFAULT_SCRIPT_PATH } from '../src/runtime-loader.mjs';
 import {
@@ -1119,6 +1121,29 @@ describe('server.mjs REST API、/vendor 导出、/api/ws 实时流与克隆导�
       manager.shutdown();
       await gameMock.close();
       await new Promise((resolve) => upstreamServer.close(resolve));
+    }
+  });
+
+  it('默认游戏地址统一为 https://gjtl.jayczee.top', () => {
+    assert.equal(DEFAULT_SERVER_URL, 'https://gjtl.jayczee.top');
+    assert.equal(normalizeServerUrl(), 'https://gjtl.jayczee.top');
+    assert.equal(normalizeServerUrl(''), 'https://gjtl.jayczee.top');
+
+    const client = new GameClient({ auth: { type: 'password', username: 'u', password: 'p' } });
+    assert.equal(client.serverUrl, 'https://gjtl.jayczee.top');
+    assert.equal(client._buildWsEndpoint('multi', '1').url, 'wss://gjtl.jayczee.top/ws?multi=1');
+
+    const sessionDir = path.join(tempRoot, 'default-url-session');
+    fs.mkdirSync(sessionDir, { recursive: true });
+    const session = new AccountSession({
+      config: { id: 'acc_def', username: 'u' },
+      accountDir: sessionDir,
+      initialAutopilotEnabled: false,
+    });
+    try {
+      assert.equal(session.config.serverUrl, 'https://gjtl.jayczee.top');
+    } finally {
+      session.dispose();
     }
   });
 });

@@ -314,7 +314,7 @@ async function handleOk() {
         <a-auto-complete
           v-model:value="form.serverUrl"
           :options="serverAutoCompleteOptions"
-          placeholder="输入或选择区服地址，如 https://tl2.jayczee.top:11212"
+          placeholder="输入或选择区服地址，如 https://gjtl.jayczee.top"
         />
         <div class="preset-row">
           <a-button

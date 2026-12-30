@@ -14,7 +14,7 @@ import { RecycleService } from './recycle-service.mjs';
 import { atomicWriteFileSync } from './storage.mjs';
 import { executeYuanbaoTransfer } from './yuanbao-transfer.mjs';
 
-const DEFAULT_SERVER_URL = 'https://tl2.jayczee.top:11212';
+export const DEFAULT_SERVER_URL = 'https://gjtl.jayczee.top';
 const DEFAULT_YIELD_AUTO_RESUME_MINUTES = 15;
 
 const BATCH_ACTIONS = new Set([

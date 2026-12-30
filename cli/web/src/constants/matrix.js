@@ -18,7 +18,8 @@ export const SECT_NAMES = [
 
 /** 预设区服地址列表 */
 export const SERVER_PRESETS = [
-  { label: '二区 · tl2（默认）', value: 'https://tl2.jayczee.top:11212' },
+  { label: '默认 · gjtl', value: 'https://gjtl.jayczee.top' },
+  { label: '二区 · tl2', value: 'https://tl2.jayczee.top:11212' },
   { label: '一区 · tl', value: 'https://tl.jayczee.top:1212' },
   { label: '三区 · tl3', value: 'https://tl3.jayczee.top:11212' },
 ];

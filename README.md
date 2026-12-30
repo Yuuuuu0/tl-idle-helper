@@ -1,6 +1,6 @@
 # TL挂机助手 · 纯 CLI 多账号无头托管矩阵
 
-面向网页游戏「天龙八部挂机版」（`tl.jayczee.top` / `tl2.jayczee.top:11212` / `tl3.jayczee.top:11212`）的**纯 CLI 多账号无头（Headless）托管系统**与 **Web 矩阵控制台**。
+面向网页游戏「天龙八部挂机版」（`gjtl.jayczee.top` / `tl.jayczee.top` / `tl2.jayczee.top:11212` / `tl3.jayczee.top:11212`）的**纯 CLI 多账号无头（Headless）托管系统**与 **Web 矩阵控制台**。
 
 本项目无需启动 Chromium 或任何浏览器进程，直接以纯 Node.js 三通道 WebSocket 协议并发运行多个账号，并在独立的 `node:vm` 沙箱中动态加载上游 [YatsukiRenka/tl-idle-helper](https://github.com/YatsukiRenka/tl-idle-helper) 的核心挂机策略脚本 `tl-autopilot.user.js`——既不重复造轮子，又可随时在控制台一键热更新上游最新策略。
 

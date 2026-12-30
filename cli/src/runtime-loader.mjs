@@ -257,9 +257,9 @@ export function buildBrowserVendorBundle(scriptPath = DEFAULT_SCRIPT_PATH) {
 function createLocationStub(serverUrl, onReloadRequest) {
   let parsed;
   try {
-    parsed = new URL(serverUrl || 'https://tl2.jayczee.top:11212');
+    parsed = new URL(serverUrl || 'https://gjtl.jayczee.top');
   } catch {
-    parsed = new URL('https://tl2.jayczee.top:11212');
+    parsed = new URL('https://gjtl.jayczee.top');
   }
   return {
     protocol: parsed.protocol,
@@ -348,7 +348,7 @@ function createUpdatesStub(TLUpdates, scriptVersion = '1.6.11') {
  * @returns {{ TLPolicy: object, TLRuntime: object, TLUpdates: object, controller: object, bridge: object, dispose: Function }} 运行时句柄
  */
 export function createHeadlessRuntime({
-  serverUrl = 'https://tl2.jayczee.top:11212',
+  serverUrl = 'https://gjtl.jayczee.top',
   localStorage,
   sessionStorage,
   logStore,

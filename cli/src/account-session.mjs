@@ -144,7 +144,7 @@ export class AccountSession extends EventEmitter {
       id: config.id,
       label: config.label || config.username || config.id,
       roleTag: config.roleTag === 'main' ? 'main' : 'alt',
-      serverUrl: config.serverUrl || 'https://tl2.jayczee.top:11212',
+      serverUrl: config.serverUrl || 'https://gjtl.jayczee.top',
       authType: config.authType === 'session' ? 'session' : 'password',
       username: config.username || '',
       password: config.password || '',
