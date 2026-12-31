@@ -207,26 +207,28 @@ export class GameClient extends EventEmitter {
    * @param {object} options.auth 登录凭证 { authType, username, password, sessionToken }
    * @param {import('./character-store.mjs').CharacterStore} options.characterStore 角色状态仓库
    * @param {Function} [options.applyBattleDelta] 战斗增量帧还原函数
-   * @param {number} [options.reconnectBaseMs=3000] 断线重连初始退避毫秒
-   * @param {number} [options.reconnectMaxMs=30000] 断线重连最大退避毫秒
-   * @param {number} [options.connectTimeoutMs=15000] TCP/WS 建连超时毫秒
-   * @param {number} [options.loginTimeoutMs=20000] 建连后等待 ENTER_GAME_RESPONSE 登录握手超时毫秒
-   * @param {number} [options.channelTimeoutMs=15000] 子通道握手超时毫秒
-   * @param {number} [options.heartbeatIntervalMs=25000] WS 协议层 Ping 心跳检测周期毫秒（0 表示禁用）
-   * @param {number} [options.heartbeatTimeoutMs=10000] Ping 后等待 Pong/消息响应的超时毫秒
+   * @param {number} [options.reconnectBaseMs=4000] 断线重连初始退避毫秒
+   * @param {number} [options.reconnectMaxMs=60000] 断线重连最大退避毫秒
+   * @param {number} [options.connectTimeoutMs=30000] TCP/WS 建连超时毫秒
+   * @param {number} [options.loginTimeoutMs=60000] 建连后等待 ENTER_GAME_RESPONSE 登录握手超时毫秒
+   * @param {number} [options.channelTimeoutMs=30000] 子通道握手超时毫秒
+   * @param {number} [options.heartbeatIntervalMs=30000] WS 协议层 Ping 心跳检测周期毫秒（0 表示禁用）
+   * @param {number} [options.heartbeatTimeoutMs=30000] Ping 后等待 Pong/消息响应的超时毫秒
+   * @param {((serverUrl: string, minDelayMs: number) => number) | null} [options.acquireReconnectSlot=null] 可选同区服重连错峰延迟分配器
    */
   constructor({
     serverUrl = DEFAULT_SERVER_URL,
     auth = {},
     characterStore,
     applyBattleDelta = defaultApplyBattleDelta,
-    reconnectBaseMs = 3000,
-    reconnectMaxMs = 30000,
-    connectTimeoutMs = 15000,
-    loginTimeoutMs = 20000,
-    channelTimeoutMs = 15000,
-    heartbeatIntervalMs = 25000,
-    heartbeatTimeoutMs = 10000,
+    reconnectBaseMs = 4000,
+    reconnectMaxMs = 60000,
+    connectTimeoutMs = 30000,
+    loginTimeoutMs = 60000,
+    channelTimeoutMs = 30000,
+    heartbeatIntervalMs = 30000,
+    heartbeatTimeoutMs = 30000,
+    acquireReconnectSlot = null,
   }) {
     super();
     this.serverUrl = serverUrl || DEFAULT_SERVER_URL;
@@ -245,6 +247,8 @@ export class GameClient extends EventEmitter {
     this.channelTimeoutMs = channelTimeoutMs;
     this.heartbeatIntervalMs = heartbeatIntervalMs;
     this.heartbeatTimeoutMs = heartbeatTimeoutMs;
+    this.acquireReconnectSlot =
+      typeof acquireReconnectSlot === 'function' ? acquireReconnectSlot : null;
 
     this.ws = null;
     this.socketAdapter = null;
@@ -1236,7 +1240,7 @@ export class GameClient extends EventEmitter {
   }
 
   /**
-   * 调度带随机抖动的指数退避重连（3s ~ 30s），避免多账号在服务端重启后同时冲击登录。
+   * 调度带随机抖动与同区服错峰节流的指数退避重连（4s ~ 60s），避免多账号在服务端重启或限流时同秒冲击网关。
    */
   _scheduleReconnect() {
     if (this._disposed || this._manualMode || this._reconnectTimer) return;
@@ -1244,8 +1248,11 @@ export class GameClient extends EventEmitter {
       this.reconnectMaxMs,
       Math.round(this.reconnectBaseMs * Math.pow(1.5, this._reconnectAttempts)),
     );
-    const jitter = Math.min(1500, Math.round(Math.random() * Math.max(50, this.reconnectBaseMs * 0.5)));
-    const delay = baseDelay + jitter;
+    const jitter = Math.min(4000, Math.round(Math.random() * Math.max(50, baseDelay * 0.3)));
+    const rawDelay = baseDelay + jitter;
+    const delay = this.acquireReconnectSlot
+      ? Math.max(0, Number(this.acquireReconnectSlot(this.serverUrl, rawDelay)) || 0)
+      : rawDelay;
     this._reconnectAttempts += 1;
     this._reconnectTimer = setTimeout(() => {
       this._reconnectTimer = null;

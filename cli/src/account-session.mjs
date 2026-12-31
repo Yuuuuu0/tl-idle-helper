@@ -163,7 +163,7 @@ export class AccountSession extends EventEmitter {
     this.recoveryCooldownMs =
       clientOptions.recoveryCooldownMs !== undefined
         ? Number(clientOptions.recoveryCooldownMs)
-        : 30000;
+        : 45000;
     this.autoResumeSettleMs =
       clientOptions.autoResumeSettleMs !== undefined
         ? Number(clientOptions.autoResumeSettleMs)
@@ -567,7 +567,8 @@ export class AccountSession extends EventEmitter {
 
   /**
    * 执行单次健康巡检：
-   * 1. 若因网络/超时暂停且处于 online 态，按暂停发生时机决定强制重连或直接恢复托管；
+   * 1. 若因网络/超时暂停且处于 online 态：若暂停后主通道已恢复收包（仅服务端慢响应而非死连接），原地恢复托管；
+   *    否则判定疑似底层连接半开僵死，先重连再自动恢复托管；
    * 2. 若处于 reconnecting 态却丢失重连定时器与活动 socket，主动拉起一次重连。
    */
   _runHealthCheck() {
@@ -598,8 +599,13 @@ export class AccountSession extends EventEmitter {
 
     const lastPause = this.controller?.lastPause;
     if (lastPause && Number(lastPause.at) >= this._lastOnlineAt) {
-      // 超时自暂停发生在当前连接建立时或之后：疑似底层连接半开/僵死，先重连再自动恢复托管
       this._lastRecoveryAt = now;
+      if (Number(this.gameClient._lastActivityAt) > Number(lastPause.at)) {
+        // 暂停后主通道已收到过迟到回包或心跳响应，说明底层连接健康，直接原地恢复托管避免重连风暴
+        this._tryAutoResume('检测到服务端响应已恢复，自动继续托管');
+        return;
+      }
+      // 暂停后主通道一直无任何入站流量：疑似底层连接半开/僵死，先重连再自动恢复托管
       this.controller.log('检测到连接超时导致托管暂停，正在自动重连并恢复托管', 'warning');
       this.gameClient.disconnect();
       this.gameClient.connect();

@@ -1146,4 +1146,25 @@ describe('server.mjs REST API、/vendor 导出、/api/ws 实时流与克隆导�
       session.dispose();
     }
   });
+
+  it('同区服多账号自动重连按 reconnectStaggerMs 依次错峰排队，跨区服互不阻塞', () => {
+    const staggerDir = path.join(tempRoot, 'stagger-slot-data');
+    const manager = new AccountManager({
+      dataDir: staggerDir,
+      clientOptions: { reconnectStaggerMs: 1500 },
+    });
+    try {
+      const d1 = manager._acquireReconnectSlot('https://gjtl.jayczee.top', 4000);
+      const d2 = manager._acquireReconnectSlot('https://gjtl.jayczee.top/', 4000);
+      const d3 = manager._acquireReconnectSlot('https://gjtl.jayczee.top', 4200);
+      const otherServer = manager._acquireReconnectSlot('https://tl.jayczee.top', 4000);
+
+      assert.ok(d1 >= 3950 && d1 <= 4050);
+      assert.ok(d2 - d1 >= 1400, `期望第2个号至少错开 ~1500ms，实际 d1=${d1}, d2=${d2}`);
+      assert.ok(d3 - d2 >= 1400, `期望第3个号至少再错开 ~1500ms，实际 d2=${d2}, d3=${d3}`);
+      assert.ok(otherServer >= 3950 && otherServer <= 4050);
+    } finally {
+      manager.shutdown();
+    }
+  });
 });

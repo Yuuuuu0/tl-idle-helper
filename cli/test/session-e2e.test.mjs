@@ -1057,7 +1057,27 @@ describe('AccountSession 端到端协议与无头托管全链路测试', () => {
       );
       assert.equal(session.config.autopilotEnabled, true);
 
-      // 模拟在线期间发生网络超时自暂停（如服务器10分钟内3次无回应），验证看门狗主动重连并自动恢复托管
+      // 模拟在线期间因服务端慢响应自暂停后又收到迟到回包：连接仍健康，看门狗应原地恢复托管而不主动断线重连
+      const loginsBeforeSlowReply = loginAttempt;
+      session.controller.pause('服务器 10 分钟内 3 次没有回应，请检查网络或游戏服务器后重新开始', false);
+      assert.equal(session.controller.enabled, false);
+      await new Promise((r) => setTimeout(r, 15));
+      mock.getMainSocket().send(
+        JSON.stringify({
+          type: 'GET_ARTIFACT_SKILLS_RESPONSE',
+          success: true,
+          data: [{ weaponId: 10001, name: '神兵测试' }],
+        }),
+      );
+      await waitFor(
+        () => session.connectionState === 'online' && session.controller.enabled === true,
+        3000,
+        '慢响应迟到回包后看门狗原地恢复托管',
+      );
+      assert.equal(loginAttempt, loginsBeforeSlowReply);
+
+      // 等待看门狗冷却时间过后再测试真半开僵死连接（暂停后无任何主通道入站包），验证看门狗强制重连恢复
+      await new Promise((r) => setTimeout(r, 140));
       const loginsBeforeWatchdog = loginAttempt;
       session.controller.pause('服务器 10 分钟内 3 次没有回应，请检查网络或游戏服务器后重新开始', false);
       assert.equal(session.controller.enabled, false);
@@ -1069,7 +1089,7 @@ describe('AccountSession 端到端协议与无头托管全链路测试', () => {
           session.connectionState === 'online' &&
           session.controller.enabled === true,
         5000,
-        '超时自暂停触发看门狗重连并自动恢复托管',
+        '超时自暂停且无后续入站流量时触发看门狗重连并自动恢复托管',
       );
 
       // 验证无感热重载 reloadRuntime() 不重新登录且保持在线与托管中

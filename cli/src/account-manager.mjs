@@ -136,12 +136,19 @@ export class AccountManager extends EventEmitter {
     this.accountsRootDir = path.join(this.dataDir, 'accounts');
     this.itemCatalogFile = path.join(this.dataDir, 'item-catalog.json');
     this.clientOptions = clientOptions;
+    this.reconnectStaggerMs =
+      clientOptions.reconnectStaggerMs !== undefined
+        ? Math.max(0, Number(clientOptions.reconnectStaggerMs) || 0)
+        : clientOptions.reconnectBaseMs !== undefined && Number(clientOptions.reconnectBaseMs) < 1000
+          ? 0
+          : 1500;
     this.scriptPath = scriptPath;
     this.itemCatalog = new ItemCatalog({
       filePath: this.itemCatalogFile,
       fetchImpl: catalogFetch,
     });
     this.sessions = new Map();
+    this._reconnectSlotByServer = new Map();
     this._autoConnectTimers = new Set();
     this._yuanbaoTransferLocks = new Set();
     this._itemTransferLocks = new Set();
@@ -177,6 +184,31 @@ export class AccountManager extends EventEmitter {
   }
 
   /**
+   * 为同一区服的自动重连请求分配错峰延迟（毫秒），防止多账号同时断线后同秒并发冲击网关触发限流。
+   *
+   * @param {string} serverUrl 游戏服务端地址
+   * @param {number} minDelayMs 账号自身指数退避计算出的最小等待毫秒数
+   * @returns {number} 错峰对齐后的等待毫秒数
+   */
+  _acquireReconnectSlot(serverUrl, minDelayMs) {
+    const baseDelay = Math.max(0, Number(minDelayMs) || 0);
+    if (!(this.reconnectStaggerMs > 0)) return baseDelay;
+    let key = String(serverUrl || DEFAULT_SERVER_URL);
+    try {
+      key = normalizeServerUrl(key);
+    } catch {
+      // 非标准地址直接按原字符串分桶
+    }
+    const now = Date.now();
+    const desiredAt = now + baseDelay;
+    const prevAt = this._reconnectSlotByServer.get(key) || 0;
+    const scheduledAt =
+      prevAt > now ? Math.max(desiredAt, prevAt + this.reconnectStaggerMs) : desiredAt;
+    this._reconnectSlotByServer.set(key, scheduledAt);
+    return Math.max(0, scheduledAt - now);
+  }
+
+  /**
    * 实例化并挂载单个 AccountSession，绑定其状态与凭证变更事件。
    *
    * @param {object} record 账号配置记录
@@ -189,7 +221,11 @@ export class AccountManager extends EventEmitter {
       config: record,
       accountDir,
       initialAutopilotEnabled,
-      clientOptions: this.clientOptions,
+      clientOptions: {
+        acquireReconnectSlot: (serverUrl, minDelayMs) =>
+          this._acquireReconnectSlot(serverUrl, minDelayMs),
+        ...this.clientOptions,
+      },
       scriptPath: this.scriptPath,
     });
 
@@ -544,7 +580,7 @@ export class AccountManager extends EventEmitter {
       candidates = Array.from(this.sessions.values());
     }
 
-    const defaultDelay = action === 'connect' || action === 'resume' ? 120 : 0;
+    const defaultDelay = action === 'connect' || action === 'resume' ? 800 : 0;
     const delayMs =
       staggerMs !== undefined
         ? Math.min(2000, Math.max(0, Math.floor(Number(staggerMs) || 0)))
@@ -885,12 +921,12 @@ export class AccountManager extends EventEmitter {
   }
 
   /**
-   * 对所有标记 autoConnect=true 的账号发起错峰自动连接，供 CLI 启动时调用，避免多号同毫秒冲击登录。
+   * 对所有标记 autoConnect=true 的账号发起错峰自动连接，供 CLI 启动时调用，避免多号同秒并发冲击网关触发限流。
    *
    * @param {{ staggerMs?: number }} [options] 错峰间隔选项
    * @returns {number} 调度启动连接的账号数量
    */
-  startAutoConnect({ staggerMs = 200 } = {}) {
+  startAutoConnect({ staggerMs = 1500 } = {}) {
     const delayStep = Math.max(0, Math.floor(Number(staggerMs) || 0));
     let count = 0;
     for (const session of this.sessions.values()) {
