@@ -10,11 +10,13 @@ import { compileScript, compileTemplate, parse } from '@vue/compiler-sfc';
 import { effectScope, nextTick, reactive, ref } from 'vue';
 import { fetchTransferItemsPreview, transferMatrixItems } from '../src/services/api.js';
 import {
+  ITEM_TRANSFER_STEPS,
   buildAggregatedTransferItems,
   buildCategoryCounts,
   buildSubKindCounts,
   buildTierFilterCounts,
   buildTransferItemsSubmission,
+  buildTransferProgressView,
   filterSelectedAccountGroups,
   getInventorySlotSeverity,
   matchesItemFilter,
@@ -662,6 +664,7 @@ test('ItemTransferModal 打开初始化推荐选品、防 ACCOUNTS_SNAPSHOT 重�
     'Search',
     'Server',
     'ShieldCheck',
+    'ShoppingBag',
     'SlidersHorizontal',
     'Sparkles',
     'Users',
@@ -1799,6 +1802,7 @@ test('ItemTransferModal 组件交互：二维筛选联动重置、空分组折�
     'Search',
     'Server',
     'ShieldCheck',
+    'ShoppingBag',
     'SlidersHorizontal',
     'Sparkles',
     'Users',
@@ -2081,6 +2085,678 @@ test('ItemTransferModal 组件交互：二维筛选联动重置、空分组折�
     assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:203'), true);
     assert.equal(bindings.selectedItemUids.value.includes('acc_alt_1:BAG:105'), false);
     assert.equal(bindings.selectedItemUids.value.includes('acc_alt_2:BAG:501'), false);
+  } finally {
+    scope.stop();
+  }
+});
+
+test('buildTransferProgressView 完整覆盖初始回退、前置1铜扫货、逐格归集、领取核验完成与主号不匹配防护', () => {
+  assert.equal(ITEM_TRANSFER_STEPS.length, 5);
+  assert.deepEqual(
+    ITEM_TRANSFER_STEPS.map((s) => s.key),
+    ['prepare', 'pre_purchase', 'transfer', 'claim', 'verify'],
+  );
+
+  // 1. 首帧 WS 未到达（progress === null）-> 优雅回退至步骤 01 准备态，预填参与账号数与待归集格数
+  const fallbackView = buildTransferProgressView(null, {
+    mainAccountId: 'acc_main',
+    mainLabel: '主号',
+    totalAccounts: 3,
+    totalRequestedSlots: 28,
+  });
+  assert.equal(fallbackView.isFallback, true);
+  assert.equal(fallbackView.phase, 'prepare');
+  assert.equal(fallbackView.stepIndex, 0);
+  assert.equal(fallbackView.status, 'running');
+  assert.equal(fallbackView.overallPercent, 0);
+  assert.equal(fallbackView.totalAccounts, 3);
+  assert.equal(fallbackView.stats.totalRequestedSlots, 28);
+  assert.deepEqual(
+    fallbackView.steps.map((s) => s.status),
+    ['active', 'pending', 'pending', 'pending', 'pending'],
+  );
+  assert.ok(fallbackView.steps[2].detail.includes('28'));
+
+  // 2. mainAccountId 不匹配防护（滞后或其它主号推送不得污染当前视图）
+  const mismatchedView = buildTransferProgressView(
+    {
+      transferId: 'tr_other',
+      mainAccountId: 'acc_other_main',
+      mainLabel: '另一大号',
+      phase: 'transfer',
+      stepIndex: 2,
+      status: 'running',
+      message: '正在归集另一大号',
+      current: 5,
+      total: 10,
+      stats: { transferredSlots: 5 },
+    },
+    {
+      mainAccountId: 'acc_main',
+      mainLabel: '主号',
+      totalAccounts: 2,
+      totalRequestedSlots: 12,
+    },
+  );
+  assert.equal(mismatchedView.isFallback, true);
+  assert.equal(mismatchedView.phase, 'prepare');
+  assert.equal(mismatchedView.mainAccountId, 'acc_main');
+  assert.equal(mismatchedView.stats.transferredSlots, 0);
+
+  // 3. pre_purchase 购买子阶段（后端将 total 设为 preFoundSlots * 2 以保证购买+领取两子阶段单调递增）
+  const preBuyingView = buildTransferProgressView(
+    {
+      transferId: 'tr_100',
+      mainAccountId: 'acc_main',
+      mainLabel: '主号',
+      phase: 'pre_purchase',
+      stepIndex: 1,
+      status: 'running',
+      message: '正在购买指定 1 铜物品：4级棉布（12/20）',
+      current: 12,
+      total: 40,
+      stats: {
+        preFoundSlots: 20,
+        preBoughtSlots: 12,
+        preBoughtUnits: 36,
+        preClaimedSlots: 0,
+        prePendingClaimSlots: 0,
+        preFailedSlots: 0,
+        totalRequestedSlots: 40,
+        processedSlots: 0,
+        transferredSlots: 0,
+        transferredUnits: 0,
+        skippedSlots: 0,
+        failedSlots: 0,
+        claimedAckSlots: 0,
+        claimedSlots: 0,
+        currentAccountIndex: 0,
+        totalAccounts: 4,
+        currentAccountLabel: '',
+        currentItemName: '4级棉布',
+      },
+      updatedAt: 1735000001000,
+    },
+    { mainAccountId: 'acc_main' },
+  );
+  assert.equal(preBuyingView.isFallback, false);
+  assert.equal(preBuyingView.stepIndex, 1);
+  assert.equal(preBuyingView.stepPercent, 30);
+  assert.equal(preBuyingView.overallPercent, 15); // 8 + round(22 * 0.3) = 15
+  assert.equal(preBuyingView.currentItemName, '4级棉布');
+  assert.deepEqual(
+    preBuyingView.steps.map((s) => s.status),
+    ['done', 'active', 'pending', 'pending', 'pending'],
+  );
+  assert.ok(preBuyingView.steps[1].detail.includes('已购 12 / 20 单'));
+  assert.equal(preBuyingView.steps[1].counterText, '已购 12 / 20 单');
+
+  // 3.5 pre_purchase 前置领取子阶段（current = preProcessed + ack > preFoundSlots，绝不出现分子大于分母如 5/3 单）
+  const preClaimingView = buildTransferProgressView(
+    {
+      transferId: 'tr_100',
+      mainAccountId: 'acc_main',
+      mainLabel: '主号',
+      phase: 'pre_purchase',
+      stepIndex: 1,
+      status: 'running',
+      message: '正在自动领取前置购入的 1 铜物品入包（2/3）',
+      current: 5,
+      total: 6,
+      stats: {
+        preFoundSlots: 3,
+        preBoughtSlots: 3,
+        preBoughtUnits: 9,
+        preClaimedSlots: 2,
+        prePendingClaimSlots: 1,
+        preFailedSlots: 0,
+        totalRequestedSlots: 40,
+        processedSlots: 0,
+        transferredSlots: 0,
+        transferredUnits: 0,
+        skippedSlots: 0,
+        failedSlots: 0,
+        claimedAckSlots: 0,
+        claimedSlots: 0,
+        currentAccountIndex: 0,
+        totalAccounts: 4,
+        currentAccountLabel: '',
+        currentItemName: '3级秘银',
+      },
+      updatedAt: 1735000002000,
+    },
+    { mainAccountId: 'acc_main' },
+  );
+  assert.equal(preClaimingView.stepIndex, 1);
+  assert.equal(preClaimingView.stepPercent, 83);
+  assert.equal(preClaimingView.overallPercent, 26); // 8 + round(22 * 0.83) = 26
+  assert.equal(preClaimingView.steps[1].status, 'active');
+  assert.ok(preClaimingView.steps[1].detail.includes('已购 3 / 3 单'));
+  assert.ok(preClaimingView.steps[1].detail.includes('已领 2 单'));
+  assert.equal(preClaimingView.steps[1].counterText, '已领 2 / 3 单');
+
+  // 4. 交易行无待购 1 铜指定物品（0 单跳过）后进入 transfer 逐格归集态
+  const transferView = buildTransferProgressView(
+    {
+      transferId: 'tr_100',
+      mainAccountId: 'acc_main',
+      mainLabel: '主号',
+      phase: 'transfer',
+      stepIndex: 2,
+      status: 'running',
+      message: '小号2 上架红晶石(5级) 并由主号购买',
+      current: 20,
+      total: 40,
+      stats: {
+        preFoundSlots: 0,
+        preBoughtSlots: 0,
+        preBoughtUnits: 0,
+        preClaimedSlots: 0,
+        prePendingClaimSlots: 0,
+        preFailedSlots: 0,
+        totalRequestedSlots: 40,
+        processedSlots: 20,
+        transferredSlots: 17,
+        transferredUnits: 85,
+        skippedSlots: 2,
+        failedSlots: 1,
+        claimedAckSlots: 0,
+        claimedSlots: 0,
+        currentAccountIndex: 2,
+        totalAccounts: 4,
+        currentAccountLabel: '小号2',
+        currentItemName: '红晶石(5级)',
+      },
+      updatedAt: 1735000005000,
+    },
+    { mainAccountId: 'acc_main' },
+  );
+  assert.deepEqual(
+    transferView.steps.map((s) => s.status),
+    ['done', 'done', 'active', 'pending', 'pending'],
+  );
+  assert.equal(transferView.steps[1].detail, '交易行无待购的 1 铜指定物品');
+  assert.equal(transferView.steps[1].counterText, '0 单跳过');
+  assert.equal(transferView.stepPercent, 50);
+  assert.equal(transferView.overallPercent, 54); // 8 + 22 + round(48 * 0.5) = 54
+  assert.ok(transferView.steps[2].detail.includes('已处理 20 / 40 格'));
+  assert.ok(transferView.steps[2].detail.includes('成交 17 / 跳过 2 / 失败 1'));
+  assert.ok(transferView.steps[2].detail.includes('账号 2/4（小号2）'));
+
+  // 5. claim 与 verify 阶段推进
+  const claimView = buildTransferProgressView(
+    {
+      mainAccountId: 'acc_main',
+      phase: 'claim',
+      stepIndex: 3,
+      status: 'running',
+      message: '正在自动领取商会物品入包',
+      current: 15,
+      total: 30,
+      stats: {
+        preFoundSlots: 5,
+        preBoughtSlots: 5,
+        preClaimedSlots: 5,
+        totalRequestedSlots: 40,
+        processedSlots: 40,
+        transferredSlots: 30,
+        claimedAckSlots: 15,
+        totalAccounts: 4,
+      },
+    },
+    { mainAccountId: 'acc_main' },
+  );
+  assert.deepEqual(
+    claimView.steps.map((s) => s.status),
+    ['done', 'done', 'done', 'active', 'pending'],
+  );
+  assert.equal(claimView.overallPercent, 84); // 78 + round(12 * 0.5) = 84
+  assert.ok(claimView.steps[3].detail.includes('15 / 30 单'));
+
+  const verifyView = buildTransferProgressView(
+    {
+      mainAccountId: 'acc_main',
+      phase: 'verify',
+      stepIndex: 4,
+      status: 'running',
+      message: '正在核验背包到账与恢复托管',
+      current: 1,
+      total: 2,
+      stats: { claimedSlots: 30, totalRequestedSlots: 40, transferredSlots: 30 },
+    },
+    { mainAccountId: 'acc_main' },
+  );
+  assert.deepEqual(
+    verifyView.steps.map((s) => s.status),
+    ['done', 'done', 'done', 'done', 'active'],
+  );
+  assert.equal(verifyView.overallPercent, 95); // 90 + round(10 * 0.5) = 95
+
+  // 6. done 完成态（5 步全 done，overallPercent === 100）
+  const doneView = buildTransferProgressView(
+    {
+      mainAccountId: 'acc_main',
+      phase: 'done',
+      stepIndex: 4,
+      status: 'done',
+      message: '归集任务已完成',
+      current: 40,
+      total: 40,
+      stats: {
+        preFoundSlots: 5,
+        preBoughtSlots: 5,
+        preClaimedSlots: 5,
+        totalRequestedSlots: 40,
+        processedSlots: 40,
+        transferredSlots: 38,
+        claimedSlots: 38,
+      },
+    },
+    { mainAccountId: 'acc_main' },
+  );
+  assert.equal(doneView.overallPercent, 100);
+  assert.equal(doneView.stepPercent, 100);
+  assert.deepEqual(
+    doneView.steps.map((s) => s.status),
+    ['done', 'done', 'done', 'done', 'done'],
+  );
+
+  // 7. error 异常态（停留在当前步骤标记 error，后续保持 pending）
+  const errView = buildTransferProgressView(
+    {
+      mainAccountId: 'acc_main',
+      phase: 'pre_purchase',
+      stepIndex: 1,
+      status: 'error',
+      message: '商会响应超时',
+      current: 2,
+      total: 10,
+      stats: { preFoundSlots: 10, preBoughtSlots: 2, preFailedSlots: 1 },
+    },
+    { mainAccountId: 'acc_main' },
+  );
+  assert.deepEqual(
+    errView.steps.map((s) => s.status),
+    ['done', 'error', 'pending', 'pending', 'pending'],
+  );
+});
+
+test('summarizeTransferItemsResult 与 buildTransferToast 兼容无 prePurchase 并精准汇总前置1铜清仓数据', () => {
+  // 1. 不含 prePurchase 与 foundSlots === 0 时与旧行为 100% 兼容
+  const withoutPre = {
+    totalRequestedSlots: 3,
+    transferredSlots: 3,
+    transferredUnits: 12,
+    claimedSlots: 3,
+    pendingClaimSlots: 0,
+    skippedSlots: 0,
+    failedSlots: 0,
+    copperSpent: 3,
+    accountResults: [],
+  };
+  const summaryWithout = summarizeTransferItemsResult(withoutPre);
+  assert.equal(summaryWithout.prePurchase.hasPrePurchase, false);
+  assert.equal(summaryWithout.hasClaimNotice, false);
+  assert.equal(summaryWithout.copperSpent, 3);
+  assert.equal(summaryWithout.totalCopperSpent, 3);
+  assert.equal(summaryWithout.tone, 'ok');
+  assert.deepEqual(buildTransferToast(withoutPre), {
+    type: 'success',
+    text: '物品归集完成：3 格已确认到账接收账号背包',
+  });
+
+  const zeroPre = {
+    ...withoutPre,
+    prePurchase: {
+      foundSlots: 0,
+      boughtSlots: 0,
+      boughtUnits: 0,
+      claimedSlots: 0,
+      pendingClaimSlots: 0,
+      failedSlots: 0,
+      copperSpent: 0,
+      items: [],
+    },
+  };
+  const summaryZero = summarizeTransferItemsResult(zeroPre);
+  assert.equal(summaryZero.prePurchase.hasPrePurchase, false);
+  assert.equal(summaryZero.hasClaimNotice, false);
+  assert.equal(buildTransferToast(zeroPre).text, '物品归集完成：3 格已确认到账接收账号背包');
+
+  // 2. 含 prePurchase 全成功 -> 后端顶层 copperSpent 仅统计本次正式归集消耗，totalCopperSpent 合并前置消耗
+  const fullPre = {
+    ...withoutPre,
+    copperSpent: 3,
+    prePurchase: {
+      foundSlots: 4,
+      boughtSlots: 4,
+      boughtUnits: 18,
+      claimedSlots: 4,
+      pendingClaimSlots: 0,
+      failedSlots: 0,
+      copperSpent: 4,
+      items: [
+        {
+          listingId: 'L101',
+          sellerId: 2001,
+          sellerName: '虚竹',
+          kind: 'BAG',
+          name: '3级棉布',
+          count: 5,
+          status: 'ok',
+          reason: '',
+        },
+      ],
+    },
+  };
+  const summaryFullPre = summarizeTransferItemsResult(fullPre);
+  assert.equal(summaryFullPre.copperSpent, 3);
+  assert.equal(summaryFullPre.totalCopperSpent, 7);
+  assert.equal(summaryFullPre.prePurchase.hasPrePurchase, true);
+  assert.equal(summaryFullPre.prePurchase.foundSlots, 4);
+  assert.equal(summaryFullPre.prePurchase.boughtSlots, 4);
+  assert.equal(summaryFullPre.prePurchase.boughtUnits, 18);
+  assert.equal(summaryFullPre.prePurchase.claimedSlots, 4);
+  assert.equal(summaryFullPre.prePurchase.copperSpent, 4);
+  assert.equal(summaryFullPre.prePurchase.items.length, 1);
+  assert.equal(summaryFullPre.hasClaimNotice, false);
+  const fullPreToast = buildTransferToast(fullPre);
+  assert.equal(fullPreToast.type, 'success');
+  assert.ok(fullPreToast.text.includes('4 单指定 1 铜物品'));
+
+  // 3. prePurchase 存在未领出 pendingClaimSlots > 0 -> 即使本次归集全部到账，hasClaimNotice 必须为 true
+  const prePending = {
+    ...withoutPre,
+    prePurchase: {
+      foundSlots: 3,
+      boughtSlots: 3,
+      boughtUnits: 9,
+      claimedSlots: 1,
+      pendingClaimSlots: 2,
+      failedSlots: 0,
+      copperSpent: 3,
+      items: [],
+    },
+  };
+  const summaryPrePending = summarizeTransferItemsResult(prePending);
+  assert.equal(summaryPrePending.prePurchase.hasPrePurchase, true);
+  assert.equal(summaryPrePending.prePurchase.pendingClaimSlots, 2);
+  assert.equal(summaryPrePending.hasClaimNotice, true);
+
+  // 4. prePurchase 含失败单（即使 boughtSlots === 0）-> hasPrePurchase 仍为 true，方便用户查看失败原因
+  const preFailedOnly = {
+    ...withoutPre,
+    prePurchase: {
+      foundSlots: 2,
+      boughtSlots: 0,
+      boughtUnits: 0,
+      claimedSlots: 0,
+      pendingClaimSlots: 0,
+      failedSlots: 2,
+      copperSpent: 0,
+      items: [
+        {
+          listingId: 'L201',
+          sellerId: 2002,
+          sellerName: '段誉',
+          kind: 'EQUIP',
+          name: '霜影剑',
+          count: 1,
+          status: 'failed',
+          reason: '已被其他玩家抢购或下架',
+        },
+      ],
+    },
+  };
+  const summaryPreFailed = summarizeTransferItemsResult(preFailedOnly);
+  assert.equal(summaryPreFailed.prePurchase.hasPrePurchase, true);
+  assert.equal(summaryPreFailed.prePurchase.failedSlots, 2);
+  assert.equal(buildTransferToast(preFailedOnly).type, 'success');
+});
+
+test('ItemTransferModal 响应式绑定实时 progress prop 与执行后 prePurchase 清仓战报状态', async () => {
+  const modalPath = path.resolve(WEB_SRC_DIR, 'components/ItemTransferModal.vue');
+  const src = fs.readFileSync(modalPath, 'utf8');
+  const { descriptor } = parse(src, { filename: modalPath });
+  const compiled = compileScript(descriptor, { id: 'item-transfer-modal-progress-test' });
+  const iconNames = [
+    'AlertTriangle',
+    'ArrowRight',
+    'Backpack',
+    'Check',
+    'CheckCircle2',
+    'ChevronDown',
+    'ChevronRight',
+    'ChevronUp',
+    'Coins',
+    'Crown',
+    'Gem',
+    'Inbox',
+    'Info',
+    'Layers',
+    'LayoutGrid',
+    'Loader2',
+    'Lock',
+    'Minus',
+    'Package',
+    'RefreshCw',
+    'RotateCcw',
+    'Search',
+    'Server',
+    'ShieldCheck',
+    'ShoppingBag',
+    'SlidersHorizontal',
+    'Sparkles',
+    'Users',
+    'XCircle',
+  ];
+  const rewritten = compiled.content
+    .replace(/from\s+['"]vue['"]/g, `from "${import.meta.resolve('vue')}"`)
+    .replace(
+      /from\s+['"]ant-design-vue['"]/g,
+      'from "data:text/javascript,export const message = { warning(){}, success(){}, error(){} }"',
+    )
+    .replace(
+      /from\s+['"]lucide-vue-next['"]/g,
+      `from "data:text/javascript,${iconNames.map((n) => `export const ${n}={}`).join(';')}"`,
+    )
+    .replace(
+      /from\s+['"](\.[^'"]+)['"]/g,
+      (_m, rel) => `from "${pathToFileURL(path.resolve(path.dirname(modalPath), rel)).href}"`,
+    );
+
+  const mod = await import(
+    `data:text/javascript;base64,${Buffer.from(rewritten, 'utf8').toString('base64')}`
+  );
+
+  const open = ref(false);
+  const progress = ref(null);
+  const accounts = ref([
+    {
+      id: 'acc_main',
+      label: '主号',
+      roleTag: 'main',
+      serverUrl: 'https://tl2.jayczee.top:11212',
+      connectionState: 'online',
+      role: { id: 1001, nickname: '乔峰', sect: 3, level: 80, money: 500000, yuanbao: 1200 },
+    },
+  ]);
+
+  let resolveExecutor = null;
+  const props = reactive({
+    get open() {
+      return open.value;
+    },
+    get accounts() {
+      return accounts.value;
+    },
+    get progress() {
+      return progress.value;
+    },
+    async previewFetcher() {
+      return createMockPreview();
+    },
+    async executor(payload) {
+      return new Promise((resolve) => {
+        resolveExecutor = () =>
+          resolve({
+            ok: true,
+            mainAccountId: payload.mainAccountId,
+            totalRequestedSlots: payload.items.length,
+            transferredSlots: payload.items.length,
+            transferredUnits: payload.items.reduce((sum, it) => sum + it.count, 0),
+            claimedSlots: payload.items.length,
+            pendingClaimSlots: 0,
+            skippedSlots: 0,
+            failedSlots: 0,
+            copperSpent: payload.items.length,
+            prePurchase: {
+              foundSlots: 4,
+              boughtSlots: 3,
+              boughtUnits: 12,
+              claimedSlots: 2,
+              pendingClaimSlots: 1,
+              failedSlots: 1,
+              copperSpent: 3,
+              items: [
+                {
+                  listingId: 'P001',
+                  sellerId: 2001,
+                  sellerName: '虚竹',
+                  kind: 'BAG',
+                  name: '3级棉布',
+                  count: 6,
+                  status: 'ok',
+                  reason: '',
+                },
+                {
+                  listingId: 'P002',
+                  sellerId: 2002,
+                  sellerName: '段誉',
+                  kind: 'EQUIP',
+                  name: '霜影剑',
+                  count: 1,
+                  status: 'failed',
+                  reason: '已下架',
+                },
+              ],
+            },
+            accountResults: [],
+          });
+      });
+    },
+  });
+
+  const scope = effectScope();
+  let bindings;
+  scope.run(() => {
+    bindings = mod.default.setup(props, { expose() {}, emit() {} });
+  });
+
+  try {
+    open.value = true;
+    await nextTick();
+    await new Promise((r) => setTimeout(r, 0));
+
+    // 启动归集但尚未收到首帧 WS -> 进入 submitting，progressView 处于初始准备态
+    const execPromise = bindings.handleExecuteTransfer();
+    await nextTick();
+    assert.equal(bindings.submitting.value, true);
+    assert.equal(bindings.progressView.value.isFallback, true);
+    assert.equal(bindings.progressView.value.phase, 'prepare');
+    assert.equal(bindings.progressView.value.steps[0].status, 'active');
+
+    // 收到 WS pre_purchase 阶段实时进度 -> progressView 响应式更新
+    progress.value = {
+      transferId: 'tr_live_1',
+      mainAccountId: 'acc_main',
+      mainLabel: '主号',
+      phase: 'pre_purchase',
+      stepIndex: 1,
+      status: 'running',
+      message: '正在扫货买下指定 1 铜物品：3级棉布（2/4）',
+      current: 2,
+      total: 4,
+      stats: {
+        preFoundSlots: 4,
+        preBoughtSlots: 2,
+        preBoughtUnits: 8,
+        preClaimedSlots: 2,
+        prePendingClaimSlots: 0,
+        preFailedSlots: 0,
+        totalRequestedSlots: 1,
+        processedSlots: 0,
+        transferredSlots: 0,
+        transferredUnits: 0,
+        skippedSlots: 0,
+        failedSlots: 0,
+        claimedAckSlots: 0,
+        claimedSlots: 0,
+        currentAccountIndex: 0,
+        totalAccounts: 1,
+        currentAccountLabel: '',
+        currentItemName: '3级棉布',
+      },
+      updatedAt: Date.now(),
+    };
+    await nextTick();
+    assert.equal(bindings.progressView.value.isFallback, false);
+    assert.equal(bindings.progressView.value.phase, 'pre_purchase');
+    assert.equal(bindings.progressView.value.stepPercent, 50);
+    assert.equal(bindings.progressView.value.steps[0].status, 'done');
+    assert.equal(bindings.progressView.value.steps[1].status, 'active');
+    assert.equal(bindings.progressView.value.currentItemName, '3级棉布');
+
+    // 收到 WS transfer 阶段实时进度 -> 实时统计与正在处理的账号/物品同步刷新
+    progress.value = {
+      ...progress.value,
+      phase: 'transfer',
+      stepIndex: 2,
+      message: '小号1 正在定向上架红晶石(5级)',
+      current: 1,
+      total: 1,
+      stats: {
+        ...progress.value.stats,
+        preBoughtSlots: 3,
+        preFailedSlots: 1,
+        processedSlots: 1,
+        transferredSlots: 1,
+        transferredUnits: 4,
+        currentAccountIndex: 1,
+        totalAccounts: 1,
+        currentAccountLabel: '小号1',
+        currentItemName: '红晶石(5级)',
+      },
+    };
+    await nextTick();
+    assert.equal(bindings.progressView.value.phase, 'transfer');
+    assert.equal(bindings.progressView.value.steps[1].status, 'done');
+    assert.equal(bindings.progressView.value.steps[2].status, 'active');
+    assert.equal(bindings.liveFailedSlots.value, 1);
+
+    // 归集完成返回含 prePurchase 的结果 -> 自动退出 submitting 并展示前置清仓成果
+    resolveExecutor();
+    await execPromise;
+    await nextTick();
+    assert.equal(bindings.submitting.value, false);
+    assert.equal(bindings.resultMeta.value.copperSpent, 1);
+    assert.equal(bindings.resultMeta.value.totalCopperSpent, 4);
+    assert.equal(bindings.resultMeta.value.prePurchase.hasPrePurchase, true);
+    assert.equal(bindings.resultMeta.value.prePurchase.boughtSlots, 3);
+    assert.equal(bindings.resultMeta.value.prePurchase.boughtUnits, 12);
+    assert.equal(bindings.resultMeta.value.prePurchase.failedSlots, 1);
+    assert.equal(bindings.resultMeta.value.prePurchase.pendingClaimSlots, 1);
+    assert.equal(bindings.resultMeta.value.hasClaimNotice, true);
+    // 含失败或待领单时自动展开前置明细，并支持手动收起/展开
+    assert.equal(bindings.prePurchaseExpanded.value, true);
+    bindings.togglePrePurchaseExpanded();
+    assert.equal(bindings.prePurchaseExpanded.value, false);
+
+    // 点击继续归集重置结果与前置展开态
+    bindings.handleContinueTransfer();
+    await nextTick();
+    assert.equal(bindings.transferResult.value, null);
+    assert.equal(bindings.prePurchaseExpanded.value, false);
   } finally {
     scope.stop();
   }

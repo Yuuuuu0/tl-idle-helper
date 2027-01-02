@@ -86,6 +86,7 @@ const {
   catalogEquipSets,
   catalogSyncedAt,
   lastRecycleRecord,
+  itemTransferProgress,
   syncingCatalog,
   controllerProxy,
   onScriptUpdated,
@@ -414,6 +415,7 @@ async function handleCloneSubmit(payload) {
       <ItemTransferModal
         v-model:open="itemTransferModalOpen"
         :accounts="accounts"
+        :progress="itemTransferProgress"
         :preview-fetcher="fetchTransferItemsPreview"
         :executor="handleTransferItems"
       />

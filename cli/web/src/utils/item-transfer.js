@@ -1579,7 +1579,385 @@ export function resolveResultItemBadge(item) {
 }
 
 /**
- * 归整物品归集接口响应，生成结果视图头部状态与核心统计摘要。
+ * 物品一键归集 5 步标准执行流水线常量定义（与后端 ITEM_TRANSFER_PROGRESS.phase / stepIndex 严格一致）。
+ */
+export const ITEM_TRANSFER_STEPS = [
+  {
+    key: 'prepare',
+    stepIndex: 0,
+    code: '01',
+    title: '暂停托管与安全停战',
+    description: '暂停参与账号自动托管并安全退出战斗',
+  },
+  {
+    key: 'pre_purchase',
+    stepIndex: 1,
+    code: '02',
+    title: '购买交易行指定 1 铜物品',
+    description: '自动扫货买下已指定给接收账号的 1 铜挂单，释放 25 单在售上限',
+  },
+  {
+    key: 'transfer',
+    stepIndex: 2,
+    code: '03',
+    title: '小号定向上架与接收购买',
+    description: '小号逐格以 1 铜定向上架九州商会，接收账号即时购买成交',
+  },
+  {
+    key: 'claim',
+    stepIndex: 3,
+    code: '04',
+    title: '自动领取归集物品入包',
+    description: '从接收账号九州商会待领取队列一键领入背包',
+  },
+  {
+    key: 'verify',
+    stepIndex: 4,
+    code: '05',
+    title: '核验背包到账与恢复托管',
+    description: '核验接收账号背包到账实况并恢复原托管状态',
+  },
+];
+
+const TRANSFER_PHASE_TO_INDEX = {
+  prepare: 0,
+  pre_purchase: 1,
+  transfer: 2,
+  claim: 3,
+  verify: 4,
+  done: 4,
+};
+
+const TRANSFER_STEP_WEIGHTS = [8, 22, 48, 12, 10];
+
+/**
+ * 将非负整数进度计数值安全归一化，避免出现 NaN 或负数。
+ * @param {unknown} value 原始数值
+ * @returns {number} 归一化后的非负整数
+ */
+function toSafeCount(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+/**
+ * 根据 WebSocket 实时推送的 ITEM_TRANSFER_PROGRESS 载荷与前端上下文，
+ * 计算 5 步流水线状态、各步定量副标题、子进度与总体百分比视图模型。
+ * 当首帧 WS 尚未到达或 progress.mainAccountId 与当前目标账号不一致时，优雅回退至初始准备态。
+ * @param {object|null|undefined} progress 后端 WS 推送的实时进度对象
+ * @param {{
+ *   mainAccountId?: string|null,
+ *   mainLabel?: string,
+ *   totalAccounts?: number,
+ *   totalRequestedSlots?: number,
+ * }} [fallbackContext={}] 前端当前选中的目标账号与待归集上下文
+ * @returns {object} 实时进度可视化视图模型
+ */
+export function buildTransferProgressView(progress, fallbackContext = {}) {
+  const fallbackMainId = String(fallbackContext?.mainAccountId || '').trim();
+  const fallbackMainLabel = String(fallbackContext?.mainLabel || fallbackMainId || '').trim();
+  const fallbackTotalAccounts = toSafeCount(fallbackContext?.totalAccounts);
+  const fallbackTotalRequestedSlots = toSafeCount(fallbackContext?.totalRequestedSlots);
+
+  const hasProgress = Boolean(progress && typeof progress === 'object');
+  const progressMainId = hasProgress ? String(progress.mainAccountId || '').trim() : '';
+  const isMatched = Boolean(
+    hasProgress && (!fallbackMainId || !progressMainId || progressMainId === fallbackMainId),
+  );
+
+  const rawStats = isMatched && progress.stats && typeof progress.stats === 'object' ? progress.stats : {};
+  const stats = {
+    preFoundSlots: toSafeCount(rawStats.preFoundSlots),
+    preBoughtSlots: toSafeCount(rawStats.preBoughtSlots),
+    preBoughtUnits: toSafeCount(rawStats.preBoughtUnits),
+    preClaimedSlots: toSafeCount(rawStats.preClaimedSlots),
+    prePendingClaimSlots: toSafeCount(rawStats.prePendingClaimSlots),
+    preFailedSlots: toSafeCount(rawStats.preFailedSlots),
+    totalRequestedSlots: toSafeCount(rawStats.totalRequestedSlots) || fallbackTotalRequestedSlots,
+    processedSlots: toSafeCount(rawStats.processedSlots),
+    transferredSlots: toSafeCount(rawStats.transferredSlots),
+    transferredUnits: toSafeCount(rawStats.transferredUnits),
+    skippedSlots: toSafeCount(rawStats.skippedSlots),
+    failedSlots: toSafeCount(rawStats.failedSlots),
+    claimedAckSlots: toSafeCount(rawStats.claimedAckSlots),
+    claimedSlots: toSafeCount(rawStats.claimedSlots),
+    currentAccountIndex: toSafeCount(rawStats.currentAccountIndex),
+    totalAccounts: toSafeCount(rawStats.totalAccounts) || fallbackTotalAccounts,
+    currentAccountLabel: String(rawStats.currentAccountLabel || '').trim(),
+    currentItemName: String(rawStats.currentItemName || '').trim(),
+  };
+
+  let phase = 'prepare';
+  let stepIndex = 0;
+  let status = 'running';
+  let current = 0;
+  let total = fallbackTotalAccounts;
+  let message = '正在下发归集任务，准备暂停托管与安全停战…';
+
+  if (isMatched) {
+    const rawPhase = typeof progress.phase === 'string' ? progress.phase.trim() : '';
+    if (Object.prototype.hasOwnProperty.call(TRANSFER_PHASE_TO_INDEX, rawPhase)) {
+      phase = rawPhase;
+      stepIndex = TRANSFER_PHASE_TO_INDEX[rawPhase];
+    } else if (Number.isFinite(Number(progress.stepIndex))) {
+      const clampedIdx = Math.min(4, Math.max(0, Math.floor(Number(progress.stepIndex))));
+      stepIndex = clampedIdx;
+      phase = ITEM_TRANSFER_STEPS[clampedIdx].key;
+    }
+
+    const rawStatus = typeof progress.status === 'string' ? progress.status.trim() : '';
+    if (rawStatus === 'error') {
+      status = 'error';
+    } else if (rawStatus === 'done' || phase === 'done') {
+      status = 'done';
+    } else {
+      status = 'running';
+    }
+
+    current = toSafeCount(progress.current);
+    total = toSafeCount(progress.total);
+    const rawMessage = String(progress.message || '').trim();
+    message =
+      rawMessage ||
+      (status === 'done'
+        ? '物品归集流程已全部完成'
+        : `${ITEM_TRANSFER_STEPS[stepIndex].title}执行中…`);
+  }
+
+  const isDone = status === 'done';
+  const isError = status === 'error';
+
+  const stepPercent = isDone
+    ? 100
+    : total > 0
+      ? Math.min(100, Math.max(0, Math.round((current / total) * 100)))
+      : 0;
+
+  let overallPercent = 0;
+  if (isDone) {
+    overallPercent = 100;
+  } else {
+    let baseWeight = 0;
+    for (let i = 0; i < stepIndex; i += 1) {
+      baseWeight += TRANSFER_STEP_WEIGHTS[i];
+    }
+    const activeContribution = Math.round((TRANSFER_STEP_WEIGHTS[stepIndex] * stepPercent) / 100);
+    overallPercent = Math.min(99, Math.max(0, baseWeight + activeContribution));
+  }
+
+  const preDenominator = Math.max(
+    stats.preFoundSlots,
+    stats.preBoughtSlots + stats.preFailedSlots,
+  );
+  const preProcessed = stats.preBoughtSlots + stats.preFailedSlots;
+  const transferTotal = stats.totalRequestedSlots || (stepIndex === 2 ? total : 0);
+  const transferProcessed = stats.processedSlots || (stepIndex === 2 ? current : 0);
+
+  const steps = ITEM_TRANSFER_STEPS.map((def, idx) => {
+    let stepStatus = 'pending';
+    if (isDone) {
+      stepStatus = 'done';
+    } else if (isError) {
+      stepStatus = idx < stepIndex ? 'done' : idx === stepIndex ? 'error' : 'pending';
+    } else if (idx < stepIndex) {
+      stepStatus = 'done';
+    } else if (idx === stepIndex) {
+      stepStatus = 'active';
+    }
+
+    let detail = def.description;
+    let counterText = '待执行';
+
+    if (def.key === 'prepare') {
+      if (stepStatus === 'done') {
+        detail =
+          stats.totalAccounts > 0
+            ? `已完成 ${stats.totalAccounts} 个参与账号安全停战`
+            : '已完成参与账号暂停托管与安全停战';
+        counterText = stats.totalAccounts > 0 ? `${stats.totalAccounts} 账号就绪` : '已完成';
+      } else if (stepStatus === 'active') {
+        if (total > 0) {
+          detail = `安全停战 ${current} / ${total} 个账号`;
+          counterText = `${current} / ${total}`;
+        } else if (stats.totalAccounts > 0) {
+          detail = `准备暂停 ${stats.totalAccounts} 个参与账号托管并退出战斗`;
+          counterText = `${stats.totalAccounts} 个账号`;
+        } else {
+          detail = '正在暂停参与账号托管并退出战斗';
+          counterText = '准备中';
+        }
+      } else if (stepStatus === 'error') {
+        detail = '暂停托管与安全停战阶段异常';
+        counterText = '异常';
+      }
+    } else if (def.key === 'pre_purchase') {
+      if (stepStatus === 'done') {
+        if (stats.preFoundSlots === 0 && stats.preBoughtSlots === 0 && stats.preFailedSlots === 0) {
+          detail = '交易行无待购的 1 铜指定物品';
+          counterText = '0 单跳过';
+        } else {
+          const parts = [`已购 ${stats.preBoughtSlots} / ${preDenominator} 单`];
+          if (stats.preClaimedSlots > 0 || stats.preBoughtSlots > 0) {
+            parts.push(`已领 ${stats.preClaimedSlots} 单`);
+          }
+          if (stats.prePendingClaimSlots > 0) {
+            parts.push(`待领 ${stats.prePendingClaimSlots} 单`);
+          }
+          if (stats.preFailedSlots > 0) {
+            parts.push(`失败 ${stats.preFailedSlots} 单`);
+          }
+          detail = parts.join(' · ');
+          counterText = `${stats.preBoughtSlots} / ${preDenominator} 单`;
+        }
+      } else if (stepStatus === 'active') {
+        if (preDenominator > 0) {
+          const parts = [`已购 ${stats.preBoughtSlots} / ${preDenominator} 单`];
+          if (stats.preClaimedSlots > 0) {
+            parts.push(`已领 ${stats.preClaimedSlots} 单`);
+          }
+          if (stats.preFailedSlots > 0) {
+            parts.push(`失败 ${stats.preFailedSlots} 单`);
+          }
+          detail = parts.join(' · ');
+          const isPreClaimSubPhase =
+            stepIndex === 1 && total > preDenominator && current > preProcessed;
+          if (isPreClaimSubPhase) {
+            const claimTarget = Math.max(
+              stats.preBoughtSlots,
+              stats.preClaimedSlots,
+              total - preProcessed,
+            );
+            const claimedNow = Math.min(
+              claimTarget,
+              Math.max(stats.preClaimedSlots, current - preProcessed),
+            );
+            counterText =
+              claimTarget > 0
+                ? `已领 ${claimedNow} / ${claimTarget} 单`
+                : `已领 ${stats.preClaimedSlots} 单`;
+          } else {
+            counterText = `已购 ${Math.min(stats.preBoughtSlots, preDenominator)} / ${preDenominator} 单`;
+          }
+        } else if (stepIndex === 1 && total > 0) {
+          detail = '正在购买交易行指定给接收账号的 1 铜在售挂单';
+          counterText = `${Math.min(current, total)} / ${total} 单`;
+        } else {
+          detail = '正在检索交易行指定给接收账号的 1 铜在售挂单';
+          counterText = '检索中';
+        }
+      } else if (stepStatus === 'error') {
+        detail =
+          stats.preBoughtSlots > 0
+            ? `前置购买异常中断（已购 ${stats.preBoughtSlots} 单 · 失败 ${stats.preFailedSlots} 单）`
+            : '前置 1 铜指定物品购买阶段异常';
+        counterText = '异常';
+      }
+    } else if (def.key === 'transfer') {
+      const accountSuffix =
+        stats.totalAccounts > 0 && stats.currentAccountIndex > 0
+          ? ` · 账号 ${stats.currentAccountIndex}/${stats.totalAccounts}${stats.currentAccountLabel ? `（${stats.currentAccountLabel}）` : ''}`
+          : '';
+      if (stepStatus === 'done') {
+        const doneTotal = transferTotal || transferProcessed;
+        detail = `已处理 ${transferProcessed || doneTotal} / ${doneTotal} 格 · 成交 ${stats.transferredSlots} / 跳过 ${stats.skippedSlots} / 失败 ${stats.failedSlots}`;
+        counterText = `成交 ${stats.transferredSlots} 格`;
+      } else if (stepStatus === 'active') {
+        detail = `已处理 ${transferProcessed} / ${transferTotal} 格 · 成交 ${stats.transferredSlots} / 跳过 ${stats.skippedSlots} / 失败 ${stats.failedSlots}${accountSuffix}`;
+        counterText = transferTotal > 0 ? `${transferProcessed} / ${transferTotal} 格` : '执行中';
+      } else if (stepStatus === 'error') {
+        detail = `归集交易异常中断 · 已成交 ${stats.transferredSlots} / 失败 ${stats.failedSlots}`;
+        counterText = '异常';
+      } else if (transferTotal > 0) {
+        detail = `待逐格 1 铜定向上架并由接收账号购买（共 ${transferTotal} 格）`;
+        counterText = `${transferTotal} 格待转`;
+      }
+    } else if (def.key === 'claim') {
+      const claimedCount = Math.max(stats.claimedAckSlots, stats.claimedSlots);
+      if (stepStatus === 'done') {
+        if (claimedCount > 0) {
+          detail = `已自动领取 ${claimedCount} 单归集物品入包`;
+          counterText = `已领 ${claimedCount} 单`;
+        } else if (stats.transferredSlots === 0 && stats.preBoughtSlots === 0) {
+          detail = '无待领归集物品，已跳过';
+          counterText = '无待领';
+        } else {
+          detail = '已完成接收账号商会自动领取';
+          counterText = '已完成';
+        }
+      } else if (stepStatus === 'active') {
+        if (total > 0) {
+          detail = `已领取 ${current} / ${total} 单${stats.claimedAckSlots > 0 ? ` · 回执 ${stats.claimedAckSlots} 单` : ''}`;
+          counterText = `${current} / ${total} 单`;
+        } else {
+          detail = '正在从接收账号商会待领取队列一键领入背包';
+          counterText = '领取中';
+        }
+      } else if (stepStatus === 'error') {
+        detail = '自动领取入包阶段异常';
+        counterText = '异常';
+      }
+    } else if (def.key === 'verify') {
+      if (stepStatus === 'done') {
+        detail = `已核验确认到账 ${stats.claimedSlots} 格 · 原托管状态已恢复`;
+        counterText = `到账 ${stats.claimedSlots} 格`;
+      } else if (stepStatus === 'active') {
+        if (total > 0) {
+          detail = `正在核验背包到账并恢复托管（${current} / ${total}）`;
+          counterText = `${current} / ${total}`;
+        } else {
+          detail = '正在比对接收账号背包实况并恢复参与账号托管';
+          counterText = '核验中';
+        }
+      } else if (stepStatus === 'error') {
+        detail = '背包到账核验或托管恢复阶段异常';
+        counterText = '异常';
+      }
+    }
+
+    const percent =
+      stepStatus === 'done'
+        ? 100
+        : stepStatus === 'pending'
+          ? 0
+          : stepPercent;
+
+    return {
+      ...def,
+      status: stepStatus,
+      detail,
+      counterText,
+      percent,
+    };
+  });
+
+  const activeStep = steps[stepIndex] || steps[0];
+
+  return {
+    isFallback: !isMatched,
+    transferId: isMatched ? String(progress.transferId || '') : '',
+    mainAccountId: (isMatched ? progressMainId : '') || fallbackMainId,
+    mainLabel: (isMatched ? String(progress.mainLabel || '').trim() : '') || fallbackMainLabel,
+    phase,
+    stepIndex,
+    status,
+    activeStep,
+    message,
+    current,
+    total,
+    stepPercent,
+    overallPercent,
+    currentAccountIndex: stats.currentAccountIndex,
+    totalAccounts: stats.totalAccounts,
+    currentAccountLabel: stats.currentAccountLabel,
+    currentItemName: stats.currentItemName,
+    stats,
+    steps,
+    updatedAt: isMatched && Number.isFinite(Number(progress.updatedAt)) ? Number(progress.updatedAt) : 0,
+  };
+}
+
+/**
+ * 归整物品归集接口响应，生成结果视图头部状态、前置 1 铜清仓汇总与核心统计摘要。
  * @param {object|null} result `POST /api/accounts/transfer-items` 返回对象
  * @returns {object|null} 结果展示元数据
  */
@@ -1595,7 +1973,24 @@ export function summarizeTransferItemsResult(result) {
   const copperSpent = Number(result.copperSpent) || 0;
   const claimWarning = String(result.claimWarning || '').trim();
   const accountResults = Array.isArray(result.accountResults) ? result.accountResults : [];
-  const hasClaimNotice = Boolean(claimWarning || pendingClaimSlots > 0);
+
+  const rawPre =
+    result.prePurchase && typeof result.prePurchase === 'object' ? result.prePurchase : null;
+  const preFoundSlots = toSafeCount(rawPre?.foundSlots);
+  const preBoughtSlots = toSafeCount(rawPre?.boughtSlots);
+  const preBoughtUnits = toSafeCount(rawPre?.boughtUnits);
+  const preClaimedSlots = toSafeCount(rawPre?.claimedSlots);
+  const prePendingClaimSlots = toSafeCount(rawPre?.pendingClaimSlots);
+  const preFailedSlots = toSafeCount(rawPre?.failedSlots);
+  const preCopperSpent = toSafeCount(rawPre?.copperSpent);
+  const preItems = Array.isArray(rawPre?.items) ? rawPre.items : [];
+  const hasPrePurchase = Boolean(
+    rawPre && (preFoundSlots > 0 || preBoughtSlots > 0 || preFailedSlots > 0 || preItems.length > 0),
+  );
+
+  const hasClaimNotice = Boolean(
+    claimWarning || pendingClaimSlots > 0 || prePendingClaimSlots > 0,
+  );
 
   let tone = 'ok';
   let headline = '物品已全部确认到账';
@@ -1618,9 +2013,21 @@ export function summarizeTransferItemsResult(result) {
     skippedSlots,
     failedSlots,
     copperSpent,
+    totalCopperSpent: copperSpent + preCopperSpent,
     claimWarning,
     hasClaimNotice,
     accountResults,
+    prePurchase: {
+      hasPrePurchase,
+      foundSlots: preFoundSlots,
+      boughtSlots: preBoughtSlots,
+      boughtUnits: preBoughtUnits,
+      claimedSlots: preClaimedSlots,
+      pendingClaimSlots: prePendingClaimSlots,
+      failedSlots: preFailedSlots,
+      copperSpent: preCopperSpent,
+      items: preItems,
+    },
     tone,
     headline,
   };
@@ -1644,20 +2051,26 @@ export function buildTransferToast(result) {
     accountResults.map((acc) => String(acc?.reason || '').trim()).find(Boolean) ||
     String(result?.claimWarning || '').trim();
   const reasonText = firstReason ? `（${firstReason}）` : '';
+  const preBoughtSlots = toSafeCount(result?.prePurchase?.boughtSlots);
+  const preSuffix =
+    preBoughtSlots > 0 ? `；前置扫货已买下 ${preBoughtSlots} 单指定 1 铜物品` : '';
 
   if (arrived === 0) {
     return {
       type: 'error',
       text: traded > 0
-        ? `物品归集未确认到账：已成交 ${traded} 格，但接收账号背包未查到${reasonText}`
-        : `物品归集未成功：没有物品到账${reasonText}`,
+        ? `物品归集未确认到账：已成交 ${traded} 格，但接收账号背包未查到${reasonText}${preSuffix}`
+        : `物品归集未成功：没有物品到账${reasonText}${preSuffix}`,
     };
   }
   if (arrived < total) {
     return {
       type: 'warning',
-      text: `物品归集部分完成：已确认到账 ${arrived}/${total} 格，其余 ${total - arrived} 格未到账${reasonText}`,
+      text: `物品归集部分完成：已确认到账 ${arrived}/${total} 格，其余 ${total - arrived} 格未到账${reasonText}${preSuffix}`,
     };
   }
-  return { type: 'success', text: `物品归集完成：${arrived} 格已确认到账接收账号背包` };
+  return {
+    type: 'success',
+    text: `物品归集完成：${arrived} 格已确认到账接收账号背包${preSuffix}`,
+  };
 }

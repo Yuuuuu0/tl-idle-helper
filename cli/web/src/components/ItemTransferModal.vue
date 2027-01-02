@@ -34,6 +34,7 @@ import {
   Search,
   Server,
   ShieldCheck,
+  ShoppingBag,
   SlidersHorizontal,
   Sparkles,
   Users,
@@ -52,6 +53,7 @@ import {
   buildSubKindCounts,
   buildTierFilterCounts,
   buildTransferItemsSubmission,
+  buildTransferProgressView,
   filterSelectedAccountGroups,
   getInventorySlotSeverity,
   isAccountOnlineReady,
@@ -92,6 +94,10 @@ const props = defineProps({
     type: Array,
     default: () => [],
   },
+  progress: {
+    type: Object,
+    default: null,
+  },
   previewFetcher: {
     type: Function,
     default: fetchTransferItemsPreview,
@@ -110,6 +116,7 @@ const loadingPreview = ref(false);
 const submitting = ref(false);
 const errorMessage = ref('');
 const transferResult = ref(null);
+const prePurchaseExpanded = ref(false);
 
 const selectedSourceIds = ref([]);
 const selectedItemUids = ref([]);
@@ -389,6 +396,79 @@ const primaryActionLabel = computed(() => {
 /** 执行结果明细展示元数据 */
 const resultMeta = computed(() => summarizeTransferItemsResult(transferResult.value));
 
+/** 归集执行中的 5 步实时进度可视化视图模型 */
+const progressView = computed(() => {
+  return buildTransferProgressView(props.progress, {
+    mainAccountId: mainAccountId.value,
+    mainLabel: receiverInfo.value?.label || mainAccountId.value || '',
+    totalAccounts: submission.value.participatingAccountCount,
+    totalRequestedSlots: submission.value.selectedSlotCount,
+  });
+});
+
+/** 实时进度中的已领入包总数（取回执数与核验数较大值，确保领取与核验衔接平滑） */
+const liveClaimedSlots = computed(() => {
+  const s = progressView.value.stats;
+  return Math.max(s.claimedSlots, s.claimedAckSlots);
+});
+
+/** 实时进度中的累计失败单数（含前置购买失败与本次归集失败） */
+const liveFailedSlots = computed(() => {
+  const s = progressView.value.stats;
+  return s.failedSlots + s.preFailedSlots;
+});
+
+/** 主进度条可视化展示宽度（执行中保持至少 4% 起跑微光，避免 0% 静止感） */
+const progressBarWidth = computed(() => {
+  const pct = progressView.value.overallPercent;
+  if (progressView.value.status === 'done') return 100;
+  return Math.max(pct, progressView.value.status === 'running' ? 4 : 0);
+});
+
+/**
+ * 将实时步骤状态映射为中文状态徽标文本。
+ * @param {'done'|'active'|'pending'|'error'} status 步骤状态
+ * @returns {string} 中文状态文案
+ */
+function getStepStatusLabel(status) {
+  if (status === 'done') return '已完成';
+  if (status === 'active') return '执行中';
+  if (status === 'error') return '异常';
+  return '等待中';
+}
+
+/**
+ * 格式化前置 1 铜购入物品的类型标签。
+ * @param {string} kind 物品类型编码（BAG / EQUIP / PET）
+ * @returns {string} 中文类型标签
+ */
+function formatPrePurchaseKind(kind) {
+  const upper = String(kind || '').toUpperCase();
+  if (upper === 'EQUIP') return '装备';
+  if (upper === 'PET') return '珍兽';
+  if (upper === 'BAG') return '背包';
+  return '物品';
+}
+
+/**
+ * 格式化前置 1 铜购入记录的卖家展示名。
+ * @param {object} item 前置购入明细项
+ * @returns {string} 卖家名称
+ */
+function formatPrePurchaseSeller(item) {
+  const name = String(item?.sellerName || '').trim();
+  if (name) return name;
+  if (item?.sellerId) return `角色#${item.sellerId}`;
+  return '未知卖家';
+}
+
+/**
+ * 切换结果视图中「前置交易行 1 铜指定物品清仓记录」的明细展开状态。
+ */
+function togglePrePurchaseExpanded() {
+  prePurchaseExpanded.value = !prePurchaseExpanded.value;
+}
+
 /**
  * 格式化目标接收账号下拉框选项文本。
  * @param {object} acc 账号摘要
@@ -519,6 +599,7 @@ watch(
     }
     errorMessage.value = '';
     transferResult.value = null;
+    prePurchaseExpanded.value = false;
     viewMode.value = 'aggregated';
     activeCategory.value = 'all';
     activeSubKind.value = 'all';
@@ -845,9 +926,14 @@ async function handleExecuteTransfer() {
 
   submitting.value = true;
   errorMessage.value = '';
+  prePurchaseExpanded.value = false;
   try {
     const res = await props.executor(submission.value.payload);
     transferResult.value = res;
+    const pre = res?.prePurchase;
+    prePurchaseExpanded.value = Boolean(
+      pre && ((Number(pre.failedSlots) || 0) > 0 || (Number(pre.pendingClaimSlots) || 0) > 0),
+    );
     const toast = buildTransferToast(res);
     message[toast.type](toast.text);
   } catch (err) {
@@ -864,6 +950,7 @@ async function handleExecuteTransfer() {
  */
 function handleContinueTransfer() {
   transferResult.value = null;
+  prePurchaseExpanded.value = false;
   errorMessage.value = '';
   resetItemFilters();
   collapsedAccountIds.value = [];
@@ -901,7 +988,7 @@ function handleClose() {
       </div>
     </template>
 
-    <!-- 视图二：执行结果明细视图 -->
+    <!-- 视图三：执行结果战报视图 -->
     <div v-if="transferResult && resultMeta" class="transfer-layout">
       <section class="result-hero" :class="`result-hero--${resultMeta.tone}`">
         <div class="result-hero-left">
@@ -975,10 +1062,130 @@ function handleClose() {
         </div>
         <div class="kpi-card kpi-card--gold">
           <span class="kpi-label">总消耗铜币</span>
-          <strong class="kpi-value kpi-value--gold">{{ formatCoins(resultMeta.copperSpent) }}</strong>
-          <span class="kpi-unit">1 铜/单 · 零元宝损耗</span>
+          <strong class="kpi-value kpi-value--gold">{{ formatCoins(resultMeta.totalCopperSpent) }}</strong>
+          <span class="kpi-unit">
+            <template v-if="resultMeta.prePurchase.copperSpent > 0">
+              归集 {{ formatCoins(resultMeta.copperSpent) }} + 前置 {{ formatCoins(resultMeta.prePurchase.copperSpent) }}
+            </template>
+            <template v-else>
+              1 铜/单 · 零元宝损耗
+            </template>
+          </span>
         </div>
       </div>
+
+      <!-- 前置交易行 1 铜指定物品清仓成果卡片 -->
+      <section
+        v-if="resultMeta.prePurchase.hasPrePurchase"
+        class="pre-purchase-panel"
+        :class="{
+          'pre-purchase-panel--warn':
+            resultMeta.prePurchase.failedSlots > 0 || resultMeta.prePurchase.pendingClaimSlots > 0,
+        }"
+      >
+        <div class="pre-purchase-head">
+          <div class="pre-purchase-title-group">
+            <span class="pre-purchase-seal">
+              <ShoppingBag :size="15" />
+            </span>
+            <div class="pre-purchase-heading">
+              <div class="pre-purchase-title-row">
+                <strong class="pre-purchase-title">前置交易行 1 铜指定物品清仓记录</strong>
+                <span class="pre-purchase-badge">释放 25 单上架上限</span>
+              </div>
+              <span class="pre-purchase-sub">
+                归集前已自动扫货买下交易行中指定给接收账号的 1 铜挂单
+              </span>
+            </div>
+          </div>
+
+          <div class="pre-purchase-metrics tabular-nums">
+            <span class="pre-stat-pill">
+              发现 <strong>{{ resultMeta.prePurchase.foundSlots }}</strong> 单
+            </span>
+            <span class="pre-stat-pill pre-stat-pill--jade">
+              已购 <strong>{{ resultMeta.prePurchase.boughtSlots }}</strong> 单
+              <template v-if="resultMeta.prePurchase.boughtUnits > 0">
+                （{{ formatExactYuanbao(resultMeta.prePurchase.boughtUnits) }} 件）
+              </template>
+            </span>
+            <span class="pre-stat-pill">
+              已领入包 <strong>{{ resultMeta.prePurchase.claimedSlots }}</strong> 单
+            </span>
+            <span class="pre-stat-pill pre-stat-pill--gold">
+              消耗 <strong>{{ formatCoins(resultMeta.prePurchase.copperSpent) }}</strong>
+            </span>
+            <a-tag
+              v-if="resultMeta.prePurchase.pendingClaimSlots > 0"
+              color="warning"
+              class="compact-tag"
+            >
+              暂留待领 {{ resultMeta.prePurchase.pendingClaimSlots }} 单
+            </a-tag>
+            <a-tag
+              v-if="resultMeta.prePurchase.failedSlots > 0"
+              color="error"
+              class="compact-tag"
+            >
+              失败 {{ resultMeta.prePurchase.failedSlots }} 单
+            </a-tag>
+
+            <a-button
+              v-if="resultMeta.prePurchase.items.length > 0"
+              size="small"
+              type="text"
+              class="pre-expand-btn"
+              @click="togglePrePurchaseExpanded"
+            >
+              <span>
+                {{ prePurchaseExpanded ? '收起明细' : `展开明细 (${resultMeta.prePurchase.items.length})` }}
+              </span>
+              <ChevronUp v-if="prePurchaseExpanded" :size="13" />
+              <ChevronDown v-else :size="13" />
+            </a-button>
+          </div>
+        </div>
+
+        <div
+          v-if="prePurchaseExpanded && resultMeta.prePurchase.items.length > 0"
+          class="pre-purchase-body"
+        >
+          <div class="pre-purchase-items-grid">
+            <a-tooltip
+              v-for="(item, idx) in resultMeta.prePurchase.items"
+              :key="`${item.listingId || idx}:${item.name}`"
+              :title="
+                item.reason
+                  ? `${item.name} ×${item.count} · 卖家：${formatPrePurchaseSeller(item)} · ${item.reason}`
+                  : `${item.name} ×${item.count} · 卖家：${formatPrePurchaseSeller(item)}`
+              "
+            >
+              <div
+                class="pre-item-card"
+                :class="item.status === 'ok' ? 'pre-item-card--ok' : 'pre-item-card--failed'"
+              >
+                <div class="pre-item-top">
+                  <strong class="pre-item-name">{{ item.name }}</strong>
+                  <span class="pre-item-qty tabular-nums">×{{ item.count }}</span>
+                </div>
+                <div class="pre-item-meta">
+                  <span class="pre-item-kind">{{ formatPrePurchaseKind(item.kind) }}</span>
+                  <span class="pre-item-seller">卖家：{{ formatPrePurchaseSeller(item) }}</span>
+                </div>
+                <div class="pre-item-foot">
+                  <a-tag
+                    :color="item.status === 'ok' ? 'success' : 'error'"
+                    class="compact-tag"
+                  >
+                    {{ item.status === 'ok' ? '已购买' : '失败' }}
+                  </a-tag>
+                  <span v-if="item.reason" class="pre-item-reason">{{ item.reason }}</span>
+                </div>
+              </div>
+            </a-tooltip>
+          </div>
+        </div>
+      </section>
 
       <!-- 按账号分组的执行明细多列网格 -->
       <section class="panel-section">
@@ -1060,6 +1267,293 @@ function handleClose() {
           <ShieldCheck :size="14" />
           <span>完成关闭</span>
         </a-button>
+      </div>
+    </div>
+
+    <!-- 视图二：执行中 5 步实时进度工作台视图 -->
+    <div v-else-if="submitting" class="transfer-layout progress-workbench">
+      <!-- 顶部实时主状态英雄卡 -->
+      <section
+        class="progress-hero"
+        :class="{
+          'progress-hero--done': progressView.status === 'done',
+          'progress-hero--error': progressView.status === 'error',
+        }"
+      >
+        <div class="progress-hero-top">
+          <div class="progress-hero-left">
+            <div
+              class="progress-orbital"
+              :class="`progress-orbital--${progressView.status}`"
+            >
+              <CheckCircle2 v-if="progressView.status === 'done'" :size="20" />
+              <XCircle v-else-if="progressView.status === 'error'" :size="20" />
+              <Loader2 v-else :size="20" class="icon-spin" />
+            </div>
+
+            <div class="progress-hero-copy">
+              <div class="progress-step-kicker tabular-nums">
+                <span class="progress-step-chip">
+                  步骤 {{ progressView.activeStep.code }} / 05
+                </span>
+                <span class="progress-phase-name">{{ progressView.activeStep.title }}</span>
+              </div>
+              <strong class="progress-live-message">{{ progressView.message }}</strong>
+            </div>
+          </div>
+
+          <div class="progress-hero-right tabular-nums">
+            <div class="progress-percent-readout">
+              <span class="progress-percent-num">{{ progressView.overallPercent }}</span>
+              <span class="progress-percent-sym">%</span>
+            </div>
+            <span class="progress-sub-counter">
+              <template v-if="progressView.total > 0">
+                当前步骤 {{ progressView.current }} / {{ progressView.total }}
+              </template>
+              <template v-else>
+                实时同步执行中
+              </template>
+            </span>
+          </div>
+        </div>
+
+        <!-- 实时焦点上下文徽标条：接收账号 / 正在处理的来源账号 / 正在处理的物品 -->
+        <div class="progress-focus-strip tabular-nums">
+          <span class="focus-chip focus-chip--receiver">
+            <Crown v-if="receiverInfo?.roleTag === 'main'" :size="11" />
+            <Users v-else :size="11" />
+            <span>接收目标：{{ progressView.mainLabel || receiverInfo?.label || mainAccountId }}</span>
+          </span>
+
+          <span
+            v-if="progressView.currentAccountLabel || progressView.currentAccountIndex > 0"
+            class="focus-chip focus-chip--account"
+          >
+            <Users :size="11" />
+            <span>
+              当前账号
+              <template v-if="progressView.totalAccounts > 0 && progressView.currentAccountIndex > 0">
+                {{ progressView.currentAccountIndex }}/{{ progressView.totalAccounts }}
+              </template>
+              <template v-if="progressView.currentAccountLabel">
+                · {{ progressView.currentAccountLabel }}
+              </template>
+            </span>
+          </span>
+
+          <span v-if="progressView.currentItemName" class="focus-chip focus-chip--item">
+            <Package :size="11" />
+            <span>正在处理：{{ progressView.currentItemName }}</span>
+          </span>
+
+          <span
+            v-else-if="progressView.stats.totalRequestedSlots > 0"
+            class="focus-chip focus-chip--muted"
+          >
+            <Layers :size="11" />
+            <span>
+              本次计划归集 {{ progressView.stats.totalRequestedSlots }} 格
+              <template v-if="progressView.totalAccounts > 0">
+                （{{ progressView.totalAccounts }} 个参与账号）
+              </template>
+            </span>
+          </span>
+        </div>
+
+        <!-- 定制鎏金流体主进度条 -->
+        <div class="progress-master-block">
+          <div class="progress-master-track">
+            <div
+              class="progress-master-fill"
+              :class="{
+                'progress-master-fill--active': progressView.status === 'running',
+                'progress-master-fill--done': progressView.status === 'done',
+                'progress-master-fill--error': progressView.status === 'error',
+              }"
+              :style="{ width: `${progressBarWidth}%` }"
+            />
+          </div>
+          <div class="progress-master-ticks tabular-nums">
+            <span
+              v-for="step in progressView.steps"
+              :key="step.key"
+              class="progress-tick"
+              :class="`progress-tick--${step.status}`"
+            >
+              {{ step.code }}
+            </span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 5 步执行流水线轨道卡片 -->
+      <section class="panel-section progress-pipeline-section">
+        <div class="section-head">
+          <span class="step-index">流水线</span>
+          <strong class="section-title">归集 5 步实时执行进度</strong>
+          <span class="pipeline-hint">按序自动执行：停战 · 清仓 1 铜单 · 逐格归集 · 自动入包 · 核验复工</span>
+        </div>
+
+        <div class="progress-pipeline">
+          <div
+            v-for="(step, idx) in progressView.steps"
+            :key="step.key"
+            class="pipeline-step"
+            :class="`pipeline-step--${step.status}`"
+          >
+            <div class="pipeline-rail">
+              <span class="pipeline-node" :class="`pipeline-node--${step.status}`">
+                <Check v-if="step.status === 'done'" :size="12" :stroke-width="3" />
+                <Loader2 v-else-if="step.status === 'active'" :size="12" class="icon-spin" />
+                <XCircle v-else-if="step.status === 'error'" :size="12" />
+                <span v-else class="tabular-nums">{{ step.code }}</span>
+              </span>
+              <span
+                v-if="idx < progressView.steps.length - 1"
+                class="pipeline-connector"
+                :class="{
+                  'pipeline-connector--done': step.status === 'done',
+                  'pipeline-connector--active': step.status === 'active',
+                }"
+              />
+            </div>
+
+            <div class="pipeline-content">
+              <div class="pipeline-row-top">
+                <div class="pipeline-title-group">
+                  <span class="pipeline-code tabular-nums">{{ step.code }}</span>
+                  <strong class="pipeline-title">{{ step.title }}</strong>
+                  <span class="pipeline-state-pill" :class="`pipeline-state-pill--${step.status}`">
+                    {{ getStepStatusLabel(step.status) }}
+                  </span>
+                </div>
+                <span
+                  class="pipeline-counter tabular-nums"
+                  :class="`pipeline-counter--${step.status}`"
+                >
+                  {{ step.counterText }}
+                </span>
+              </div>
+
+              <div class="pipeline-detail tabular-nums">{{ step.detail }}</div>
+
+              <div
+                v-if="step.status === 'active' && progressView.total > 0"
+                class="pipeline-subbar-row tabular-nums"
+              >
+                <div class="pipeline-subbar-track">
+                  <div
+                    class="pipeline-subbar-fill"
+                    :style="{ width: `${Math.max(step.percent, 3)}%` }"
+                  />
+                </div>
+                <span class="pipeline-subbar-pct">{{ step.percent }}%</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 底部实时战况 4 格紧凑指标条 -->
+      <div class="progress-kpi-grid tabular-nums">
+        <div
+          class="progress-kpi-card"
+          :class="{ 'progress-kpi-card--gold': progressView.stats.preBoughtSlots > 0 }"
+        >
+          <span class="progress-kpi-label">
+            <ShoppingBag :size="11" />
+            <span>前置已购 1 铜单</span>
+          </span>
+          <strong
+            class="progress-kpi-value"
+            :class="{ 'progress-kpi-value--gold': progressView.stats.preBoughtSlots > 0 }"
+          >
+            {{ progressView.stats.preBoughtSlots }}
+          </strong>
+          <span class="progress-kpi-sub">
+            <template v-if="progressView.stats.preFoundSlots > 0">
+              发现 {{ progressView.stats.preFoundSlots }} 单 · 已领 {{ progressView.stats.preClaimedSlots }} 单
+            </template>
+            <template v-else>
+              自动清仓释放 25 单上限
+            </template>
+          </span>
+        </div>
+
+        <div
+          class="progress-kpi-card"
+          :class="{ 'progress-kpi-card--jade': progressView.stats.transferredSlots > 0 }"
+        >
+          <span class="progress-kpi-label">
+            <Package :size="11" />
+            <span>本次归集成交</span>
+          </span>
+          <strong
+            class="progress-kpi-value"
+            :class="{ 'progress-kpi-value--jade': progressView.stats.transferredSlots > 0 }"
+          >
+            {{ progressView.stats.transferredSlots }}
+          </strong>
+          <span class="progress-kpi-sub">
+            共请求 {{ progressView.stats.totalRequestedSlots }} 格 · {{ formatExactYuanbao(progressView.stats.transferredUnits) }} 件
+          </span>
+        </div>
+
+        <div class="progress-kpi-card">
+          <span class="progress-kpi-label">
+            <Inbox :size="11" />
+            <span>已领入包单数</span>
+          </span>
+          <strong class="progress-kpi-value progress-kpi-value--jade">
+            {{ liveClaimedSlots }}
+          </strong>
+          <span class="progress-kpi-sub">
+            <template v-if="progressView.stats.preClaimedSlots > 0">
+              前置已领 {{ progressView.stats.preClaimedSlots }} 单 · 商会入包同步中
+            </template>
+            <template v-else>
+              接收账号商会待领自动入包
+            </template>
+          </span>
+        </div>
+
+        <div
+          class="progress-kpi-card"
+          :class="{
+            'progress-kpi-card--err': liveFailedSlots > 0,
+            'progress-kpi-card--amber': liveFailedSlots === 0 && progressView.stats.skippedSlots > 0,
+          }"
+        >
+          <span class="progress-kpi-label">
+            <AlertTriangle :size="11" />
+            <span>跳过 / 失败</span>
+          </span>
+          <strong
+            class="progress-kpi-value"
+            :class="{
+              'progress-kpi-value--err': liveFailedSlots > 0,
+              'progress-kpi-value--amber': liveFailedSlots === 0 && progressView.stats.skippedSlots > 0,
+            }"
+          >
+            {{ progressView.stats.skippedSlots }} / {{ liveFailedSlots }}
+          </strong>
+          <span class="progress-kpi-sub">
+            {{ liveFailedSlots > 0 ? '部分单据异常，完成后可查明细' : '全程 1 铜定向交易保障安全' }}
+          </span>
+        </div>
+      </div>
+
+      <!-- 防误关锁死提示脚栏 -->
+      <div class="progress-lock-footer">
+        <div class="progress-lock-copy">
+          <Lock :size="13" class="progress-lock-icon" />
+          <span>归集执行期间已锁定弹窗防误关，全部步骤结束后将自动核验到账并恢复原托管状态。</span>
+        </div>
+        <span class="progress-lock-badge">
+          <ShieldCheck :size="13" />
+          <span>正在安全执行</span>
+        </span>
       </div>
     </div>
 
@@ -1860,12 +2354,7 @@ function handleClose() {
         </template>
       </section>
 
-      <!-- 执行中状态与异常告警 -->
-      <div v-if="submitting" class="inline-alert inline-alert--running">
-        <Loader2 :size="15" class="icon-spin" />
-        <span>正在安全停战并逐格以 1 铜币定向归集所选物品，请稍候…</span>
-      </div>
-
+      <!-- 异常告警 -->
       <div v-if="errorMessage" class="inline-alert inline-alert--err">
         <AlertTriangle :size="15" />
         <span>{{ errorMessage }}</span>
@@ -1895,7 +2384,7 @@ function handleClose() {
               {{ formatCoins(submission.estimatedCopperCost) }}
             </strong>
           </div>
-          <a-tooltip title="小号将逐格以 1 铜币定向上架九州商会，接收账号即时买下并自动领入背包，全程自动暂停并在完成后恢复挂机（零元宝损耗）">
+          <a-tooltip title="归集前自动购买交易行所有指定给目标账号的 1 铜物品以释放 25 单上架上限；随后小号逐格以 1 铜币定向上架九州商会，接收账号即时买下并自动领入背包，全程自动暂停并在完成后恢复挂机（零元宝损耗）">
             <span class="footer-policy-chip">
               <Info :size="12" />
               <span>1 铜/单 · 零元宝</span>
@@ -3266,7 +3755,967 @@ function handleClose() {
   color: #ffc5cc;
 }
 
-/* 视图二：执行结果明细 */
+/* 视图二：执行中 5 步实时进度工作台 */
+.progress-workbench {
+  gap: 10px;
+}
+
+.progress-hero {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 15px 16px 13px;
+  border-radius: 11px;
+  background:
+    radial-gradient(520px 160px at 0% 0%, rgba(226, 189, 107, 0.16), transparent 68%),
+    radial-gradient(380px 140px at 100% 100%, rgba(108, 203, 95, 0.08), transparent 72%),
+    linear-gradient(155deg, rgba(24, 24, 30, 0.96) 0%, rgba(13, 14, 19, 0.98) 100%);
+  border: 1px solid rgba(226, 189, 107, 0.38);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 246, 222, 0.09),
+    0 12px 32px rgba(0, 0, 0, 0.36);
+}
+
+.progress-hero::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(226, 189, 107, 0.72) 25%,
+    #f6dc99 52%,
+    rgba(226, 189, 107, 0.6) 78%,
+    transparent 100%
+  );
+}
+
+.progress-hero--done {
+  border-color: rgba(108, 203, 95, 0.44);
+}
+
+.progress-hero--done::before {
+  background: linear-gradient(90deg, transparent 0%, #6ccb5f 35%, #a2eb98 65%, transparent 100%);
+}
+
+.progress-hero--error {
+  border-color: rgba(255, 107, 122, 0.48);
+}
+
+.progress-hero--error::before {
+  background: linear-gradient(90deg, transparent 0%, #ff6b7a 40%, #ff9ea8 70%, transparent 100%);
+}
+
+.progress-hero-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.progress-hero-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.progress-orbital {
+  position: relative;
+  width: 42px;
+  height: 42px;
+  border-radius: 11px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  color: var(--gold-bright);
+  background: linear-gradient(145deg, rgba(242, 211, 138, 0.22), rgba(226, 189, 107, 0.08));
+  border: 1px solid rgba(242, 211, 138, 0.48);
+  box-shadow:
+    0 0 20px rgba(226, 189, 107, 0.16),
+    inset 0 1px 0 rgba(255, 246, 222, 0.22);
+}
+
+.progress-orbital--running::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
+  border-radius: 14px;
+  border: 1px solid rgba(242, 211, 138, 0.36);
+  animation: orbital-breathe 2.2s var(--ease-out-expo) infinite;
+}
+
+.progress-orbital--done {
+  color: var(--jade);
+  background: rgba(108, 203, 95, 0.16);
+  border-color: rgba(108, 203, 95, 0.48);
+  box-shadow: 0 0 18px rgba(108, 203, 95, 0.18);
+}
+
+.progress-orbital--error {
+  color: var(--cinnabar-strong);
+  background: rgba(255, 107, 122, 0.16);
+  border-color: rgba(255, 107, 122, 0.5);
+  box-shadow: 0 0 18px rgba(255, 107, 122, 0.2);
+}
+
+.progress-hero-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.progress-step-kicker {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.progress-step-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: #191203;
+  background: linear-gradient(135deg, #f3d58c, #d9ab4d);
+}
+
+.progress-phase-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--gold-bright);
+}
+
+.progress-live-message {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: #faf7ef;
+  line-height: 1.38;
+  letter-spacing: 0.01em;
+  word-break: break-word;
+}
+
+.progress-hero-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.progress-percent-readout {
+  display: flex;
+  align-items: baseline;
+  gap: 2px;
+  line-height: 1;
+}
+
+.progress-percent-num {
+  font-size: 28px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--gold-bright);
+  text-shadow: 0 0 18px rgba(226, 189, 107, 0.28);
+}
+
+.progress-percent-sym {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--gold);
+}
+
+.progress-sub-counter {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.progress-focus-strip {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.focus-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.focus-chip--receiver {
+  color: #f6e7c4;
+  background: rgba(226, 189, 107, 0.13);
+  border: 1px solid rgba(226, 189, 107, 0.32);
+}
+
+.focus-chip--account {
+  color: #c8f2c2;
+  background: rgba(108, 203, 95, 0.12);
+  border: 1px solid rgba(108, 203, 95, 0.32);
+}
+
+.focus-chip--item {
+  color: #fff6dd;
+  font-weight: 600;
+  background: linear-gradient(135deg, rgba(226, 189, 107, 0.24), rgba(255, 180, 84, 0.14));
+  border: 1px solid rgba(242, 211, 138, 0.54);
+  box-shadow: 0 0 12px rgba(226, 189, 107, 0.16);
+}
+
+.focus-chip--muted {
+  color: var(--text-secondary);
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.progress-master-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.progress-master-track {
+  position: relative;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(7, 8, 12, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.65);
+}
+
+.progress-master-fill {
+  position: relative;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #b58d3e 0%, #e4be6c 55%, #f8e2a3 100%);
+  box-shadow: 0 0 14px rgba(226, 189, 107, 0.42);
+  transition: width 0.36s var(--ease-out-expo);
+  overflow: hidden;
+}
+
+.progress-master-fill--active::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    110deg,
+    transparent 20%,
+    rgba(255, 251, 235, 0.52) 48%,
+    transparent 76%
+  );
+  animation: progress-shimmer 1.65s linear infinite;
+}
+
+.progress-master-fill--done {
+  background: linear-gradient(90deg, #4fa945 0%, #6ccb5f 60%, #9de993 100%);
+  box-shadow: 0 0 14px rgba(108, 203, 95, 0.42);
+}
+
+.progress-master-fill--error {
+  background: linear-gradient(90deg, #c74251 0%, #ff6b7a 100%);
+  box-shadow: 0 0 14px rgba(255, 107, 122, 0.4);
+}
+
+.progress-master-ticks {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px;
+}
+
+.progress-tick {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+  transition: color 0.2s ease;
+}
+
+.progress-tick--done {
+  color: var(--jade);
+}
+
+.progress-tick--active {
+  color: var(--gold-bright);
+}
+
+.progress-tick--error {
+  color: var(--cinnabar-strong);
+}
+
+/* 5 步执行流水线列表 */
+.progress-pipeline-section {
+  padding: 11px 13px;
+  gap: 9px;
+}
+
+.pipeline-hint {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.progress-pipeline {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pipeline-step {
+  flex-shrink: 0;
+  display: flex;
+  align-items: stretch;
+  gap: 11px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: rgba(16, 18, 24, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.065);
+  transition:
+    background-color 0.22s var(--ease-out-expo),
+    border-color 0.22s var(--ease-out-expo),
+    box-shadow 0.22s var(--ease-out-expo);
+}
+
+.pipeline-step--done {
+  background: linear-gradient(90deg, rgba(108, 203, 95, 0.08), rgba(16, 18, 24, 0.72) 55%);
+  border-color: rgba(108, 203, 95, 0.24);
+}
+
+.pipeline-step--active {
+  background:
+    radial-gradient(360px 100px at 0% 50%, rgba(226, 189, 107, 0.16), transparent 72%),
+    linear-gradient(135deg, rgba(28, 26, 20, 0.94), rgba(17, 19, 25, 0.92));
+  border-color: rgba(242, 211, 138, 0.56);
+  box-shadow:
+    inset 3px 0 0 var(--gold-bright),
+    0 6px 20px rgba(0, 0, 0, 0.32);
+}
+
+.pipeline-step--error {
+  background: linear-gradient(90deg, rgba(255, 107, 122, 0.12), rgba(17, 18, 24, 0.85) 60%);
+  border-color: rgba(255, 107, 122, 0.45);
+  box-shadow: inset 3px 0 0 var(--cinnabar-strong);
+}
+
+.pipeline-step--pending {
+  opacity: 0.66;
+}
+
+.pipeline-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 24px;
+  flex-shrink: 0;
+  padding-top: 1px;
+}
+
+.pipeline-node {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 10px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.pipeline-node--done {
+  color: #10200d;
+  background: var(--jade);
+  box-shadow: 0 0 10px rgba(108, 203, 95, 0.4);
+}
+
+.pipeline-node--active {
+  color: var(--gold-bright);
+  background: rgba(226, 189, 107, 0.2);
+  border: 1.5px solid var(--gold-bright);
+  box-shadow: 0 0 12px rgba(242, 211, 138, 0.36);
+}
+
+.pipeline-node--error {
+  color: #fff;
+  background: var(--cinnabar-strong);
+  box-shadow: 0 0 10px rgba(255, 107, 122, 0.42);
+}
+
+.pipeline-node--pending {
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.pipeline-connector {
+  width: 2px;
+  flex: 1;
+  min-height: 8px;
+  margin-top: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.pipeline-connector--done {
+  background: linear-gradient(180deg, rgba(108, 203, 95, 0.7), rgba(108, 203, 95, 0.22));
+}
+
+.pipeline-connector--active {
+  background: linear-gradient(180deg, rgba(242, 211, 138, 0.75), rgba(226, 189, 107, 0.16));
+}
+
+.pipeline-content {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+
+.pipeline-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pipeline-title-group {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.pipeline-code {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.pipeline-step--active .pipeline-code {
+  color: var(--gold-bright);
+}
+
+.pipeline-step--done .pipeline-code {
+  color: var(--jade);
+}
+
+.pipeline-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.pipeline-step--active .pipeline-title {
+  color: #fff6de;
+}
+
+.pipeline-state-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.pipeline-state-pill--done {
+  color: #b7f2af;
+  background: rgba(108, 203, 95, 0.16);
+  border: 1px solid rgba(108, 203, 95, 0.36);
+}
+
+.pipeline-state-pill--active {
+  color: #191203;
+  background: linear-gradient(135deg, #f3d58c, #d9ab4d);
+}
+
+.pipeline-state-pill--error {
+  color: #ffd0d5;
+  background: rgba(255, 107, 122, 0.22);
+  border: 1px solid rgba(255, 107, 122, 0.45);
+}
+
+.pipeline-state-pill--pending {
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.pipeline-counter {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.pipeline-counter--done {
+  color: var(--jade);
+  background: rgba(108, 203, 95, 0.1);
+  border: 1px solid rgba(108, 203, 95, 0.25);
+}
+
+.pipeline-counter--active {
+  color: #fff3cf;
+  background: rgba(226, 189, 107, 0.2);
+  border: 1px solid rgba(242, 211, 138, 0.45);
+}
+
+.pipeline-counter--error {
+  color: var(--cinnabar);
+  background: rgba(255, 107, 122, 0.14);
+  border: 1px solid rgba(255, 107, 122, 0.35);
+}
+
+.pipeline-counter--pending {
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.pipeline-detail {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.pipeline-step--active .pipeline-detail {
+  color: #eae4d5;
+}
+
+.pipeline-subbar-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.pipeline-subbar-track {
+  flex: 1;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.pipeline-subbar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #caa14e, #f5da93);
+  transition: width 0.28s var(--ease-out-expo);
+}
+
+.pipeline-subbar-pct {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--gold-bright);
+  min-width: 30px;
+  text-align: right;
+}
+
+/* 底部实时战况 4 格紧凑指标条 */
+.progress-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.progress-kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: rgba(13, 14, 19, 0.84);
+  border: 1px solid var(--border-subtle);
+}
+
+.progress-kpi-card--gold {
+  background: linear-gradient(140deg, rgba(226, 189, 107, 0.14), rgba(14, 15, 20, 0.88));
+  border-color: rgba(226, 189, 107, 0.36);
+}
+
+.progress-kpi-card--jade {
+  background: linear-gradient(140deg, rgba(108, 203, 95, 0.13), rgba(14, 15, 20, 0.88));
+  border-color: rgba(108, 203, 95, 0.36);
+}
+
+.progress-kpi-card--amber {
+  background: linear-gradient(140deg, rgba(255, 180, 84, 0.13), rgba(14, 15, 20, 0.88));
+  border-color: rgba(255, 180, 84, 0.4);
+}
+
+.progress-kpi-card--err {
+  background: linear-gradient(140deg, rgba(255, 107, 122, 0.14), rgba(14, 15, 20, 0.88));
+  border-color: rgba(255, 107, 122, 0.42);
+}
+
+.progress-kpi-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.progress-kpi-value {
+  font-size: 18px;
+  font-weight: 800;
+  line-height: 1.2;
+  color: var(--text-primary);
+}
+
+.progress-kpi-value--gold {
+  color: var(--gold-bright);
+}
+
+.progress-kpi-value--jade {
+  color: var(--jade);
+}
+
+.progress-kpi-value--amber {
+  color: var(--amber);
+}
+
+.progress-kpi-value--err {
+  color: var(--cinnabar-strong);
+}
+
+.progress-kpi-sub {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.progress-lock-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: 9px;
+  background: rgba(226, 189, 107, 0.08);
+  border: 1px solid rgba(226, 189, 107, 0.24);
+}
+
+.progress-lock-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: #e4dac1;
+}
+
+.progress-lock-icon {
+  color: var(--gold-bright);
+  flex-shrink: 0;
+}
+
+.progress-lock-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--gold-bright);
+  background: rgba(226, 189, 107, 0.16);
+  border: 1px solid rgba(242, 211, 138, 0.36);
+  flex-shrink: 0;
+}
+
+/* 视图三：前置交易行 1 铜指定物品清仓记录卡片 */
+.pre-purchase-panel {
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  background:
+    radial-gradient(420px 120px at 0% 0%, rgba(226, 189, 107, 0.14), transparent 72%),
+    rgba(14, 15, 20, 0.86);
+  border: 1px solid rgba(226, 189, 107, 0.36);
+  overflow: hidden;
+}
+
+.pre-purchase-panel--warn {
+  background:
+    radial-gradient(420px 120px at 0% 0%, rgba(255, 180, 84, 0.16), transparent 72%),
+    rgba(16, 15, 19, 0.88);
+  border-color: rgba(255, 180, 84, 0.48);
+}
+
+.pre-purchase-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  flex-wrap: wrap;
+}
+
+.pre-purchase-title-group {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.pre-purchase-seal {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  color: var(--gold-bright);
+  background: linear-gradient(145deg, rgba(242, 211, 138, 0.22), rgba(226, 189, 107, 0.08));
+  border: 1px solid rgba(242, 211, 138, 0.44);
+  flex-shrink: 0;
+}
+
+.pre-purchase-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pre-purchase-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.pre-purchase-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #fff4d6;
+}
+
+.pre-purchase-badge {
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 17px;
+  color: var(--gold-bright);
+  background: rgba(226, 189, 107, 0.16);
+  border: 1px solid rgba(226, 189, 107, 0.34);
+}
+
+.pre-purchase-sub {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.pre-purchase-metrics {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pre-stat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.pre-stat-pill strong {
+  color: var(--text-primary);
+  font-weight: 700;
+}
+
+.pre-stat-pill--jade {
+  color: #b7f2af;
+  background: rgba(108, 203, 95, 0.12);
+  border-color: rgba(108, 203, 95, 0.3);
+}
+
+.pre-stat-pill--jade strong {
+  color: var(--jade);
+}
+
+.pre-stat-pill--gold {
+  color: #f4dc9d;
+  background: rgba(226, 189, 107, 0.12);
+  border-color: rgba(226, 189, 107, 0.3);
+}
+
+.pre-stat-pill--gold strong {
+  color: var(--gold-bright);
+}
+
+.pre-expand-btn {
+  color: var(--gold-bright) !important;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding-inline: 7px !important;
+}
+
+.pre-expand-btn:hover {
+  background: rgba(226, 189, 107, 0.12) !important;
+}
+
+.pre-purchase-body {
+  padding: 9px 12px 11px;
+  border-top: 1px solid rgba(226, 189, 107, 0.16);
+  background: rgba(9, 10, 14, 0.56);
+}
+
+.pre-purchase-items-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.pre-item-card {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(20, 22, 29, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  min-width: 0;
+}
+
+.pre-item-card--ok {
+  border-left: 3px solid var(--jade);
+}
+
+.pre-item-card--failed {
+  border-left: 3px solid var(--cinnabar-strong);
+}
+
+.pre-item-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pre-item-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pre-item-qty {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--gold-bright);
+  flex-shrink: 0;
+}
+
+.pre-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.pre-item-kind {
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: #dfd0ac;
+  background: rgba(226, 189, 107, 0.14);
+  border: 1px solid rgba(226, 189, 107, 0.26);
+  flex-shrink: 0;
+}
+
+.pre-item-seller {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.pre-item-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pre-item-reason {
+  font-size: 10.5px;
+  color: var(--cinnabar);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+@keyframes orbital-breathe {
+  0% {
+    transform: scale(0.96);
+    opacity: 0.78;
+  }
+  70%,
+  100% {
+    transform: scale(1.16);
+    opacity: 0;
+  }
+}
+
+@keyframes progress-shimmer {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+
+/* 视图三：执行结果明细 */
 .result-hero {
   display: flex;
   align-items: center;
@@ -3595,18 +5044,31 @@ function handleClose() {
     display: none;
   }
 
-  .kpi-grid {
+  .kpi-grid,
+  .progress-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .pipeline-hint {
+    display: none;
   }
 }
 
 @media (max-width: 560px) {
-  .kpi-grid {
+  .kpi-grid,
+  .progress-kpi-grid {
     grid-template-columns: 1fr;
   }
 
   .usage-inline-pills {
     flex-wrap: wrap;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .progress-orbital--running::after,
+  .progress-master-fill--active::after {
+    animation: none !important;
   }
 }
 </style>

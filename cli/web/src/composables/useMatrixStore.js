@@ -40,6 +40,8 @@ export function useMatrixStore(options = {}) {
   const accounts = ref([]);
   /** 最近一条物品回收执行进度（WS 推送，供回收弹窗实时刷新） */
   const lastRecycleRecord = ref(null);
+  /** 小号未绑物品一键归集实时进度（WS 推送，供归集弹窗实时步骤视图展示） */
+  const itemTransferProgress = ref(null);
   const loadingAccounts = ref(false);
   const selectedAccountId = ref(null);
   const wsStatus = ref('connecting');
@@ -219,6 +221,8 @@ export function useMatrixStore(options = {}) {
         void refreshItemCatalog({ silent: true });
       } else if (msg.type === 'RECYCLE_PROGRESS' && msg.record) {
         lastRecycleRecord.value = msg.record;
+      } else if (msg.type === 'ITEM_TRANSFER_PROGRESS' && msg.progress) {
+        itemTransferProgress.value = msg.progress;
       }
     },
   });
@@ -427,6 +431,7 @@ export function useMatrixStore(options = {}) {
    * @returns {Promise<object>} 归集汇总与逐号明细
    */
   async function handleTransferItems(payload) {
+    itemTransferProgress.value = null;
     const res = await transferMatrixItems(payload);
     advanceAccountsSeq(res?.seq);
     if (Array.isArray(res?.accounts)) {
@@ -804,6 +809,7 @@ export function useMatrixStore(options = {}) {
     catalogSyncedAt,
     syncingCatalog,
     lastRecycleRecord,
+    itemTransferProgress,
     wsClient,
     controllerProxy,
     onScriptUpdated,
