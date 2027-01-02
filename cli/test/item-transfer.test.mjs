@@ -5,12 +5,17 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { WebSocketServer } from 'ws';
+import WebSocket, { WebSocketServer } from 'ws';
 import { AccountManager } from '../src/account-manager.mjs';
 import { DEFAULT_SCRIPT_PATH } from '../src/runtime-loader.mjs';
 import { ScriptUpdater } from '../src/script-updater.mjs';
+import { parseTagged } from '../src/serializer.mjs';
 import { ControlServer } from '../src/server.mjs';
-import { buildItemTransferPreview, executeItemTransfer } from '../src/item-transfer.mjs';
+import {
+  buildItemTransferPreview,
+  executeItemTransfer,
+  isDirectedOneCopperListing,
+} from '../src/item-transfer.mjs';
 
 const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tl-cli-test-item-transfer-'));
 
@@ -46,9 +51,15 @@ async function waitFor(predicate, timeoutMs = 4000, label = '条件') {
  */
 async function startItemMarketMockServer({
   rolesByUsername,
+  initialListings = [],
+  listPageSize = 24,
+  failList = false,
   omitCreateListingId = false,
   omitEquipFromInventory = false,
   failBuyForAssetIds = new Set(),
+  failBuyForListingIds = new Set(),
+  failRoleSyncForUsernames = new Set(),
+  onBeforeMine = null,
   failClaimKindsForUsernames = new Map(),
   staleArchiveOnceUsernames = new Set(),
   staleOnCreateOnceUsernames = new Set(),
@@ -75,6 +86,20 @@ async function startItemMarketMockServer({
     events: [],
     activeSockets: new Set(),
   };
+
+  for (const rawListing of initialListings) {
+    if (!rawListing) continue;
+    const listingId = rawListing.id != null ? Number(rawListing.id) : ++nextListingId;
+    if (Number.isFinite(listingId) && listingId >= nextListingId) {
+      nextListingId = listingId + 1;
+    }
+    state.listings.set(listingId, {
+      mode: 'SALE',
+      state: 'OPEN',
+      ...structuredClone(rawListing),
+      id: listingId,
+    });
+  }
 
   for (const [username, spec] of Object.entries(rolesByUsername)) {
     state.roles.set(username, {
@@ -194,6 +219,16 @@ async function startItemMarketMockServer({
 
       if (msg.type === 'ROLE_SYNC') {
         state.events.push({ type: 'ROLE_SYNC', username: currentEntry.username });
+        if (failRoleSyncForUsernames.has(currentEntry.username)) {
+          ws.send(
+            JSON.stringify({
+              type: 'ROLE_SYNC_RESPONSE',
+              success: false,
+              message: '模拟读取背包实况异常',
+            }),
+          );
+          return;
+        }
         ws.send(
           JSON.stringify({
             type: 'ROLE_SYNC_RESPONSE',
@@ -305,6 +340,9 @@ async function startItemMarketMockServer({
             );
             return;
           }
+          if (typeof onBeforeMine === 'function') {
+            onBeforeMine({ username: currentEntry.username, payload, state });
+          }
           const roleId = currentEntry.role.id;
           const listings = [...state.listings.values()].filter(
             (l) => Number(l.owner_id) === Number(roleId) && l.state === 'OPEN',
@@ -327,6 +365,68 @@ async function startItemMarketMockServer({
                 offers: [],
                 claims: structuredClone(pagedClaims),
                 claimTotal: claims.length,
+              },
+            }),
+          );
+          return;
+        }
+
+        if (action === 'list') {
+          if (failList) {
+            ws.send(
+              JSON.stringify({
+                type: 'MARKET_RESPONSE',
+                success: false,
+                message: '商会列表接口暂不可用',
+                data: { requestId, action: 'list' },
+              }),
+            );
+            return;
+          }
+          const reqPage = Math.max(1, Math.floor(Number(payload.page) || 1));
+          const pageSize = Math.max(1, Math.floor(Number(listPageSize) || 24));
+          const reqMode = payload.mode ? String(payload.mode) : '';
+          const reqCurrency = Number(payload.currency) || 0;
+          const hasMinPrice = payload.minPrice !== '' && payload.minPrice != null;
+          const hasMaxPrice = payload.maxPrice !== '' && payload.maxPrice != null;
+          const minPriceNum = hasMinPrice ? Number(payload.minPrice) : 0;
+          const maxPriceNum = hasMaxPrice ? Number(payload.maxPrice) : 0;
+          const viewerId = Number(currentEntry.role.id);
+          const viewerNickname = String(currentEntry.role.nickname || '').trim();
+
+          const matched = [...state.listings.values()].filter((listing) => {
+            if (!listing || listing.state !== 'OPEN') return false;
+            if (reqMode && listing.mode && listing.mode !== reqMode) return false;
+            if (reqCurrency > 0 && Number(listing.currency) !== reqCurrency) return false;
+            if (hasMinPrice && Number(listing.price) < minPriceNum) return false;
+            if (hasMaxPrice && Number(listing.price) > maxPriceNum) return false;
+            const targetId = Number(listing.target_id ?? listing.targetId ?? 0);
+            const targetNick = String(
+              listing.target_nickname ?? listing.targetNickname ?? '',
+            ).trim();
+            const isPublic = !(targetId > 0) && !targetNick;
+            const isForViewer =
+              (targetId > 0 && targetId === viewerId) ||
+              (!targetId && targetNick && targetNick === viewerNickname);
+            const isMine = Number(listing.owner_id ?? listing.ownerId ?? 0) === viewerId;
+            return isPublic || isForViewer || isMine;
+          });
+
+          const total = matched.length;
+          const pages = Math.max(1, Math.ceil(total / pageSize));
+          const paged = matched.slice((reqPage - 1) * pageSize, reqPage * pageSize);
+
+          ws.send(
+            JSON.stringify({
+              type: 'MARKET_RESPONSE',
+              success: true,
+              data: {
+                requestId,
+                action: 'list',
+                items: structuredClone(paged),
+                page: reqPage,
+                pages,
+                total,
               },
             }),
           );
@@ -457,7 +557,7 @@ async function startItemMarketMockServer({
           return;
         }
 
-        if (action === 'buy') {
+        if (action === 'buy' || action === 'legacyBuy') {
           if (staleOnBuyOnce && !state._usedStaleBuy) {
             state._usedStaleBuy = true;
             isStaleConnection = true;
@@ -466,41 +566,60 @@ async function startItemMarketMockServer({
                 type: 'MARKET_RESPONSE',
                 success: false,
                 message: '角色存档已更新，请重新登录后重试',
-                data: { requestId, action: 'buy' },
+                data: { requestId, action },
               }),
             );
             return;
           }
-          const listing = state.listings.get(Number(payload.listingId));
+          const rawBuyId = action === 'legacyBuy' ? (payload.legacyId ?? payload.listingId) : payload.listingId;
+          const listing = state.listings.get(Number(rawBuyId));
           if (!listing || listing.state !== 'OPEN') {
             ws.send(
               JSON.stringify({
                 type: 'MARKET_RESPONSE',
                 success: false,
                 message: '挂单不存在或已售出',
-                data: { requestId, action: 'buy' },
+                data: { requestId, action },
               }),
             );
             return;
           }
-          if (failBuyForAssetIds.has(String(listing.sourceAssetId))) {
+          if (
+            failBuyForAssetIds.has(String(listing.sourceAssetId)) ||
+            failBuyForListingIds.has(String(listing.id))
+          ) {
             ws.send(
               JSON.stringify({
                 type: 'MARKET_RESPONSE',
                 success: false,
                 message: '模拟购买单据异常',
-                data: { requestId, action: 'buy' },
+                data: { requestId, action },
               }),
             );
             return;
           }
-          if (Number(listing.target_id) !== Number(currentEntry.role.id)) {
+          const targetId = Number(listing.target_id ?? listing.targetId ?? 0);
+          const targetNick = String(
+            listing.target_nickname ?? listing.targetNickname ?? '',
+          ).trim();
+          if (targetId > 0 && targetId !== Number(currentEntry.role.id)) {
             ws.send(
               JSON.stringify({
                 type: 'MARKET_RESPONSE',
                 success: false,
                 message: '定向挂单目标角色不匹配',
-                data: { requestId, action: 'buy' },
+                data: { requestId, action },
+              }),
+            );
+            return;
+          }
+          if (!(targetId > 0) && targetNick && targetNick !== currentEntry.role.nickname) {
+            ws.send(
+              JSON.stringify({
+                type: 'MARKET_RESPONSE',
+                success: false,
+                message: '定向挂单目标角色不匹配',
+                data: { requestId, action },
               }),
             );
             return;
@@ -512,7 +631,7 @@ async function startItemMarketMockServer({
                   type: 'MARKET_RESPONSE',
                   success: false,
                   message: '铜币余额不足',
-                  data: { requestId, action: 'buy' },
+                  data: { requestId, action },
                 }),
               );
               return;
@@ -525,7 +644,7 @@ async function startItemMarketMockServer({
                   type: 'MARKET_RESPONSE',
                   success: false,
                   message: '元宝余额不足',
-                  data: { requestId, action: 'buy' },
+                  data: { requestId, action },
                 }),
               );
               return;
@@ -536,7 +655,7 @@ async function startItemMarketMockServer({
           listing.state = 'SOLD';
 
           // 卖家进入待领货款
-          state.claimsByRoleId.get(listing.owner_id).push({
+          state.claimsByRoleId.get(listing.owner_id)?.push({
             id: ++nextClaimId,
             reason: `售出给 ${currentEntry.role.nickname}`,
             assets: [],
@@ -544,15 +663,20 @@ async function startItemMarketMockServer({
             recharge: listing.currency === 2 ? listing.price - Math.ceil(listing.price / 100) : 0,
             gift: 0,
           });
-          // 买家进入待领物品
-          state.claimsByRoleId.get(currentEntry.role.id).push({
-            id: ++nextClaimId,
-            reason: '购买商品',
-            assets: structuredClone(listing.assets),
-            gold: 0,
-            recharge: 0,
-            gift: 0,
-          });
+          // 买家进入待领物品（纯珍兽挂单直入珍兽栏，不产生待领记录）
+          const listingAssets = Array.isArray(listing.assets) ? listing.assets : [];
+          const isDirectPetListing =
+            listingAssets.length > 0 && listingAssets.every((a) => a?.kind === 'PET');
+          if (!isDirectPetListing) {
+            state.claimsByRoleId.get(currentEntry.role.id)?.push({
+              id: ++nextClaimId,
+              reason: '购买商品',
+              assets: structuredClone(listingAssets),
+              gold: 0,
+              recharge: 0,
+              gift: 0,
+            });
+          }
 
           ws.send(
             JSON.stringify({
@@ -560,7 +684,7 @@ async function startItemMarketMockServer({
               success: true,
               data: {
                 requestId,
-                action: 'buy',
+                action,
                 roleInfo: buildRoleInfo(currentEntry),
               },
             }),
@@ -1958,6 +2082,16 @@ describe('小号未绑定物品通过商会 1 铜币定向交易一键归集全�
       assert.equal(allSkippedBody.ok, true);
       assert.equal(allSkippedBody.transferredSlots, 0);
       assert.equal(allSkippedBody.skippedSlots, 2);
+      assert.deepEqual(allSkippedBody.prePurchase, {
+        foundSlots: 0,
+        boughtSlots: 0,
+        boughtUnits: 0,
+        claimedSlots: 0,
+        pendingClaimSlots: 0,
+        failedSlots: 0,
+        copperSpent: 0,
+        items: [],
+      });
       assert.equal(allSkippedBody.accountResults[0].items[0].reason, '与接收账号不在同一区服');
       assert.equal(allSkippedBody.accountResults[1].items[0].reason, '账号正在执行合宝石');
       manager.requireSession(altBusy.id).setGemSynthBusy(false);
@@ -2374,7 +2508,13 @@ describe('小号未绑定物品通过商会 1 铜币定向交易一键归集全�
           return;
         }
         if (type !== 'MARKET_COMMAND') return;
-        if (payload.action === 'mine') {
+        if (payload.action === 'list') {
+          reply({
+            type: 'MARKET_RESPONSE',
+            success: true,
+            data: { action: 'list', requestId: payload.requestId, items: [], page: 1, pages: 1, total: 0 },
+          });
+        } else if (payload.action === 'mine') {
           const claims = sess._pendingClaim
             ? [{ id: 'mc1', assets: [{ kind: 'BAG', bag: { itemId: 5007, count: 10 } }] }]
             : [];
@@ -2508,7 +2648,13 @@ describe('小号未绑定物品通过商会 1 铜币定向交易一键归集全�
           return;
         }
         if (type !== 'MARKET_COMMAND') return;
-        if (payload.action === 'mine') {
+        if (payload.action === 'list') {
+          reply({
+            type: 'MARKET_RESPONSE',
+            success: true,
+            data: { action: 'list', requestId: payload.requestId, items: [], page: 1, pages: 1, total: 0 },
+          });
+        } else if (payload.action === 'mine') {
           const claims = sess._v2Claim ? [{ id: 'vc1', assets: [{ kind: 'BAG', bag: { itemId: 5007, count: 5 } }] }] : [];
           reply({ type: 'MARKET_RESPONSE', data: { action: 'mine', requestId: payload.requestId, listings: [], claims, claimTotal: claims.length } });
         } else if (payload.action === 'buy') {
@@ -2626,5 +2772,1391 @@ describe('小号未绑定物品通过商会 1 铜币定向交易一键归集全�
     const skippedEq = v2Exec.accountResults[0].items.find((x) => x.kind === 'EQUIP');
     assert.equal(skippedEq.status, 'skipped');
     assert.equal(skippedEq.reason, '配装方案保留');
+  });
+
+  it('25 单上限破局与跨页扫货归集：自动翻页清空指定给大号的 1 铜在售单并领入背包（绝不误买公开单/他人单/高价单），释放槽位后顺利完成正式归集', async () => {
+    // 1) 先校验 isDirectedOneCopperListing 过滤边界
+    assert.equal(
+      isDirectedOneCopperListing({ id: 1, price: 1, currency: 1, owner_id: 2001 }, 1001, '扫货大号'),
+      false,
+      '无目标买家的公开 1 铜商品绝不误买',
+    );
+    assert.equal(
+      isDirectedOneCopperListing(
+        { id: 2, price: 1, currency: 1, owner_id: 1001, target_id: 1001 },
+        1001,
+        '扫货大号',
+      ),
+      false,
+      '大号自己发布的挂单绝不误买',
+    );
+    assert.equal(
+      isDirectedOneCopperListing(
+        { id: 3, price: 1, currency: 1, owner_id: 2001, target_nickname: '扫货大号' },
+        1001,
+        '扫货大号',
+      ),
+      true,
+      '仅按 target_nickname 定向给大号的 1 铜单应准确识别',
+    );
+
+    // 2) 构造交易行预置挂单：
+    // - alt_full 已挂满 25 单 1 铜指定给大号（ID 51001..51025，每单 2 个棉布碎片）
+    // - alt_other 另挂 6 单 1 铜指定给大号（ID 51026..51031，含按昵称定向、LEGACY 传统单、纯 PET 珍兽直入栏），使总定向单达 31 单 > listPageSize(10) 跨多页
+    // - 混入 5 种干扰单：公开 1 铜单(59001)、指定他人的 1 铜单(59002)、指定大号的 2 铜单(59003)、指定大号的 1 元宝单(59004)、大号自己挂的 1 铜单(59005)
+    const initialListings = [];
+    for (let i = 1; i <= 25; i += 1) {
+      initialListings.push({
+        id: 51000 + i,
+        owner_id: 2701,
+        owner_name: '满单小号',
+        mode: 'SALE',
+        state: 'OPEN',
+        price: 1,
+        currency: 1,
+        target_id: 1701,
+        title: `前置棉布#${i}`,
+        assets: [
+          {
+            kind: 'BAG',
+            bag: {
+              id: 41000 + i,
+              itemId: 5007,
+              count: 2,
+              isBound: false,
+              itemTmpl: { id: 5007, name: '棉布碎片', type: 3 },
+            },
+            display: { itemName: '棉布碎片', itemTmpl: { id: 5007, name: '棉布碎片', type: 3 } },
+          },
+        ],
+      });
+    }
+    // 其他小号的 6 单跨页定向 1 铜（含普通 BAG×3、按昵称定向×1、LEGACY×1、纯 PET 直入栏×1）
+    for (let i = 1; i <= 3; i += 1) {
+      initialListings.push({
+        id: 51025 + i,
+        owner_id: 2702,
+        owner_name: '跨页小号乙',
+        mode: 'SALE',
+        state: 'OPEN',
+        price: 1,
+        currency: 1,
+        target_id: 1701,
+        assets: [
+          {
+            kind: 'BAG',
+            bag: {
+              id: 42000 + i,
+              itemId: 5016,
+              count: 3,
+              isBound: false,
+              itemTmpl: { id: 5016, name: '秘银碎片', type: 3 },
+            },
+            display: { itemName: '秘银碎片', itemTmpl: { id: 5016, name: '秘银碎片', type: 3 } },
+          },
+        ],
+      });
+    }
+    // 第 29 单：仅凭 target_nickname 匹配大号
+    initialListings.push({
+      id: 51029,
+      owner_id: 2702,
+      owner_name: '跨页小号乙',
+      mode: 'SALE',
+      state: 'OPEN',
+      price: 1,
+      currency: 1,
+      target_nickname: '扫货大号',
+      assets: [
+        {
+          kind: 'BAG',
+          bag: {
+            id: 42004,
+            itemId: 5016,
+            count: 4,
+            isBound: false,
+            itemTmpl: { id: 5016, name: '秘银碎片', type: 3 },
+          },
+          display: { itemName: '秘银碎片', itemTmpl: { id: 5016, name: '秘银碎片', type: 3 } },
+        },
+      ],
+    });
+    // 第 30 单：LEGACY 传统挂单（应走 legacyBuy）
+    initialListings.push({
+      id: 51030,
+      source: 'LEGACY',
+      owner_id: 2702,
+      owner_name: '跨页小号乙',
+      mode: 'SALE',
+      state: 'OPEN',
+      price: 1,
+      currency: 1,
+      target_id: 1701,
+      assets: [
+        {
+          kind: 'EQUIP',
+          equip: {
+            id: 42005,
+            tmplId: 35001,
+            isEquipped: false,
+            isBound: false,
+            isLocked: false,
+            equipTmpl: { id: 35001, name: '旧版定向护符', reqLevel: 60 },
+          },
+          display: { equipName: '旧版定向护符', equipTmpl: { id: 35001, name: '旧版定向护符', reqLevel: 60 } },
+        },
+      ],
+    });
+    // 第 31 单：纯珍兽 PET 挂单（直入珍兽栏，不产生 claim，计入 prePurchase.claimedSlots）
+    initialListings.push({
+      id: 51031,
+      owner_id: 2702,
+      owner_name: '跨页小号乙',
+      mode: 'SALE',
+      state: 'OPEN',
+      price: 1,
+      currency: 1,
+      target_id: 1701,
+      assets: [
+        {
+          kind: 'PET',
+          pet: { id: 42006, name: '九黎妖虎' },
+        },
+      ],
+    });
+
+    // 干扰单（全部绝不能被误买）
+    const decoyListings = [
+      {
+        id: 59001,
+        owner_id: 2702,
+        owner_name: '跨页小号乙',
+        mode: 'SALE',
+        state: 'OPEN',
+        price: 1,
+        currency: 1,
+        assets: [{ kind: 'BAG', bag: { id: 49001, itemId: 5007, count: 1, isBound: false }, display: { itemName: '公开1铜棉布' } }],
+      },
+      {
+        id: 59002,
+        owner_id: 2702,
+        owner_name: '跨页小号乙',
+        mode: 'SALE',
+        state: 'OPEN',
+        price: 1,
+        currency: 1,
+        target_id: 9999,
+        assets: [{ kind: 'BAG', bag: { id: 49002, itemId: 5007, count: 1, isBound: false }, display: { itemName: '他人定向1铜' } }],
+      },
+      {
+        id: 59003,
+        owner_id: 2702,
+        owner_name: '跨页小号乙',
+        mode: 'SALE',
+        state: 'OPEN',
+        price: 2,
+        currency: 1,
+        target_id: 1701,
+        assets: [{ kind: 'BAG', bag: { id: 49003, itemId: 5007, count: 1, isBound: false }, display: { itemName: '2铜定向商品' } }],
+      },
+      {
+        id: 59004,
+        owner_id: 2702,
+        owner_name: '跨页小号乙',
+        mode: 'SALE',
+        state: 'OPEN',
+        price: 1,
+        currency: 2,
+        target_id: 1701,
+        assets: [{ kind: 'BAG', bag: { id: 49004, itemId: 5007, count: 1, isBound: false }, display: { itemName: '1元宝定向商品' } }],
+      },
+      {
+        id: 59005,
+        owner_id: 1701,
+        owner_name: '扫货大号',
+        mode: 'SALE',
+        state: 'OPEN',
+        price: 1,
+        currency: 1,
+        target_id: 1701,
+        assets: [{ kind: 'BAG', bag: { id: 49005, itemId: 5007, count: 1, isBound: false }, display: { itemName: '大号自挂1铜' } }],
+      },
+    ];
+    initialListings.push(...decoyListings);
+
+    const gameMock = await startItemMarketMockServer({
+      listPageSize: 10,
+      claimPageSize: 8,
+      initialListings,
+      rolesByUsername: {
+        main_sweep: {
+          id: 1701,
+          nickname: '扫货大号',
+          money: 5000,
+          initialClaims: [
+            {
+              id: 87001,
+              assets: [{ kind: 'BAG', bag: { id: 1, itemId: 9998, count: 1 }, display: { itemName: '原有历史待领' } }],
+            },
+          ],
+        },
+        alt_full: {
+          id: 2701,
+          nickname: '满单小号',
+          bagItems: [
+            { id: 9801, itemId: 5007, count: 15, isBound: false, itemTmpl: { id: 5007, name: '棉布碎片', type: 3 } },
+            { id: 9802, itemId: 4050, count: 3, isBound: false, itemTmpl: { id: 4050, name: '黄晶石(3级)', type: 3, gemLevel: 3 } },
+          ],
+          equipments: [
+            { id: 9803, tmplId: 35002, isEquipped: false, isBound: false, isLocked: false, equipTmpl: { id: 35002, name: '破局战靴', reqLevel: 70 } },
+          ],
+        },
+        alt_other: {
+          id: 2702,
+          nickname: '跨页小号乙',
+          bagItems: [],
+        },
+      },
+    });
+
+    const dataDir = path.join(tempRoot, 'data-prepurchase-25');
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: {
+        reconnectBaseMs: 35,
+        reconnectMaxMs: 100,
+        heartbeatIntervalMs: 0,
+        watchdogIntervalMs: 0,
+      },
+    });
+    const server = new ControlServer({
+      accountManager: manager,
+      webDistDir: path.join(tempRoot, 'missing-dist'),
+      snapshotIntervalMs: 5000,
+      panelTickIntervalMs: 5000,
+    });
+    const { url } = await server.listen({ host: '127.0.0.1', port: 0 });
+
+    try {
+      const createAcc = async (body) => {
+        const res = await fetch(`${url}/api/accounts`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        return (await res.json()).account;
+      };
+      const mainAcc = await createAcc({
+        label: '扫货大号',
+        roleTag: 'main',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'main_sweep',
+        password: 'pw',
+      });
+      const altFullAcc = await createAcc({
+        label: '满单小号',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'alt_full',
+        password: 'pw',
+      });
+
+      manager.requireSession(mainAcc.id).connect();
+      manager.requireSession(altFullAcc.id).connect();
+      await waitFor(
+        () =>
+          manager.requireSession(mainAcc.id).connectionState === 'online' &&
+          manager.requireSession(altFullAcc.id).connectionState === 'online',
+        5000,
+        '25单破局测试账号上线',
+      );
+
+      const res = await fetch(`${url}/api/accounts/transfer-items`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mainAccountId: mainAcc.id,
+          items: [
+            { accountId: altFullAcc.id, kind: 'BAG', id: '9801', itemId: 5007, count: 15, name: '棉布碎片' },
+            { accountId: altFullAcc.id, kind: 'BAG', id: '9802', itemId: 4050, count: 3, name: '黄晶石(3级)' },
+            { accountId: altFullAcc.id, kind: 'EQUIP', id: '9803', itemId: 35002, count: 1, name: '破局战靴' },
+          ],
+        }),
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+
+      // 验证前置扫货明细与统计（25*2 + 3*3 + 4 + 1 + 1 = 65 件）
+      assert.equal(body.ok, true);
+      assert.equal(body.prePurchase.foundSlots, 31);
+      assert.equal(body.prePurchase.boughtSlots, 31);
+      assert.equal(body.prePurchase.boughtUnits, 65);
+      assert.equal(body.prePurchase.claimedSlots, 31, '30 单物品自动 claim + 1 单纯珍兽直入栏 = 31 单');
+      assert.equal(body.prePurchase.pendingClaimSlots, 0);
+      assert.equal(body.prePurchase.failedSlots, 0);
+      assert.equal(body.prePurchase.copperSpent, 31);
+      assert.equal(body.prePurchase.items.length, 31);
+      assert.ok(body.prePurchase.items.every((it) => it.status === 'ok' && it.reason === ''));
+
+      // 验证 LEGACY 挂单走了 legacyBuy
+      const legacyBuyEvents = gameMock.state.events.filter(
+        (e) => e.type === 'MARKET_COMMAND' && e.action === 'legacyBuy',
+      );
+      assert.equal(legacyBuyEvents.length, 1);
+      assert.equal(legacyBuyEvents[0].payload.legacyId, 51030);
+
+      // 验证所有 5 类干扰单 100% 保持 OPEN 绝未被误买
+      for (const decoyId of [59001, 59002, 59003, 59004, 59005]) {
+        assert.equal(
+          gameMock.state.listings.get(decoyId).state,
+          'OPEN',
+          `干扰单 #${decoyId} 绝不应被误买`,
+        );
+      }
+
+      // 验证正式归集统计与前置扫货严格隔离，且释放 25 单槽位后小号背包 3 格物品全部成交并核验到账
+      assert.equal(body.totalRequestedSlots, 3);
+      assert.equal(body.transferredSlots, 3);
+      assert.equal(body.transferredUnits, 19);
+      assert.equal(body.claimedSlots, 3);
+      assert.equal(body.pendingClaimSlots, 0);
+      assert.equal(body.skippedSlots, 0);
+      assert.equal(body.failedSlots, 0);
+      assert.equal(body.copperSpent, 3);
+      assert.equal(body.claimWarning, '');
+
+      // 验证大号背包精确收到前置 50 个 + 正式 15 个 = 65 个棉布碎片、13 个秘银碎片、3 个黄晶石、2 件装备，且历史待领 87001 原封不动
+      const mainRole = gameMock.state.roles.get('main_sweep');
+      const totalCotton = mainRole.bagItems
+        .filter((b) => b.itemId === 5007)
+        .reduce((acc, b) => acc + b.count, 0);
+      const totalMithril = mainRole.bagItems
+        .filter((b) => b.itemId === 5016)
+        .reduce((acc, b) => acc + b.count, 0);
+      const totalGem = mainRole.bagItems
+        .filter((b) => b.itemId === 4050)
+        .reduce((acc, b) => acc + b.count, 0);
+      assert.equal(totalCotton, 65);
+      assert.equal(totalMithril, 13);
+      assert.equal(totalGem, 3);
+      assert.equal(mainRole.equipments.length, 2);
+      assert.equal(mainRole.role.money, 5000 - 31 - 3);
+      const remainingMainClaims = gameMock.state.claimsByRoleId.get(1701) || [];
+      assert.deepEqual(
+        remainingMainClaims.map((c) => c.id),
+        [87001],
+        '原有历史待领 87001 绝不应被误领',
+      );
+    } finally {
+      await server.close();
+      manager.shutdown();
+      await gameMock.close();
+    }
+  });
+
+  it('WebSocket ITEM_TRANSFER_PROGRESS 实时步骤推送：完整依次推送 prepare -> pre_purchase -> transfer -> claim -> verify -> done 且字段契约严格对齐', async () => {
+    const gameMock = await startItemMarketMockServer({
+      initialListings: [
+        {
+          id: 52001,
+          owner_id: 2801,
+          owner_name: '推送小号',
+          mode: 'SALE',
+          state: 'OPEN',
+          price: 1,
+          currency: 1,
+          target_id: 1801,
+          assets: [
+            {
+              kind: 'BAG',
+              bag: {
+                id: 43001,
+                itemId: 5007,
+                count: 5,
+                isBound: false,
+                itemTmpl: { id: 5007, name: '棉布碎片', type: 3 },
+              },
+              display: { itemName: '棉布碎片', itemTmpl: { id: 5007, name: '棉布碎片', type: 3 } },
+            },
+          ],
+        },
+      ],
+      rolesByUsername: {
+        main_ws: { id: 1801, nickname: '推送大号', money: 1000 },
+        alt_ws: {
+          id: 2801,
+          nickname: '推送小号',
+          bagItems: [
+            { id: 9901, itemId: 4050, count: 4, isBound: false, itemTmpl: { id: 4050, name: '红晶石(3级)', type: 3, gemLevel: 3 } },
+            { id: 9902, itemId: 5016, count: 6, isBound: false, itemTmpl: { id: 5016, name: '秘银碎片', type: 3 } },
+          ],
+        },
+      },
+    });
+
+    const dataDir = path.join(tempRoot, 'data-ws-progress');
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: {
+        reconnectBaseMs: 35,
+        reconnectMaxMs: 100,
+        heartbeatIntervalMs: 0,
+        watchdogIntervalMs: 0,
+      },
+    });
+    const server = new ControlServer({
+      accountManager: manager,
+      webDistDir: path.join(tempRoot, 'missing-dist'),
+      snapshotIntervalMs: 5000,
+      panelTickIntervalMs: 5000,
+    });
+    const { url } = await server.listen({ host: '127.0.0.1', port: 0 });
+    const wsUrl = url.replace(/^http/, 'ws') + '/api/ws';
+    const ws = new WebSocket(wsUrl);
+    const progressFrames = [];
+
+    try {
+      await new Promise((resolve, reject) => {
+        ws.once('open', resolve);
+        ws.once('error', reject);
+      });
+      ws.on('message', (raw) => {
+        const msg = parseTagged(typeof raw === 'string' ? raw : raw.toString('utf8'));
+        if (msg?.type === 'ITEM_TRANSFER_PROGRESS') {
+          progressFrames.push(msg.progress);
+        }
+      });
+
+      const createAcc = async (body) => {
+        const res = await fetch(`${url}/api/accounts`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        return (await res.json()).account;
+      };
+      const mainAcc = await createAcc({
+        label: '推送大号备注',
+        roleTag: 'main',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'main_ws',
+        password: 'pw',
+      });
+      const altAcc = await createAcc({
+        label: '推送小号备注',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'alt_ws',
+        password: 'pw',
+      });
+
+      manager.requireSession(mainAcc.id).connect();
+      manager.requireSession(altAcc.id).connect();
+      await waitFor(
+        () =>
+          manager.requireSession(mainAcc.id).connectionState === 'online' &&
+          manager.requireSession(altAcc.id).connectionState === 'online',
+        5000,
+        'WS 推送测试账号上线',
+      );
+
+      const res = await fetch(`${url}/api/accounts/transfer-items`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mainAccountId: mainAcc.id,
+          items: [
+            { accountId: altAcc.id, kind: 'BAG', id: '9901', itemId: 4050, count: 4, name: '红晶石(3级)' },
+            { accountId: altAcc.id, kind: 'BAG', id: '9902', itemId: 5016, count: 6, name: '秘银碎片' },
+          ],
+        }),
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.ok, true);
+      assert.equal(body.prePurchase.boughtSlots, 1);
+      assert.equal(body.transferredSlots, 2);
+      assert.equal(body.claimedSlots, 2);
+
+      await waitFor(
+        () => progressFrames.some((p) => p.phase === 'done' && p.status === 'done'),
+        3000,
+        '收到 ITEM_TRANSFER_PROGRESS done 帧',
+      );
+
+      // 验证阶段严格按 prepare -> pre_purchase -> transfer -> claim -> verify -> done 演进
+      const distinctPhases = [];
+      for (const frame of progressFrames) {
+        if (distinctPhases[distinctPhases.length - 1] !== frame.phase) {
+          distinctPhases.push(frame.phase);
+        }
+      }
+      assert.deepEqual(distinctPhases, [
+        'prepare',
+        'pre_purchase',
+        'transfer',
+        'claim',
+        'verify',
+        'done',
+      ]);
+
+      const expectedStepIndexByPhase = {
+        prepare: 0,
+        pre_purchase: 1,
+        transfer: 2,
+        claim: 3,
+        verify: 4,
+        done: 4,
+      };
+      const transferId = progressFrames[0].transferId;
+      assert.ok(typeof transferId === 'string' && transferId.length > 0);
+
+      for (const frame of progressFrames) {
+        assert.equal(frame.transferId, transferId);
+        assert.equal(frame.mainAccountId, mainAcc.id);
+        assert.equal(frame.mainLabel, '推送大号备注');
+        assert.equal(frame.stepIndex, expectedStepIndexByPhase[frame.phase]);
+        assert.ok(['running', 'done', 'error'].includes(frame.status));
+        assert.equal(typeof frame.message, 'string');
+        assert.ok(Number.isInteger(frame.current) && frame.current >= 0);
+        assert.ok(Number.isInteger(frame.total) && frame.total >= 0);
+        assert.ok(typeof frame.updatedAt === 'number' && frame.updatedAt > 0);
+
+        // 严格校验 stats 18 个契约字段完整存在且类型正确
+        const s = frame.stats;
+        for (const numKey of [
+          'preFoundSlots',
+          'preBoughtSlots',
+          'preBoughtUnits',
+          'preClaimedSlots',
+          'prePendingClaimSlots',
+          'preFailedSlots',
+          'totalRequestedSlots',
+          'processedSlots',
+          'transferredSlots',
+          'transferredUnits',
+          'skippedSlots',
+          'failedSlots',
+          'claimedAckSlots',
+          'claimedSlots',
+          'currentAccountIndex',
+          'totalAccounts',
+        ]) {
+          assert.equal(typeof s[numKey], 'number', `stats.${numKey} 应为数字`);
+        }
+        assert.equal(typeof s.currentAccountLabel, 'string');
+        assert.equal(typeof s.currentItemName, 'string');
+      }
+
+      // 验证 pre_purchase 阶段进度 current 与完成比例单调不倒退
+      const preFrames = progressFrames.filter((f) => f.phase === 'pre_purchase');
+      let prevPreCurrent = 0;
+      let prevPreRatio = 0;
+      for (const f of preFrames) {
+        assert.ok(f.current >= prevPreCurrent, 'pre_purchase current 应单调不倒退');
+        prevPreCurrent = f.current;
+        if (f.total > 0) {
+          const ratio = f.current / f.total;
+          assert.ok(ratio + 1e-9 >= prevPreRatio, 'pre_purchase 进度百分比应单调不倒退');
+          prevPreRatio = ratio;
+        }
+      }
+
+      // 验证最终 done 帧统计与 HTTP 响应严格一致
+      const doneFrame = progressFrames[progressFrames.length - 1];
+      assert.equal(doneFrame.phase, 'done');
+      assert.equal(doneFrame.stepIndex, 4);
+      assert.equal(doneFrame.status, 'done');
+      assert.equal(doneFrame.current, 2);
+      assert.equal(doneFrame.total, 2);
+      assert.equal(doneFrame.stats.preFoundSlots, 1);
+      assert.equal(doneFrame.stats.preBoughtSlots, 1);
+      assert.equal(doneFrame.stats.preBoughtUnits, 5);
+      assert.equal(doneFrame.stats.preClaimedSlots, 1);
+      assert.equal(doneFrame.stats.prePendingClaimSlots, 0);
+      assert.equal(doneFrame.stats.preFailedSlots, 0);
+      assert.equal(doneFrame.stats.totalRequestedSlots, 2);
+      assert.equal(doneFrame.stats.processedSlots, 2);
+      assert.equal(doneFrame.stats.transferredSlots, 2);
+      assert.equal(doneFrame.stats.transferredUnits, 10);
+      assert.equal(doneFrame.stats.claimedAckSlots, 2);
+      assert.equal(doneFrame.stats.claimedSlots, 2);
+      assert.equal(doneFrame.stats.totalAccounts, 1);
+      assert.equal(doneFrame.stats.currentAccountIndex, 1);
+      assert.equal(doneFrame.stats.currentAccountLabel, '推送小号备注');
+    } finally {
+      ws.terminate();
+      await server.close();
+      manager.shutdown();
+      await gameMock.close();
+    }
+  });
+
+  it('前置降级与异常隔离：list 失败安全降级并在小号 mine 兜底补买且零串账，前置装备满格待领不阻塞正式归集', async () => {
+    const gameMock = await startItemMarketMockServer({
+      failList: true,
+      failClaimKindsForUsernames: new Map([['main_fallback', new Set(['EQUIP'])]]),
+      initialListings: [
+        // 漏网之鱼 1：小号在售 1 铜材料，因 list 失败在阶段 2 兜底补买并当场领入背包（与正式归集同 itemId=5007，验证基线刷新防串账）
+        {
+          id: 53001,
+          owner_id: 2901,
+          owner_name: '兜底小号',
+          mode: 'SALE',
+          state: 'OPEN',
+          price: 1,
+          currency: 1,
+          target_id: 1901,
+          assets: [
+            {
+              kind: 'BAG',
+              bag: { id: 44001, itemId: 5007, count: 4, isBound: false, itemTmpl: { id: 5007, name: '棉布碎片', type: 3 } },
+              display: { itemName: '棉布碎片', itemTmpl: { id: 5007, name: '棉布碎片', type: 3 } },
+            },
+          ],
+        },
+        // 漏网之鱼 2：小号在售 1 铜装备，因大号装备栏已满领取失败，暂留待领且不干扰后续正式归集
+        {
+          id: 53002,
+          owner_id: 2901,
+          owner_name: '兜底小号',
+          mode: 'SALE',
+          state: 'OPEN',
+          price: 1,
+          currency: 1,
+          target_id: 1901,
+          assets: [
+            {
+              kind: 'EQUIP',
+              equip: { id: 44002, tmplId: 36001, isEquipped: false, isBound: false, isLocked: false, equipTmpl: { id: 36001, name: '满格前置甲', reqLevel: 70 } },
+              display: { equipName: '满格前置甲', equipTmpl: { id: 36001, name: '满格前置甲', reqLevel: 70 } },
+            },
+          ],
+        },
+      ],
+      rolesByUsername: {
+        main_fallback: { id: 1901, nickname: '兜底大号', money: 100 },
+        alt_fallback: {
+          id: 2901,
+          nickname: '兜底小号',
+          bagItems: [
+            { id: 9951, itemId: 5007, count: 6, isBound: false, itemTmpl: { id: 5007, name: '棉布碎片', type: 3 } },
+          ],
+        },
+      },
+    });
+
+    const dataDir = path.join(tempRoot, 'data-fallback-straggler');
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: {
+        reconnectBaseMs: 35,
+        reconnectMaxMs: 100,
+        heartbeatIntervalMs: 0,
+        watchdogIntervalMs: 0,
+      },
+    });
+    const server = new ControlServer({
+      accountManager: manager,
+      webDistDir: path.join(tempRoot, 'missing-dist'),
+      snapshotIntervalMs: 5000,
+      panelTickIntervalMs: 5000,
+    });
+    const { url } = await server.listen({ host: '127.0.0.1', port: 0 });
+
+    try {
+      const createAcc = async (body) => {
+        const res = await fetch(`${url}/api/accounts`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        return (await res.json()).account;
+      };
+      const mainAcc = await createAcc({
+        label: '兜底大号',
+        roleTag: 'main',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'main_fallback',
+        password: 'pw',
+      });
+      const altAcc = await createAcc({
+        label: '兜底小号',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'alt_fallback',
+        password: 'pw',
+      });
+
+      manager.requireSession(mainAcc.id).connect();
+      manager.requireSession(altAcc.id).connect();
+      await waitFor(
+        () =>
+          manager.requireSession(mainAcc.id).connectionState === 'online' &&
+          manager.requireSession(altAcc.id).connectionState === 'online',
+        5000,
+        '兜底测试账号上线',
+      );
+
+      const res = await fetch(`${url}/api/accounts/transfer-items`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mainAccountId: mainAcc.id,
+          items: [
+            { accountId: altAcc.id, kind: 'BAG', id: '9951', itemId: 5007, count: 6, name: '棉布碎片' },
+          ],
+        }),
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.ok, true);
+      assert.equal(body.prePurchase.foundSlots, 2);
+      assert.equal(body.prePurchase.boughtSlots, 2);
+      assert.equal(body.prePurchase.boughtUnits, 5);
+      assert.equal(body.prePurchase.claimedSlots, 1);
+      assert.equal(body.prePurchase.pendingClaimSlots, 1);
+      assert.equal(body.prePurchase.copperSpent, 2);
+
+      // 正式归集完全隔离：1 格棉布碎片×6 成交且精确核验到账，总背包棉布碎片为 4 + 6 = 10
+      assert.equal(body.transferredSlots, 1);
+      assert.equal(body.transferredUnits, 6);
+      assert.equal(body.claimedSlots, 1);
+      assert.equal(body.pendingClaimSlots, 0);
+      assert.equal(body.copperSpent, 1);
+      assert.ok(body.claimWarning.includes('前置'), '前置未领出待领应给出清晰提示');
+
+      const mainRole = gameMock.state.roles.get('main_fallback');
+      const totalCotton = mainRole.bagItems
+        .filter((b) => b.itemId === 5007)
+        .reduce((acc, b) => acc + b.count, 0);
+      assert.equal(totalCotton, 10);
+      assert.equal((gameMock.state.claimsByRoleId.get(1901) || []).length, 1, '仅剩 1 条满格装备待领');
+    } finally {
+      await server.close();
+      manager.shutdown();
+      await gameMock.close();
+    }
+  });
+
+  it('回归测试 1：多小号兜底补买隔离（阶段 1 list 失败前移兜底 + 阶段 2 动态新增漏网单均绝不误领前序小号正式待领或串账）', async () => {
+    // 子场景 A：list 失败，阶段 1 前移扫描 2 个小号 mine 统一清理并领取后再拍基线
+    // 子场景 B：list 正常为空，alt1 先完成正式归集进入大号待领后，alt2 在阶段 2 查询 mine 瞬间动态挂出 1 条同模板 1 铜定向漏网单；
+    //          验证阶段 2 仅领取该漏网单并增量修正 mainHoldingsBefore，绝不误领 alt1 正式单，两个小号正式归集全部准确核验到账！
+    let injectedStage2Straggler = false;
+    const gameMock = await startItemMarketMockServer({
+      onBeforeMine: ({ username, state }) => {
+        if (username === 'alt_iso_2' && !injectedStage2Straggler) {
+          injectedStage2Straggler = true;
+          state.listings.set(54099, {
+            id: 54099,
+            owner_id: 2912,
+            owner_name: '隔离小号2',
+            mode: 'SALE',
+            state: 'OPEN',
+            price: 1,
+            currency: 1,
+            target_id: 1910,
+            assets: [
+              {
+                kind: 'BAG',
+                bag: {
+                  id: 44099,
+                  itemId: 5007,
+                  count: 7,
+                  isBound: false,
+                  itemTmpl: { id: 5007, name: '棉布碎片', type: 3 },
+                },
+                display: { itemName: '棉布碎片', itemTmpl: { id: 5007, name: '棉布碎片', type: 3 } },
+              },
+            ],
+          });
+        }
+      },
+      rolesByUsername: {
+        main_iso: { id: 1910, nickname: '隔离大号', money: 1000 },
+        alt_iso_1: {
+          id: 2911,
+          nickname: '隔离小号1',
+          bagItems: [
+            // 与 alt2 动态漏网单相同模板 itemId=5007，专门验证 alt1 正式待领不被误领且不被固化进基线
+            { id: 9961, itemId: 5007, count: 10, isBound: false, itemTmpl: { id: 5007, name: '棉布碎片', type: 3 } },
+          ],
+        },
+        alt_iso_2: {
+          id: 2912,
+          nickname: '隔离小号2',
+          bagItems: [
+            { id: 9962, itemId: 5007, count: 8, isBound: false, itemTmpl: { id: 5007, name: '棉布碎片', type: 3 } },
+            { id: 9963, itemId: 5016, count: 5, isBound: false, itemTmpl: { id: 5016, name: '秘银碎片', type: 3 } },
+          ],
+        },
+      },
+    });
+
+    const dataDir = path.join(tempRoot, 'data-multi-alt-straggler');
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: {
+        reconnectBaseMs: 35,
+        reconnectMaxMs: 100,
+        heartbeatIntervalMs: 0,
+        watchdogIntervalMs: 0,
+      },
+    });
+    const server = new ControlServer({
+      accountManager: manager,
+      webDistDir: path.join(tempRoot, 'missing-dist'),
+      snapshotIntervalMs: 5000,
+      panelTickIntervalMs: 5000,
+    });
+    const { url } = await server.listen({ host: '127.0.0.1', port: 0 });
+
+    try {
+      const createAcc = async (body) => {
+        const res = await fetch(`${url}/api/accounts`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        return (await res.json()).account;
+      };
+      const mainAcc = await createAcc({
+        label: '隔离大号',
+        roleTag: 'main',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'main_iso',
+        password: 'pw',
+      });
+      const alt1 = await createAcc({
+        label: '隔离小号1',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'alt_iso_1',
+        password: 'pw',
+      });
+      const alt2 = await createAcc({
+        label: '隔离小号2',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'alt_iso_2',
+        password: 'pw',
+      });
+
+      for (const acc of [mainAcc, alt1, alt2]) {
+        manager.requireSession(acc.id).connect();
+      }
+      await waitFor(
+        () =>
+          [mainAcc, alt1, alt2].every(
+            (acc) => manager.requireSession(acc.id).connectionState === 'online',
+          ),
+        5000,
+        '多小号隔离测试账号上线',
+      );
+
+      const res = await fetch(`${url}/api/accounts/transfer-items`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mainAccountId: mainAcc.id,
+          items: [
+            { accountId: alt1.id, kind: 'BAG', id: '9961', itemId: 5007, count: 10, name: '棉布碎片' },
+            { accountId: alt2.id, kind: 'BAG', id: '9962', itemId: 5007, count: 8, name: '棉布碎片' },
+            { accountId: alt2.id, kind: 'BAG', id: '9963', itemId: 5016, count: 5, name: '秘银碎片' },
+          ],
+        }),
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+
+      assert.equal(injectedStage2Straggler, true);
+      assert.equal(body.ok, true);
+      assert.equal(body.prePurchase.foundSlots, 1);
+      assert.equal(body.prePurchase.boughtSlots, 1);
+      assert.equal(body.prePurchase.boughtUnits, 7);
+      assert.equal(body.prePurchase.claimedSlots, 1);
+      assert.equal(body.prePurchase.pendingClaimSlots, 0);
+      assert.equal(body.prePurchase.copperSpent, 1);
+
+      // 两个小号的 3 格正式归集物品全部精准核验到账，零串账、零误报
+      assert.equal(body.transferredSlots, 3);
+      assert.equal(body.transferredUnits, 23);
+      assert.equal(body.claimedSlots, 3);
+      assert.equal(body.pendingClaimSlots, 0);
+      assert.equal(body.copperSpent, 3);
+      assert.equal(body.claimWarning, '');
+
+      const mainRole = gameMock.state.roles.get('main_iso');
+      const totalCotton = mainRole.bagItems
+        .filter((b) => b.itemId === 5007)
+        .reduce((acc, b) => acc + b.count, 0);
+      const totalMithril = mainRole.bagItems
+        .filter((b) => b.itemId === 5016)
+        .reduce((acc, b) => acc + b.count, 0);
+      assert.equal(totalCotton, 7 + 10 + 8);
+      assert.equal(totalMithril, 5);
+      assert.equal((gameMock.state.claimsByRoleId.get(1910) || []).length, 0);
+    } finally {
+      await server.close();
+      manager.shutdown();
+      await gameMock.close();
+    }
+  });
+
+  it('回归测试 2：前置扫货铜币耗尽停止发包（剩余前置单与正式归集直接标铜币不足，不发无效 buy/create 请求）', async () => {
+    const initialListings = [1, 2, 3, 4].map((i) => ({
+      id: 55000 + i,
+      owner_id: 2921,
+      owner_name: '耗尽小号',
+      mode: 'SALE',
+      state: 'OPEN',
+      price: 1,
+      currency: 1,
+      target_id: 1920,
+      assets: [
+        {
+          kind: 'BAG',
+          bag: { id: 45000 + i, itemId: 5007, count: 2, isBound: false, itemTmpl: { id: 5007, name: '棉布碎片', type: 3 } },
+          display: { itemName: '棉布碎片', itemTmpl: { id: 5007, name: '棉布碎片', type: 3 } },
+        },
+      ],
+    }));
+    const gameMock = await startItemMarketMockServer({
+      initialListings,
+      rolesByUsername: {
+        main_poor: { id: 1920, nickname: '两铜大号', money: 2 },
+        alt_poor: {
+          id: 2921,
+          nickname: '耗尽小号',
+          bagItems: [
+            { id: 9971, itemId: 5016, count: 5, isBound: false, itemTmpl: { id: 5016, name: '秘银碎片', type: 3 } },
+          ],
+        },
+      },
+    });
+
+    const dataDir = path.join(tempRoot, 'data-copper-exhaust');
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: {
+        reconnectBaseMs: 35,
+        reconnectMaxMs: 100,
+        heartbeatIntervalMs: 0,
+        watchdogIntervalMs: 0,
+      },
+    });
+    const server = new ControlServer({
+      accountManager: manager,
+      webDistDir: path.join(tempRoot, 'missing-dist'),
+      snapshotIntervalMs: 5000,
+      panelTickIntervalMs: 5000,
+    });
+    const { url } = await server.listen({ host: '127.0.0.1', port: 0 });
+
+    try {
+      const createAcc = async (body) => {
+        const res = await fetch(`${url}/api/accounts`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        return (await res.json()).account;
+      };
+      const mainAcc = await createAcc({
+        label: '两铜大号',
+        roleTag: 'main',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'main_poor',
+        password: 'pw',
+      });
+      const altAcc = await createAcc({
+        label: '耗尽小号',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'alt_poor',
+        password: 'pw',
+      });
+
+      manager.requireSession(mainAcc.id).connect();
+      manager.requireSession(altAcc.id).connect();
+      await waitFor(
+        () =>
+          manager.requireSession(mainAcc.id).connectionState === 'online' &&
+          manager.requireSession(altAcc.id).connectionState === 'online',
+        5000,
+        '铜币耗尽测试账号上线',
+      );
+
+      const res = await fetch(`${url}/api/accounts/transfer-items`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mainAccountId: mainAcc.id,
+          items: [
+            { accountId: altAcc.id, kind: 'BAG', id: '9971', itemId: 5016, count: 5, name: '秘银碎片' },
+          ],
+        }),
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+
+      assert.equal(body.ok, true);
+      assert.equal(body.prePurchase.foundSlots, 4);
+      assert.equal(body.prePurchase.boughtSlots, 2);
+      assert.equal(body.prePurchase.boughtUnits, 4);
+      assert.equal(body.prePurchase.claimedSlots, 2);
+      assert.equal(body.prePurchase.failedSlots, 2);
+      assert.equal(body.prePurchase.copperSpent, 2);
+      assert.equal(body.prePurchase.items[2].status, 'failed');
+      assert.equal(body.prePurchase.items[2].reason, '接收账号铜币不足 1 铜');
+      assert.equal(body.prePurchase.items[3].status, 'failed');
+      assert.equal(body.prePurchase.items[3].reason, '接收账号铜币不足 1 铜');
+
+      assert.equal(body.transferredSlots, 0);
+      assert.equal(body.failedSlots, 1);
+      assert.equal(body.accountResults[0].items[0].status, 'failed');
+      assert.equal(body.accountResults[0].items[0].reason, '接收账号铜币不足 1 铜');
+
+      // 关键断言：服务端严格只收到 2 次 buy 与 0 次 create，绝不多发无效请求
+      const buyEvents = gameMock.state.events.filter(
+        (e) => e.type === 'MARKET_COMMAND' && e.action === 'buy',
+      );
+      const createEvents = gameMock.state.events.filter(
+        (e) => e.type === 'MARKET_COMMAND' && e.action === 'create',
+      );
+      assert.equal(buyEvents.length, 2, '铜币耗尽后绝不再发第 3、4 单 buy 请求');
+      assert.equal(createEvents.length, 0, '铜币耗尽后绝不再发正式归集 create 请求');
+    } finally {
+      await server.close();
+      manager.shutdown();
+      await gameMock.close();
+    }
+  });
+
+  it('回归测试 3：前置单条购买失败异常隔离（第 1 单购买失败不中断第 2、3 单购入入包及正式归集）', async () => {
+    const initialListings = [1, 2, 3].map((i) => ({
+      id: 56000 + i,
+      owner_id: 2931,
+      owner_name: '隔离买单小号',
+      mode: 'SALE',
+      state: 'OPEN',
+      price: 1,
+      currency: 1,
+      target_id: 1930,
+      assets: [
+        {
+          kind: 'BAG',
+          bag: { id: 46000 + i, itemId: 5007, count: 3, isBound: false, itemTmpl: { id: 5007, name: '棉布碎片', type: 3 } },
+          display: { itemName: '棉布碎片', itemTmpl: { id: 5007, name: '棉布碎片', type: 3 } },
+        },
+      ],
+    }));
+    const gameMock = await startItemMarketMockServer({
+      initialListings,
+      failBuyForListingIds: new Set(['56001']),
+      rolesByUsername: {
+        main_pre_err: { id: 1930, nickname: '前置隔离大号', money: 1000 },
+        alt_pre_err: {
+          id: 2931,
+          nickname: '隔离买单小号',
+          bagItems: [
+            { id: 9981, itemId: 5016, count: 4, isBound: false, itemTmpl: { id: 5016, name: '秘银碎片', type: 3 } },
+          ],
+        },
+      },
+    });
+
+    const dataDir = path.join(tempRoot, 'data-pre-buy-err');
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: {
+        reconnectBaseMs: 35,
+        reconnectMaxMs: 100,
+        heartbeatIntervalMs: 0,
+        watchdogIntervalMs: 0,
+      },
+    });
+    const server = new ControlServer({
+      accountManager: manager,
+      webDistDir: path.join(tempRoot, 'missing-dist'),
+      snapshotIntervalMs: 5000,
+      panelTickIntervalMs: 5000,
+    });
+    const { url } = await server.listen({ host: '127.0.0.1', port: 0 });
+
+    try {
+      const createAcc = async (body) => {
+        const res = await fetch(`${url}/api/accounts`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        return (await res.json()).account;
+      };
+      const mainAcc = await createAcc({
+        label: '前置隔离大号',
+        roleTag: 'main',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'main_pre_err',
+        password: 'pw',
+      });
+      const altAcc = await createAcc({
+        label: '隔离买单小号',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'alt_pre_err',
+        password: 'pw',
+      });
+
+      manager.requireSession(mainAcc.id).connect();
+      manager.requireSession(altAcc.id).connect();
+      await waitFor(
+        () =>
+          manager.requireSession(mainAcc.id).connectionState === 'online' &&
+          manager.requireSession(altAcc.id).connectionState === 'online',
+        5000,
+        '前置买单失败隔离测试账号上线',
+      );
+
+      const res = await fetch(`${url}/api/accounts/transfer-items`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mainAccountId: mainAcc.id,
+          items: [
+            { accountId: altAcc.id, kind: 'BAG', id: '9981', itemId: 5016, count: 4, name: '秘银碎片' },
+          ],
+        }),
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+
+      assert.equal(body.ok, true);
+      assert.equal(body.prePurchase.foundSlots, 3);
+      assert.equal(body.prePurchase.boughtSlots, 2);
+      assert.equal(body.prePurchase.boughtUnits, 6);
+      assert.equal(body.prePurchase.claimedSlots, 2);
+      assert.equal(body.prePurchase.pendingClaimSlots, 0);
+      assert.equal(body.prePurchase.failedSlots, 1);
+      assert.equal(body.prePurchase.items[0].status, 'failed');
+      assert.ok(body.prePurchase.items[0].reason.includes('模拟购买单据异常'));
+      assert.equal(body.prePurchase.items[1].status, 'ok');
+      assert.equal(body.prePurchase.items[2].status, 'ok');
+
+      assert.equal(body.transferredSlots, 1);
+      assert.equal(body.claimedSlots, 1);
+      assert.equal(body.pendingClaimSlots, 0);
+    } finally {
+      await server.close();
+      manager.shutdown();
+      await gameMock.close();
+    }
+  });
+
+  it('回归测试 4：归集中途 ROLE_SYNC 失败抛 502 时 WS 推送 status=error 终态帧且 ControlServer 清理阶段缓存', async () => {
+    const gameMock = await startItemMarketMockServer({
+      failRoleSyncForUsernames: new Set(['main_ws_err']),
+      rolesByUsername: {
+        main_ws_err: { id: 1940, nickname: '报错大号', money: 1000 },
+        alt_ws_err: {
+          id: 2941,
+          nickname: '报错小号',
+          bagItems: [
+            { id: 9991, itemId: 5007, count: 3, isBound: false, itemTmpl: { id: 5007, name: '棉布碎片', type: 3 } },
+          ],
+        },
+      },
+    });
+
+    const dataDir = path.join(tempRoot, 'data-ws-error');
+    const manager = new AccountManager({
+      dataDir,
+      clientOptions: {
+        reconnectBaseMs: 35,
+        reconnectMaxMs: 100,
+        heartbeatIntervalMs: 0,
+        watchdogIntervalMs: 0,
+      },
+    });
+    const server = new ControlServer({
+      accountManager: manager,
+      webDistDir: path.join(tempRoot, 'missing-dist'),
+      snapshotIntervalMs: 5000,
+      panelTickIntervalMs: 5000,
+    });
+    const { url } = await server.listen({ host: '127.0.0.1', port: 0 });
+    const ws = new WebSocket(url.replace(/^http/, 'ws') + '/api/ws');
+    const progressFrames = [];
+
+    try {
+      await new Promise((resolve, reject) => {
+        ws.once('open', resolve);
+        ws.once('error', reject);
+      });
+      ws.on('message', (raw) => {
+        const msg = parseTagged(typeof raw === 'string' ? raw : raw.toString('utf8'));
+        if (msg?.type === 'ITEM_TRANSFER_PROGRESS') {
+          progressFrames.push(msg.progress);
+        }
+      });
+
+      const createAcc = async (body) => {
+        const res = await fetch(`${url}/api/accounts`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        return (await res.json()).account;
+      };
+      const mainAcc = await createAcc({
+        label: '报错大号',
+        roleTag: 'main',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'main_ws_err',
+        password: 'pw',
+      });
+      const altAcc = await createAcc({
+        label: '报错小号',
+        roleTag: 'alt',
+        serverUrl: gameMock.serverUrl,
+        authType: 'password',
+        username: 'alt_ws_err',
+        password: 'pw',
+      });
+
+      manager.requireSession(mainAcc.id).connect();
+      manager.requireSession(altAcc.id).connect();
+      await waitFor(
+        () =>
+          manager.requireSession(mainAcc.id).connectionState === 'online' &&
+          manager.requireSession(altAcc.id).connectionState === 'online',
+        5000,
+        'WS 错误测试账号上线',
+      );
+
+      const res = await fetch(`${url}/api/accounts/transfer-items`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mainAccountId: mainAcc.id,
+          items: [
+            { accountId: altAcc.id, kind: 'BAG', id: '9991', itemId: 5007, count: 3, name: '棉布碎片' },
+          ],
+        }),
+      });
+      assert.equal(res.status, 502);
+
+      await waitFor(
+        () => progressFrames.some((p) => p.status === 'error'),
+        3000,
+        '收到 ITEM_TRANSFER_PROGRESS error 终态帧',
+      );
+      const errFrame = progressFrames[progressFrames.length - 1];
+      assert.equal(errFrame.status, 'error');
+      assert.ok(errFrame.message.includes('读取接收账号背包实况失败'));
+      assert.equal(
+        server._lastItemTransferProgressPhase.size,
+        0,
+        '终态帧发送后 ControlServer 应清理 _lastItemTransferProgressPhase 映射',
+      );
+    } finally {
+      ws.terminate();
+      await server.close();
+      manager.shutdown();
+      await gameMock.close();
+    }
+  });
+
+  it('回归测试 5：isDirectedOneCopperListing 全量负向与优先 target_id 边界校验', () => {
+    const mainRoleId = 1001;
+    const mainNickname = '乔峰';
+
+    assert.equal(
+      isDirectedOneCopperListing(
+        { id: 101, mode: 'BARTER', state: 'OPEN', owner_id: 2001, price: 1, currency: 1, target_id: mainRoleId },
+        mainRoleId,
+        mainNickname,
+      ),
+      false,
+      '非 SALE 模式（BARTER）返回 false',
+    );
+    assert.equal(
+      isDirectedOneCopperListing(
+        { id: 102, mode: 'SALE', state: 'SOLD', owner_id: 2001, price: 1, currency: 1, target_id: mainRoleId },
+        mainRoleId,
+        mainNickname,
+      ),
+      false,
+      '非 OPEN 状态（SOLD）返回 false',
+    );
+    assert.equal(
+      isDirectedOneCopperListing(
+        { id: 103, mode: 'SALE', state: 'OPEN', owner_id: mainRoleId, price: 1, currency: 1, target_id: mainRoleId },
+        mainRoleId,
+        mainNickname,
+      ),
+      false,
+      '大号自己发布的挂单返回 false',
+    );
+    assert.equal(
+      isDirectedOneCopperListing(
+        { id: 104, mode: 'SALE', state: 'OPEN', owner_id: 2001, price: 1, currency: 1 },
+        mainRoleId,
+        mainNickname,
+      ),
+      false,
+      '公开无目标 1 铜挂单返回 false',
+    );
+    assert.equal(
+      isDirectedOneCopperListing(
+        { id: 105, mode: 'SALE', state: 'OPEN', owner_id: 2001, price: 2, currency: 1, target_id: mainRoleId },
+        mainRoleId,
+        mainNickname,
+      ),
+      false,
+      '价格为 2 铜返回 false',
+    );
+    assert.equal(
+      isDirectedOneCopperListing(
+        { id: 106, mode: 'SALE', state: 'OPEN', owner_id: 2001, price: 1, currency: 2, target_id: mainRoleId },
+        mainRoleId,
+        mainNickname,
+      ),
+      false,
+      '元宝货币（currency: 2）返回 false',
+    );
+    assert.equal(
+      isDirectedOneCopperListing(
+        {
+          id: 107,
+          mode: 'SALE',
+          state: 'OPEN',
+          owner_id: 2001,
+          price: 1,
+          currency: 1,
+          target_id: 9999,
+          target_nickname: mainNickname,
+        },
+        mainRoleId,
+        mainNickname,
+      ),
+      false,
+      'target_id 指向其他角色时即使 target_nickname 与大号同名也应以有效 target_id 为准返回 false',
+    );
   });
 });

@@ -770,6 +770,28 @@ export class ControlServer {
       }
     };
     this.accountManager.on('recycleProgress', this._onRecycleProgress);
+
+    this._lastItemTransferProgressPhase = new Map();
+    this._onItemTransferProgress = (progress) => {
+      if (!progress || typeof progress !== 'object') return;
+      const transferId = String(progress.transferId || '');
+      const prevPhase = this._lastItemTransferProgressPhase.get(transferId);
+      const isPhaseStart = prevPhase !== progress.phase;
+      const isTerminal =
+        progress.phase === 'done' || progress.status === 'done' || progress.status === 'error';
+      if (isTerminal) {
+        this._lastItemTransferProgressPhase.delete(transferId);
+      } else if (transferId) {
+        this._lastItemTransferProgressPhase.set(transferId, progress.phase);
+      }
+      const mustSend = isPhaseStart || isTerminal;
+      for (const client of this.clients) {
+        if (client.ws.readyState !== 1) continue;
+        if (!mustSend && client.ws.bufferedAmount > WS_BACKPRESSURE_LIMIT_BYTES) continue;
+        this._sendTagged(client.ws, { type: 'ITEM_TRANSFER_PROGRESS', progress });
+      }
+    };
+    this.accountManager.on('itemTransferProgress', this._onItemTransferProgress);
   }
 
   /**
@@ -2498,6 +2520,8 @@ export class ControlServer {
     this.accountManager.off('accountPanelUpdate', this._onAccountPanelUpdate);
     this.accountManager.off('accountStaticUpdate', this._onAccountStaticUpdate);
     this.accountManager.off('recycleProgress', this._onRecycleProgress);
+    this.accountManager.off('itemTransferProgress', this._onItemTransferProgress);
+    this._lastItemTransferProgressPhase?.clear();
 
     for (const client of [...this.clients]) {
       try {

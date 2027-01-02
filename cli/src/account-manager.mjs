@@ -747,6 +747,7 @@ export class AccountManager extends EventEmitter {
         busyWaitTimeoutMs:
           this.clientOptions?.itemTransferBusyWaitTimeoutMs ??
           this.clientOptions?.yuanbaoBusyWaitTimeoutMs,
+        onProgress: (progress) => this.emit('itemTransferProgress', progress),
       });
       this.emit('accountsChanged', cleanMainId);
       return result;
